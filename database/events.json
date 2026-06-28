@@ -1,0 +1,9 @@
+[
+    {
+        "time": "2026-06-28 15:37:00",
+        "event": {
+            "type": "startup",
+            "message": "Echo started observing."
+        }
+    }
+]
