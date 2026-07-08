@@ -1,0 +1,10 @@
+.env
+database/*.json
+database/*.db
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+logs/*.log
+generated_files/

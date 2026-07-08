@@ -2,12 +2,16 @@ import json
 import os
 from datetime import datetime
 
+from config.constants import EVENTS_FILE
+
 
 class EventMemory:
 
     def __init__(self):
 
-        self.file = "database/events.json"
+        self.file = EVENTS_FILE
+
+        print(f"[EventMemory] Using file: {self.file}")
 
         if not os.path.exists(self.file):
             with open(self.file, "w") as f:

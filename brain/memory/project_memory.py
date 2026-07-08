@@ -1,12 +1,16 @@
 import json
 import os
 
+from config.constants import PROJECTS_FILE
+
 
 class ProjectMemory:
 
     def __init__(self):
 
-        self.file = "database/projects.json"
+        self.file = PROJECTS_FILE
+
+        print(f"[ProjectMemory] Using file: {self.file}")
 
         if not os.path.exists(self.file):
 

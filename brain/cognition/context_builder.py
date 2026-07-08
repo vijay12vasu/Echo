@@ -11,12 +11,4 @@ class ContextBuilder:
 
             **perception,
 
-            "goal": None,
-
-            "memory": {},
-
-            "relationship": {},
-
-            "state": {}
-
         }

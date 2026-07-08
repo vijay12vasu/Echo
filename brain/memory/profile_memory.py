@@ -1,12 +1,16 @@
 import json
 import os
 
+from config.constants import PROFILE_FILE
+
 
 class ProfileMemory:
 
     def __init__(self):
 
-        self.file = "database/profile.json"
+        self.file = PROFILE_FILE
+
+        print(f"[ProfileMemory] Using file: {self.file}")
 
         if not os.path.exists(self.file):
             with open(self.file, "w") as f:

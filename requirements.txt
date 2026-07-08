@@ -1,0 +1,11 @@
+ollama
+google-genai
+groq
+python-dotenv
+psutil
+pyperclip
+pywin32
+pygetwindow
+python-docx
+pystray
+pillow

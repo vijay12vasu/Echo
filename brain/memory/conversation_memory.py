@@ -1,12 +1,16 @@
 import json
 import os
 
+from config.constants import CONVERSATIONS_FILE
+
 
 class ConversationMemory:
 
     def __init__(self):
 
-        self.file = "database/conversations.json"
+        self.file = CONVERSATIONS_FILE
+
+        print(f"[ConversationMemory] Using file: {self.file}")
 
         if not os.path.exists(self.file):
             with open(self.file, "w") as f:
