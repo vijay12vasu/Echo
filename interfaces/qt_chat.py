@@ -14,16 +14,19 @@ MAX_CHAT_HEIGHT = 600
 MIN_CHAT_HEIGHT = 70 # Just enough for input field
 
 class MessageBubble(QFrame):
-    def __init__(self, text, is_user=False):
+    def __init__(self, text, is_user=False, is_system=False):
         super().__init__()
         
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(12, 8, 12, 8)
         
         # Sender label
-        sender = QLabel("You" if is_user else "Echo")
+        sender_text = "System" if is_system else ("You" if is_user else "Echo")
+        sender_color = '#ef4444' if is_system else ('#a78bfa' if is_user else '#7b5cff')
+
+        sender = QLabel(sender_text)
         sender.setStyleSheet(f"""
-            color: {'#a78bfa' if is_user else '#7b5cff'};
+            color: {sender_color};
             font-size: 11px;
             font-weight: bold;
             background: transparent;
@@ -37,7 +40,7 @@ class MessageBubble(QFrame):
         self.text_label.setWordWrap(True)
         self.text_label.setTextFormat(Qt.PlainText)
         
-        text_color = "white" if is_user else "#EAEAEA"
+        text_color = "#fca5a5" if is_system else ("white" if is_user else "#EAEAEA")
         self.text_label.setStyleSheet(f"""
             color: {text_color};
             font-family: 'Segoe UI';
@@ -47,11 +50,13 @@ class MessageBubble(QFrame):
         self._layout.addWidget(self.text_label)
         
         # Frame background
-        bg_color = "#352F44" if is_user else "rgba(255, 255, 255, 8)"
+        bg_color = "rgba(239, 68, 68, 0.15)" if is_system else ("#352F44" if is_user else "rgba(255, 255, 255, 8)")
+        border = "1px solid rgba(239, 68, 68, 0.3)" if is_system else "none"
         self.setStyleSheet(f"""
             MessageBubble {{
                 background-color: {bg_color};
                 border-radius: 12px;
+                border: {border};
             }}
         """)
 
@@ -66,6 +71,7 @@ class ChatWindow(QWidget):
         
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAcceptDrops(True)
         
         self.init_ui()
         self.resize(CHAT_WIDTH, MIN_CHAT_HEIGHT)
@@ -177,8 +183,8 @@ class ChatWindow(QWidget):
         self.append_message(text, is_user=True)
         self.message_sent.emit(text)
 
-    def append_message(self, text, is_user=False):
-        bubble = MessageBubble(text, is_user)
+    def append_message(self, text, is_user=False, is_system=False):
+        bubble = MessageBubble(text, is_user, is_system)
         self.messages_layout.addWidget(bubble)
         # Force layout to calculate sizes for the new bubble
         self.messages_layout.activate()
@@ -241,3 +247,29 @@ class ChatWindow(QWidget):
                 child.widget().deleteLater()
         self.recalculate_geometry()
 
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        urls = event.mimeData().urls()
+        if not urls:
+            return
+
+        from execution.documents import SecureDocumentReader
+
+        for url in urls:
+            path = url.toLocalFile()
+            if not path:
+                continue
+
+            try:
+                SecureDocumentReader._validate_file(path)
+                # If valid, append the path to the input field
+                current_text = self.input_field.text()
+                if current_text and not current_text.endswith(" "):
+                    current_text += " "
+                self.input_field.setText(current_text + f'"{path}" ')
+            except Exception as e:
+                # If invalid, show a system error bubble
+                self.append_message(f"Error: {str(e)}", is_system=True)
