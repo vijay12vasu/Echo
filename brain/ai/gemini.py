@@ -1,3 +1,5 @@
+import io
+
 from google import genai
 from google.genai import types
 
@@ -24,20 +26,142 @@ class GeminiModel(BaseModel):
     properly now.
     """
 
+    # Without this, a slow/hanging Gemini request had no explicit
+    # limit and could sit waiting far longer than it takes Groq to
+    # simply answer instead - AIRouter's fallback chain only helps if
+    # a failing call actually raises in reasonable time. 15s is
+    # generous for a normal reply; anything slower than that, we'd
+    # rather fail over to Groq than keep waiting.
+    MAX_TOOL_ROUNDS = 4
+    REQUEST_TIMEOUT_MS = 10_000
+
+    CAPABILITIES = {
+        "chat": True,
+        "tools": True,
+        "complex": True,
+        "cloud": True,
+        "vision": True
+    }
+
     def __init__(self, model="gemini-2.5-flash"):
-        self.client = genai.Client(api_key=GEMINI_API_KEY)
+        self.client = genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options=types.HttpOptions(
+                timeout=self.REQUEST_TIMEOUT_MS,
+                # The SDK retries a failed request automatically (up
+                # to 4 times, waiting longer each time - confirmed
+                # from logs/ai.log to add up to 2+ minutes on a single
+                # 429). That's wasted time here specifically: the free
+                # tier's quota is a DAILY limit, so retrying seconds
+                # later can never succeed - it can only ever delay how
+                # fast AIRouter moves on to Groq. http_status_codes=[]
+                # means nothing triggers an automatic retry; a failure
+                # raises immediately instead.
+                retry_options=types.HttpRetryOptions(http_status_codes=[])
+            )
+        )
         self.model = model
 
-    def generate(self, prompt: str) -> str:
+    def is_healthy(self) -> bool:
+        try:
+            # Recreate lightweight client for quick ping
+            client = genai.Client(
+                api_key=GEMINI_API_KEY,
+                http_options=types.HttpOptions(timeout=2000, retry_options=types.HttpRetryOptions(http_status_codes=[]))
+            )
+            client.models.get(model=self.model)
+            return True
+        except Exception:
+            return False
 
-        response = self.client.models.generate_content(
+    def _extract_text(self, response) -> str:
+        """Safely pulls text out of a Gemini response.
+
+        response.text can silently be None - not raise an exception -
+        in several situations (a safety filter blocking the reply, an
+        empty candidate, the model returning only a function call with
+        no accompanying text, etc). Left unchecked, that None quietly
+        flows all the way out to the user as the literal string "None"
+        once something downstream calls str() on it or embeds it in an
+        f-string - which is exactly what was happening before this
+        check existed, in TWO separate places (describe_image, and
+        chat_with_tools' final reply after a tool call completes).
+
+        Raising a real exception here instead matters for a second
+        reason beyond just a clearer error: AIRouter's fallback chain
+        (Gemini -> Groq -> Ollama, see brain/ai/router.py) only moves
+        to the next provider when the current one raises. A silent
+        None was being treated as "Gemini succeeded" and the fallback
+        chain never engaged - this fixes that too, not just the
+        symptom.
+        """
+
+        if response.text:
+            return response.text
+
+        reason = "unknown"
+
+        if response.candidates:
+            reason = response.candidates[0].finish_reason
+
+        raise ValueError(f"Gemini returned no text (finish_reason: {reason})")
+
+    def generate(self, prompt: str, timeout: float = None) -> str:
+
+        client = self.client
+        if timeout is not None:
+            client = genai.Client(
+                api_key=GEMINI_API_KEY,
+                http_options=types.HttpOptions(
+                    timeout=int(timeout * 1000),
+                    retry_options=types.HttpRetryOptions(http_status_codes=[])
+                )
+            )
+
+        response = client.models.generate_content(
             model=self.model,
             contents=prompt
         )
 
-        return response.text
+        return self._extract_text(response)
 
-    def chat_with_tools(self, prompt: str, tools: list, executor) -> tuple[str, list[str]]:
+    def describe_image(self, image, prompt: str) -> str:
+        """Sends a PIL Image alongside a text prompt and returns
+        Gemini's description. Separate from chat_with_tools on purpose
+        - this isn't a tool-calling conversation, just a single
+        one-shot "here's an image, describe it" request.
+
+        Images are converted to raw PNG bytes and wrapped in a
+        types.Part, matching the same Content/Part structure already
+        used in chat_with_tools rather than introducing a different
+        pattern for this one method.
+        """
+
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        image_bytes = buffer.getvalue()
+
+        contents = [
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part(text=prompt),
+                    types.Part.from_bytes(
+                        data=image_bytes,
+                        mime_type="image/png"
+                    )
+                ]
+            )
+        ]
+
+        response = self.client.models.generate_content(
+            model=self.model,
+            contents=contents
+        )
+
+        return self._extract_text(response)
+
+    def chat_with_tools(self, prompt: str, tools: list, executor, timeout: float = None) -> tuple[str, list[str]]:
         """Send a prompt with tools available, run any tools the model
         asks for through the shared ToolExecutor, and return the final
         natural-language reply.
@@ -66,7 +190,17 @@ class GeminiModel(BaseModel):
             types.Content(role="user", parts=[types.Part(text=prompt)])
         ]
 
-        response = self.client.models.generate_content(
+        client = self.client
+        if timeout is not None:
+            client = genai.Client(
+                api_key=GEMINI_API_KEY,
+                http_options=types.HttpOptions(
+                    timeout=int(timeout * 1000),
+                    retry_options=types.HttpRetryOptions(http_status_codes=[])
+                )
+            )
+
+        response = client.models.generate_content(
             model=self.model,
             contents=contents,
             config=config
@@ -81,7 +215,7 @@ class GeminiModel(BaseModel):
         ]
 
         if not function_calls:
-            return response.text, []
+            return self._extract_text(response), []
 
         contents.append(candidate_content)
 
@@ -105,10 +239,10 @@ class GeminiModel(BaseModel):
 
         contents.append(types.Content(role="user", parts=response_parts))
 
-        final_response = self.client.models.generate_content(
+        final_response = client.models.generate_content(
             model=self.model,
             contents=contents,
             config=config
         )
 
-        return final_response.text, tools_used
+        return self._extract_text(final_response), tools_used

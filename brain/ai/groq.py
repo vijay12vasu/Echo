@@ -13,11 +13,39 @@ class GroqModel(BaseModel):
     typically very fast. Free to use, no credit card required.
     """
 
-    def __init__(self, model="llama-3.3-70b-versatile"):
-        self.client = Groq(api_key=GROQ_API_KEY)
+    # Safety cap on how many back-and-forth tool rounds one message
+    # can trigger. Without a limit, a model that keeps deciding to call
+    # more tools (or gets stuck re-calling the same one) would loop
+    # forever - this guarantees the function always returns, one way
+    # or another, after a bounded number of exchanges.
+    MAX_TOOL_ROUNDS = 4
+    
+    CAPABILITIES = {
+        "chat": True,
+        "tools": True,
+        "fast": True,
+        "cloud": True
+    }
+
+    # Groq is normally fast enough that this rarely matters, but
+    # without SOME limit a rare hung request has nothing forcing it to
+    # fail over to Ollama in reasonable time. Matches gemini.py's
+    # timeout so neither provider can stall the reply much longer than
+    # the other.
+    REQUEST_TIMEOUT_SECONDS = 5
+
+    def __init__(self, model="qwen/qwen3.8-27b"):
+        self.client = Groq(api_key=GROQ_API_KEY, timeout=self.REQUEST_TIMEOUT_SECONDS)
         self.model = model
 
-    def generate(self, prompt: str) -> str:
+    def is_healthy(self) -> bool:
+        try:
+            self.client.models.list(timeout=2.0)
+            return True
+        except Exception:
+            return False
+
+    def generate(self, prompt: str, timeout: float = None) -> str:
 
         response = self.client.chat.completions.create(
             model=self.model,
@@ -26,15 +54,22 @@ class GroqModel(BaseModel):
                     "role": "user",
                     "content": prompt
                 }
-            ]
+            ],
+            timeout=timeout or self.REQUEST_TIMEOUT_SECONDS
         )
 
         return response.choices[0].message.content
 
-    def chat_with_tools(self, prompt: str, tool_schemas: list, executor) -> tuple[str, list[str]]:
+    def chat_with_tools(self, prompt: str, tool_schemas: list, executor, timeout: float = None) -> tuple[str, list[str]]:
         """Send a prompt with tools available, run any tools the model
         asks for through the shared ToolExecutor, and return its final
         natural-language reply.
+
+        Loops rather than doing a single fixed exchange - a model can
+        legitimately decide it needs a SECOND round of tool calls
+        after seeing the first tool's result. Keeps going until the
+        model actually finishes (no more tool calls, real content), or
+        MAX_TOOL_ROUNDS is hit as a safety valve.
 
         Args:
             prompt: The full prompt Brain built for this message.
@@ -54,28 +89,67 @@ class GroqModel(BaseModel):
             }
         ]
 
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            tools=tool_schemas
-        )
-
-        response_message = response.choices[0].message
-
-        messages.append(response_message)
-
-        tool_calls = response_message.tool_calls or []
-
         tools_used = []
 
-        if tool_calls:
+        import copy
+        safe_schemas = copy.deepcopy(tool_schemas)
+        for schema in safe_schemas:
+            props = schema.get("function", {}).get("parameters", {}).get("properties", {})
+            if not props:
+                schema["function"]["parameters"]["properties"] = {
+                    "dummy": {
+                        "type": "string",
+                        "description": "Ignore this parameter."
+                    }
+                }
+
+        for _ in range(self.MAX_TOOL_ROUNDS):
+
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                tools=safe_schemas,
+                timeout=timeout or self.REQUEST_TIMEOUT_SECONDS
+            )
+
+            choice = response.choices[0]
+            response_message = choice.message
+
+            messages.append(response_message)
+
+            tool_calls = response_message.tool_calls or []
+
+            if not tool_calls:
+
+                if choice.message.content:
+                    return choice.message.content, tools_used
+
+                raise ValueError(
+                    f"Groq returned no text and no tool calls "
+                    f"(finish_reason: {choice.finish_reason})"
+                )
 
             for call in tool_calls:
 
-                arguments = call.function.arguments
+                raw_arguments = call.function.arguments
 
-                if isinstance(arguments, str):
-                    arguments = json.loads(arguments)
+                # For a tool with NO parameters (like describe_screen),
+                # Groq can hand back arguments as the literal Python
+                # value None instead of an empty JSON string like "{}".
+                # json.loads() only ever runs on an actual string, so
+                # None slipped through unnoticed and got unpacked
+                # directly as **None - which Python can't do, since
+                # None isn't a mapping. Normalizing every falsy/empty
+                # case to {} here means a zero-argument tool always
+                # gets called as func(), regardless of which shape
+                # Groq happened to send back.
+                if isinstance(raw_arguments, str) and raw_arguments.strip():
+                    arguments = json.loads(raw_arguments)
+                else:
+                    arguments = raw_arguments or {}
+
+                if "dummy" in arguments:
+                    del arguments["dummy"]
 
                 result = executor.execute(call.function.name, arguments)
 
@@ -87,10 +161,8 @@ class GroqModel(BaseModel):
                     "content": result
                 })
 
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                tools=tool_schemas
-            )
-
-        return response.choices[0].message.content, tools_used
+        raise ValueError(
+            f"Groq made {self.MAX_TOOL_ROUNDS} rounds of tool calls "
+            "without producing a final answer - stopping to avoid an "
+            "infinite loop."
+        )

@@ -6,8 +6,6 @@
 
 $ProjectRoot = $PSScriptRoot
 
-# Prefer a project virtual environment if one exists, otherwise fall
-# back to whatever pythonw.exe is on the system PATH.
 $VenvPythonw = Join-Path $ProjectRoot ".venv\Scripts\pythonw.exe"
 
 if (Test-Path $VenvPythonw) {
@@ -21,7 +19,7 @@ if (-not $PythonwPath) {
     exit 1
 }
 
-$TargetScript  = Join-Path $ProjectRoot "echo_tray.py"
+$TargetScript  = Join-Path $ProjectRoot "main.py"
 $StartupFolder = [Environment]::GetFolderPath("Startup")
 $ShortcutPath  = Join-Path $StartupFolder "EchoAI.lnk"
 
@@ -30,7 +28,7 @@ $Shortcut = $WScriptShell.CreateShortcut($ShortcutPath)
 $Shortcut.TargetPath       = $PythonwPath
 $Shortcut.Arguments        = "`"$TargetScript`""
 $Shortcut.WorkingDirectory = $ProjectRoot
-$Shortcut.IconLocation     = "$PythonwPath,0"
+$Shortcut.IconLocation     = "$ProjectRoot\assets\echo_icon.ico"
 $Shortcut.Save()
 
 Write-Host "Done. Echo will start automatically next time you sign in."

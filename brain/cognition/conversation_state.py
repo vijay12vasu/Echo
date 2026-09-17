@@ -1,0 +1,385 @@
+import json
+import os
+import re
+import time
+import threading
+from typing import Dict, Any, List, Optional
+
+from config.constants import DATABASE_DIR
+from config.settings import MEMORY_DEBOUNCE_SECONDS
+
+# Fields added in Phase F/G (with defaults for backward compat)
+_STATE_DEFAULTS = {
+    "current_project": None,
+    "main_goal": None,
+    "current_topic": None,
+    "previous_topic": None,
+    "current_task": None,
+    "last_action": None,
+    "last_result": None,
+    "unresolved_issues": [],
+    "recently_solved": [],
+    "recent_decisions": [],
+    "completed_tasks": [],
+    "blocked_tasks": [],
+    "abandoned_tasks": [],
+    "last_interaction_time": 0,
+}
+
+class ConversationState:
+    """
+    Maintains a lightweight, real-time derived state of the ongoing conversation.
+    Updated asynchronously to ensure <100ms synchronous latency.
+    """
+    def __init__(self, ai_router, project_memory):
+        self.ai = ai_router
+        self.project_memory = project_memory
+        self.file_path = os.path.join(DATABASE_DIR, "conversation_state.json")
+        self._load_state()
+        
+        # Debouncing and Queue state
+        self._queue_lock = threading.Lock()
+        self._pending_exchanges: List[Dict[str, str]] = []
+        self._worker_running = False
+        
+        # Instrumentation
+        self.stats = {
+            "requested": 0,
+            "merged": 0,
+            "llm_calls": 0,
+            "deterministic_updates": 0,
+            "failed_extractions": 0
+        }
+
+    def _load_state(self):
+        import copy
+        if os.path.exists(self.file_path):
+            try:
+                with open(self.file_path, "r") as f:
+                    loaded = json.load(f)
+                # Merge with defaults so new fields get sensible values
+                self.state = copy.deepcopy(_STATE_DEFAULTS)
+                self.state.update(loaded)
+            except Exception:
+                self._default_state()
+        else:
+            self._default_state()
+
+    def _default_state(self):
+        import copy
+        self.state = copy.deepcopy(_STATE_DEFAULTS)
+        self._save_state()
+
+    def _save_state(self):
+        with open(self.file_path, "w") as f:
+            json.dump(self.state, f, indent=4)
+
+    def get_context(self) -> Dict[str, Any]:
+        self._load_state()
+        return self.state
+
+    # ------------------------------------------------------------------
+    # Focus Summary — "where we left off" for returning users
+    # ------------------------------------------------------------------
+
+    def get_focus_summary(self) -> Optional[str]:
+        """Returns a concise 'where we left off' string, or None if no meaningful context."""
+        s = self.state
+        parts = []
+        if s.get("current_project"):
+            parts.append(f"Project: {s['current_project']}")
+        if s.get("current_topic"):
+            parts.append(f"Topic: {s['current_topic']}")
+        if s.get("current_task"):
+            parts.append(f"Current task: {s['current_task']}")
+        if s.get("last_action"):
+            parts.append(f"Last action: {s['last_action']}")
+        if s.get("last_result"):
+            parts.append(f"Last result: {s['last_result']}")
+        if s.get("unresolved_issues"):
+            parts.append(f"Unresolved: {', '.join(s['unresolved_issues'])}")
+        if s.get("recently_solved"):
+            parts.append(f"Recently solved: {', '.join(s['recently_solved'])}")
+
+        if not parts:
+            return None
+        return "\n".join(parts)
+
+    # ------------------------------------------------------------------
+    # Deterministic updates — main thread, <1ms
+    # ------------------------------------------------------------------
+
+    def _apply_deterministic_updates(self, user_msg: str, echo_reply: str, active_project: str, timestamp: float):
+        """Cheap, immediate, deterministic state updates to avoid LLM calls if possible."""
+        self.state["last_interaction_time"] = timestamp
+        
+        if active_project:
+            self.state["current_project"] = active_project
+            
+        msg_lower = user_msg.lower()
+        
+        # ── Resolution detection ──────────────────────────────────
+        resolution_phrases = [
+            "fixed it", "solved it", "it works", "that worked",
+            "all good", "nvm", "never mind", "figured it out",
+            "it's working", "works now", "i fixed", "done", "finished"
+        ]
+        if any(phrase in msg_lower for phrase in resolution_phrases):
+            if self.state["unresolved_issues"]:
+                resolved = self.state["unresolved_issues"].pop(0)
+                self.state["recent_decisions"].append(f"Fixed: {resolved}")
+                self.state["recent_decisions"] = self.state["recent_decisions"][-3:]
+                # Track recently solved
+                if resolved not in self.state.get("recently_solved", []):
+                    self.state.setdefault("recently_solved", []).append(resolved)
+                    self.state["recently_solved"] = self.state["recently_solved"][-3:]
+                self.state["last_result"] = f"fixed: {resolved}"
+                self.stats["deterministic_updates"] += 1
+            if self.state["current_task"]:
+                completed = self.state["current_task"]
+                if completed not in self.state["completed_tasks"]:
+                    self.state["completed_tasks"].append(completed)
+                    self.state["completed_tasks"] = self.state["completed_tasks"][-3:]
+                self.state["current_task"] = None
+                self.stats["deterministic_updates"] += 1
+                
+        # ── Blocked/Failed detection (Phase G) ────────────────────
+        blocked_phrases = ["stuck", "can't", "failed", "not working", "giving up", "error"]
+        if any(phrase in msg_lower.split() or phrase in msg_lower for phrase in blocked_phrases):
+            if self.state["current_task"] and not "fixed" in msg_lower and not "done" in msg_lower:
+                blocked = self.state["current_task"]
+                if blocked not in self.state["blocked_tasks"]:
+                    self.state["blocked_tasks"].append(blocked)
+                    self.state["blocked_tasks"] = self.state["blocked_tasks"][-3:]
+                self.state["last_result"] = "blocked/failed"
+                self.stats["deterministic_updates"] += 1
+                
+        # ── Issue detection ───────────────────────────────────────
+        issue_patterns = [
+            (r"(?:getting|getting a|got|got a|seeing|seeing a|there'?s a?n?)\s+(error|bug|crash|issue|problem)\b", 1),
+            (r"gives?\s+(code \d+)", 1),
+            (r"(code \d+)", 0),
+            (r"(\w[\w\s]{0,20})\s+(?:is|keeps?)\s+(?:broken|crashing|failing|not working)", 0),
+        ]
+        for pattern, group in issue_patterns:
+            match = re.search(pattern, msg_lower)
+            if match:
+                issue_text = match.group(group).strip() if group == 0 else match.group(0).strip()
+                if issue_text and issue_text not in [i.lower() for i in self.state["unresolved_issues"]]:
+                    if len(self.state["unresolved_issues"]) < 3:
+                        self.state["unresolved_issues"].append(issue_text)
+                        self.state["last_result"] = issue_text
+                        self.stats["deterministic_updates"] += 1
+                break
+                
+        # ── Topic detection ("I'm working on X") ─────────────────
+        topic_patterns = [
+            r"(?:i'?m|we'?re)\s+(?:working on|building|making|creating|fixing|debugging)\s+(?:a |the |an )?(.+?)(?:\.|,|$)",
+            r"(?:working on|building|fixing)\s+(?:a |the |an )?(.+?)(?:\.|,|$)",
+        ]
+        for pattern in topic_patterns:
+            match = re.search(pattern, msg_lower)
+            if match:
+                new_topic = match.group(1).strip()[:50]
+                if new_topic and new_topic != (self.state.get("current_topic") or "").lower():
+                    if self.state["current_topic"]:
+                        self.state["previous_topic"] = self.state["current_topic"]
+                    self.state["current_topic"] = new_topic
+                    self.stats["deterministic_updates"] += 1
+                break
+
+        # ── Task detection ("I need to fix X" / "trying to X") ────
+        task_patterns = [
+            r"(?:i need to|i have to|let me|trying to|gotta|let's)\s+(.+?)(?:\.|,|$)",
+            r"(?:i'?m|we'?re)\s+(?:trying to|attempting to)\s+(.+?)(?:\.|,|$)",
+        ]
+        for pattern in task_patterns:
+            match = re.search(pattern, msg_lower)
+            if match:
+                new_task = match.group(1).strip()[:60]
+                if new_task and len(new_task) > 3:
+                    self.state["current_task"] = new_task
+                    self.stats["deterministic_updates"] += 1
+                break
+
+        # ── Action detection ("I changed X" / "I tried X") ───────
+        action_patterns = [
+            r"(?:i|we)\s+(?:changed|updated|modified|edited|added|removed|deleted|tried|set|configured|installed|restarted)\s+(?:the |a |an )?(.+?)(?:\.|,|$)",
+        ]
+        for pattern in action_patterns:
+            match = re.search(pattern, msg_lower)
+            if match:
+                action = match.group(1).strip()[:60]
+                if action and len(action) > 2:
+                    self.state["last_action"] = action
+                    self.stats["deterministic_updates"] += 1
+                break
+
+        # ── Using-declaration ("I'm using X") ─────────────────────
+        using_match = re.search(r"(?:i'?m|we'?re)\s+using\s+(.+?)(?:\s+(?:as|for)\s+.+)?(?:\.|,|$)", msg_lower)
+        if using_match:
+            tool_text = using_match.group(0).strip()[:60]
+            if tool_text not in self.state["recent_decisions"]:
+                self.state["recent_decisions"].append(tool_text)
+                self.state["recent_decisions"] = self.state["recent_decisions"][-3:]
+                self.stats["deterministic_updates"] += 1
+
+        # ── Project switch detection ──────────────────────────────
+        switch_patterns = [
+            r"(?:let'?s?|i want to|i need to|gonna|going to)\s+(?:switch|move|go back)\s+(?:to|back to)\s+(.+?)(?:\.|,|$)",
+            r"(?:let'?s?|i want to)\s+(?:work on|focus on)\s+(.+?)(?:\.|,|$)",
+            r"(?:forget|drop|leave)\s+(?:about\s+)?(?:the\s+)?(\w[\w\s]+?)[\.,]\s*(?:i need to|let'?s|i want to)\s+(?:work on|focus on)\s+(.+?)(?:\.|,|$)",
+        ]
+        for i, pattern in enumerate(switch_patterns):
+            match = re.search(pattern, msg_lower)
+            if match:
+                # For the compound pattern (forget X, work on Y), use the last group
+                target = match.group(match.lastindex).strip()[:40]
+                if target and len(target) > 2:
+                    if self.state.get("current_topic"):
+                        self.state["previous_topic"] = self.state["current_topic"]
+                    self.state["current_topic"] = target
+                    self.state["current_task"] = None
+                    self.state["last_action"] = None
+                    self.state["last_result"] = None
+                    self.stats["deterministic_updates"] += 1
+                break
+
+        # ── Continuation detection ────────────────────────────────
+        if re.search(r"\b(?:continue|resume)\b", msg_lower):
+            if self.state["previous_topic"] and not self.state["current_topic"]:
+                self.state["current_topic"] = self.state["previous_topic"]
+                self.stats["deterministic_updates"] += 1
+
+        self._save_state()
+
+    # ------------------------------------------------------------------
+    # Background / debounced memory update
+    # ------------------------------------------------------------------
+
+    def trigger_background_update(self, user_msg: str, echo_reply: str, active_project: str = None):
+        """Enqueues an update. Spawns worker if not running."""
+        timestamp = time.time()
+        
+        self.stats["requested"] += 1
+        
+        # 1. Apply deterministic updates immediately on the main thread
+        self._apply_deterministic_updates(user_msg, echo_reply, active_project, timestamp)
+        
+        # 2. Enqueue for deep LLM extraction
+        with self._queue_lock:
+            if self._pending_exchanges:
+                self.stats["merged"] += 1
+            self._pending_exchanges.append({
+                "user": user_msg,
+                "echo": echo_reply,
+                "project": active_project,
+                "timestamp": timestamp
+            })
+            
+            if not self._worker_running:
+                self._worker_running = True
+                thread = threading.Thread(
+                    target=self._debounced_worker,
+                    daemon=True
+                )
+                thread.start()
+
+    def _debounced_worker(self):
+        try:
+            time.sleep(MEMORY_DEBOUNCE_SECONDS)
+            
+            with self._queue_lock:
+                exchanges = list(self._pending_exchanges)
+                self._pending_exchanges.clear()
+                self._worker_running = False
+                
+            if not exchanges:
+                return
+                
+            combined_user_text = " ".join([e["user"] for e in exchanges])
+            if len(combined_user_text) < 15 and not any(w in combined_user_text.lower() for w in ["bug", "issue", "error", "problem", "fixed", "broken", "using", "app"]):
+                return
+                
+            self._run_llm_extraction(exchanges)
+            
+        except Exception as e:
+            self.stats["failed_extractions"] += 1
+            print(f"[ConversationState] Worker error: {e}")
+            with self._queue_lock:
+                self._worker_running = False
+
+    def _run_llm_extraction(self, exchanges: List[Dict[str, Any]]):
+        try:
+            self.stats["llm_calls"] += 1
+            
+            exchange_text = "\n".join([f"User: {e['user']}\nEcho: {e['echo']}" for e in exchanges])
+            last_project = exchanges[-1]["project"]
+            
+            prompt = f"""
+Extract the current conversation state based on these new exchanges.
+Respond ONLY with a JSON object. No markdown formatting, no backticks, no extra text.
+
+Recent State:
+{json.dumps(self.state, indent=2)}
+
+New Exchanges:
+{exchange_text}
+
+Rules:
+1. Update "current_topic" to what is being discussed now.
+2. Move the old "current_topic" to "previous_topic" if it changed significantly.
+3. Add any new unresolved issues (bugs, errors, missing features) to "unresolved_issues". If an issue was just fixed, remove it.
+4. Add any new technical decisions (e.g. 'using Firebase', 'music library is Google Drive') to "recent_decisions".
+5. Update "current_task" with the specific thing the user is trying to accomplish right now.
+6. Update "last_action" with the most recent thing the user did.
+7. Update "last_result" with the outcome of that action.
+8. Keep lists short (max 3 items). Keep text very concise (3-5 words).
+
+Return valid JSON with exactly these keys:
+{{"current_topic": "...", "previous_topic": "...", "current_task": "...", "last_action": "...", "last_result": "...", "unresolved_issues": ["..."], "recent_decisions": ["..."]}}
+"""
+            response = self.ai.generate("fast_response", prompt)
+            
+            if "I'm having trouble reaching" in response or "error" in response.lower():
+                self.stats["failed_extractions"] += 1
+                return
+                
+            if "```json" in response:
+                response = response.split("```json")[1].split("```")[0].strip()
+            elif "```" in response:
+                response = response.split("```")[1].strip()
+                
+            new_data = json.loads(response)
+            
+            # Apply updates
+            for key in ["current_topic", "previous_topic", "current_task", "last_action", "last_result"]:
+                val = new_data.get(key)
+                if val and val.lower() not in ["none", "null", ""]:
+                    self.state[key] = val
+            
+            # Merge issues avoiding duplicates
+            for issue in new_data.get("unresolved_issues", []):
+                if issue and issue not in self.state["unresolved_issues"] and len(self.state["unresolved_issues"]) < 3:
+                    self.state["unresolved_issues"].append(issue)
+                    
+            for decision in new_data.get("recent_decisions", []):
+                if decision and decision not in self.state["recent_decisions"] and len(self.state["recent_decisions"]) < 3:
+                    self.state["recent_decisions"].append(decision)
+            
+            if last_project:
+                self.state["current_project"] = last_project
+                if self.project_memory:
+                    self.project_memory.update_focus(last_project, self.state["current_topic"])
+                    for issue in self.state["unresolved_issues"]:
+                        self.project_memory.add_problem(last_project, issue)
+                    for decision in self.state["recent_decisions"]:
+                        self.project_memory.add_decision(last_project, decision)
+                        
+            self._save_state()
+            
+        except json.JSONDecodeError:
+            self.stats["failed_extractions"] += 1
+        except Exception as e:
+            self.stats["failed_extractions"] += 1
+            print(f"[ConversationState] Extraction failed: {e}")
