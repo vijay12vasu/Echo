@@ -1,76 +1,233 @@
+from brain.vision.analyzer import analyze_screen, find_on_screen
 """
 Central registry of tools Echo is allowed to offer to the AI model.
-
-Why a separate registry instead of importing execution functions
-straight into brain.py? Because Brain shouldn't need to know *what*
-tools exist - only that it has some tools to offer. Keeping "what Echo
-can actually do" in one small, reviewable list also means adding a new
-capability later is a one-line change here, not a change to Brain's
-control flow.
-
-Next layer, not built yet: config/permissions.py should eventually
-decide which of these tools can run automatically vs. which need
-confirmation first. Opening an application is low-risk (same as you
-double-clicking an icon), so no permission gate yet - but this will
-matter once tools can do things like send messages or delete files.
 """
 
-from execution.files import create_word_document
+from execution.files import (
+    create_word_document, read_file, write_file, append_file, create_folder,
+    list_directory, search_files, rename_file, move_file, copy_file, delete_file, delete_folder
+)
 from execution.reminders import set_reminder
-from execution.applications import open_application
-
+from execution.applications import open_application, close_application, is_application_running
+from execution.screen import describe_screen
+from execution.windows import (
+    focus_window, list_open_windows, minimize_window, maximize_window,
+    restore_window, close_window, move_resize_window, get_active_window
+)
+from execution.mouse import click_at, drag_to, scroll, move_to
+from execution.keyboard import type_text, press_key, hotkey, copy_text, paste_text, select_all
+from execution.ui_automation import (
+    inspect_active_window_ui, click_ui_element, type_into_ui_element
+)
+from execution.terminal import execute_command
+from execution.clipboard import read_clipboard, write_clipboard
+from execution.forensics_tools import get_recent_failures
+from execution.knowledge_tools import search_knowledge
+from execution.browser import (
+    open_url, inspect_webpage, click_web_element, type_into_web_element,
+    read_webpage, scroll_webpage, go_back, search_web
+)
+from execution.system import get_hardware_profile, get_live_system_state
+from execution.applications import open_folder_in_app
+from execution.files import search_local_files
+from execution.workflow import interact_with_application, perform_cross_application_transfer, safe_click_ui, safe_type_ui
+from execution.documents import read_document_text, search_document, extract_document_metadata
 
 AVAILABLE_TOOLS = [
-    create_word_document,
+    interact_with_application,
+    perform_cross_application_transfer,
+    safe_click_ui,
+    safe_type_ui,
     set_reminder,
     open_application,
+    close_application,
+    is_application_running,
+    open_folder_in_app,
+    focus_window,
+    list_open_windows,
+    minimize_window,
+    maximize_window,
+    restore_window,
+    close_window,
+    move_resize_window,
+    get_active_window,
+    click_at,
+    drag_to,
+    scroll,
+    move_to,
+    type_text,
+    press_key,
+    hotkey,
+    copy_text,
+    paste_text,
+    select_all,
+    execute_command,
+    read_file,
+    write_file,
+    append_file,
+    create_word_document,
+    create_folder,
+    list_directory,
+    search_files,
+    search_local_files,
+    rename_file,
+    move_file,
+    copy_file,
+    delete_file,
+    delete_folder,
+    open_url, inspect_webpage, click_web_element, type_into_web_element, read_webpage, scroll_webpage, go_back, search_web,
+    inspect_active_window_ui, click_ui_element, type_into_ui_element,
+    read_clipboard,
+    write_clipboard,
+    get_hardware_profile,
+    get_live_system_state,
+    get_recent_failures,
+    search_knowledge,
+    read_document_text,
+    search_document,
+    extract_document_metadata,
 ]
 
 TOOL_FUNCTIONS = {tool.__name__: tool for tool in AVAILABLE_TOOLS}
 
-
-# Ollama and Gemini can both build a tool's description automatically
-# just by reading a Python function's type hints and docstring. Groq's
-# SDK can't do that - it needs the description written out by hand.
-#
-# IMPORTANT: if you add a new tool to AVAILABLE_TOOLS above, you must
-# also add a matching entry here, or Groq simply won't know that tool
-# exists.
-GROQ_TOOL_SCHEMAS = [
+CANONICAL_TOOL_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_web",
+            "description": "Searches the web using a search engine and opens the resulting page in the browser.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "The query to search for."
+                    }
+                },
+                "required": [
+                    "query"
+                ]
+            }
+        }
+    },
     {
         "type": "function",
         "function": {
             "name": "create_word_document",
-            "description": (
-                "Create a Word (.docx) document containing a title and "
-                "body text. Use this whenever the user asks to create, "
-                "write, or save a Word document, report, or note as a "
-                "file."
-            ),
+            "description": "Create a Word (.docx) document with real, well-written content about a topic, and open it automatically. Use this whenever the user asks to create, write, or save a Word document, report, or note as a file.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "filename": {
                         "type": "string",
-                        "description": (
-                            "A short name for the file, without any "
-                            "extension (for example 'meeting_notes'). "
-                            "Do not include a folder path."
-                        )
+                        "description": "A short name for the file, without any extension (for example 'meeting_notes'). Do not include a folder path."
                     },
                     "title": {
                         "type": "string",
                         "description": "Heading text placed at the top of the document."
                     },
-                    "content": {
+                    "topic": {
                         "type": "string",
-                        "description": (
-                            "The body text of the document. Separate "
-                            "paragraphs with newline characters."
-                        )
+                        "description": "A brief description of what the document should be about (e.g., 'Summary of recent AI news'). The AI will draft content based on this."
                     }
                 },
-                "required": ["filename", "title", "content"]
+                "required": [
+                    "filename",
+                    "title",
+                    "topic"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "interact_with_application",
+            "description": "High-level action: Safely opens or focuses an application and inspects its state. Use this instead of manually calling open_application -> focus_window -> inspect_active_window_ui.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string",
+                        "description": "Name of the application to interact with (e.g., 'notepad')."
+                    },
+                    "objective": {
+                        "type": "string",
+                        "description": "The goal you want to achieve in this application."
+                    }
+                },
+                "required": ["app_name", "objective"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "perform_cross_application_transfer",
+            "description": "Sets up a context for moving data between two applications.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source_app": {
+                        "type": "string",
+                        "description": "Application to copy from."
+                    },
+                    "target_app": {
+                        "type": "string",
+                        "description": "Application to paste/insert to."
+                    },
+                    "transfer_goal": {
+                        "type": "string",
+                        "description": "What exactly you are trying to transfer."
+                    }
+                },
+                "required": ["source_app", "target_app", "transfer_goal"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "safe_click_ui",
+            "description": "Clicks a UI element safely, ensuring the target application is still active.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "echo_id": {
+                        "type": "string",
+                        "description": "The ID of the UI element to click."
+                    },
+                    "expected_app": {
+                        "type": "string",
+                        "description": "The application you expect to be focused (e.g., 'notepad')."
+                    }
+                },
+                "required": ["echo_id", "expected_app"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "safe_type_ui",
+            "description": "Types text into a UI element safely, ensuring the target application is still active.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "echo_id": {
+                        "type": "string",
+                        "description": "The ID of the UI element."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Text to type."
+                    },
+                    "expected_app": {
+                        "type": "string",
+                        "description": "The application you expect to be focused."
+                    }
+                },
+                "required": ["echo_id", "text", "expected_app"]
             }
         }
     },
@@ -78,11 +235,7 @@ GROQ_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "set_reminder",
-            "description": (
-                "Schedule a reminder that Echo will bring up on its own "
-                "once it's due. Use this whenever the user asks to be "
-                "reminded, notified, or told something at a later time."
-            ),
+            "description": "Schedule a reminder that Echo will bring up on its own once it's due. Use this whenever the user asks to be reminded, notified, or told something at a later time.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -92,14 +245,13 @@ GROQ_TOOL_SCHEMAS = [
                     },
                     "when": {
                         "type": "string",
-                        "description": (
-                            "When to remind the user. Either a clock time "
-                            "today (e.g. '2pm', '14:30') or a relative "
-                            "offset (e.g. 'in 20 minutes', 'in 1 hour')."
-                        )
+                        "description": "When to remind the user. Either a clock time today (e.g. '2pm', '14:30') or a relative offset (e.g. 'in 20 minutes', 'in 1 hour')."
                     }
                 },
-                "required": ["message", "when"]
+                "required": [
+                    "message",
+                    "when"
+                ]
             }
         }
     },
@@ -107,11 +259,7 @@ GROQ_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "open_application",
-            "description": (
-                "Opens a desktop application by name (e.g. 'chrome', "
-                "'notepad', 'vscode', 'spotify'). Use this whenever the "
-                "user asks to open, launch, or start an application."
-            ),
+            "description": "Opens a desktop application by name (e.g. 'chrome', 'notepad', 'vscode', 'spotify'). Use this whenever the user asks to open, launch, or start an application.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -120,7 +268,1018 @@ GROQ_TOOL_SCHEMAS = [
                         "description": "Name of the application to open."
                     }
                 },
-                "required": ["app_name"]
+                "required": [
+                    "app_name"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "focus_window",
+            "description": "Brings an already-open window to the front and gives it focus, by partial name match (e.g. 'chrome', 'notepad', 'vs code'). Use this when the user asks to switch to, bring up, or focus a specific already-open window or app. Does not launch anything new - use open_application for that.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string",
+                        "description": "Name or partial name of the window to focus."
+                    }
+                },
+                "required": [
+                    "app_name"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_open_windows",
+            "description": "Lists the titles of all currently open windows. Use this when the user asks what windows/apps they currently have open.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "click_at",
+            "description": "Moves the real mouse to (x, y) screen coordinates and clicks. Requires exact coordinates - Echo cannot yet see the screen and figure out coordinates itself, so only use this if the user gave you a specific location or you already know it from context. Always requires the user's confirmation before it runs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {
+                        "type": "integer",
+                        "description": "X coordinate on screen."
+                    },
+                    "y": {
+                        "type": "integer",
+                        "description": "Y coordinate on screen."
+                    },
+                    "button": {
+                        "type": "string",
+                        "description": "'left', 'right', or 'middle'. Defaults to 'left'."
+                    },
+                    "clicks": {
+                        "type": "integer",
+                        "description": "1 for a single click, 2 for a double-click. Defaults to 1."
+                    }
+                },
+                "required": [
+                    "x",
+                    "y"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "drag_to",
+            "description": "Drags the mouse from its current position to (x, y). Always requires the user's confirmation before it runs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {
+                        "type": "integer",
+                        "description": "Target X coordinate."
+                    },
+                    "y": {
+                        "type": "integer",
+                        "description": "Target Y coordinate."
+                    }
+                },
+                "required": [
+                    "x",
+                    "y"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "scroll",
+            "description": "Scrolls the mouse wheel. Positive scrolls up, negative scrolls down.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "amount": {
+                        "type": "integer",
+                        "description": "Positive = up, negative = down."
+                    }
+                },
+                "required": [
+                    "amount"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "type_text",
+            "description": "Types text on the real keyboard, wherever the cursor currently is focused. Always requires the user's confirmation before it runs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "The text to type."
+                    }
+                },
+                "required": [
+                    "text"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "press_key",
+            "description": "Presses a single named key (e.g. 'enter', 'tab', 'esc', 'backspace'). Always requires the user's confirmation before it runs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "description": "Name of the key to press."
+                    }
+                },
+                "required": [
+                    "key"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "hotkey",
+            "description": "Presses a key combination together, e.g. ['ctrl', 'c'] for copy. Always requires the user's confirmation before it runs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keys": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Keys to press together, e.g. ['ctrl', 'c']."
+                    }
+                },
+                "required": [
+                    "keys"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "close_application",
+            "description": "Closes an application gracefully or forcefully by name.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "app_name"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "is_application_running",
+            "description": "Checks if an application is currently running.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "app_name"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "minimize_window",
+            "description": "Minimizes a window by partial title match.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "app_name"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "maximize_window",
+            "description": "Maximizes a window by partial title match.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "app_name"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "restore_window",
+            "description": "Restores a minimized or maximized window.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "app_name"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "close_window",
+            "description": "Closes a window by partial title match.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "app_name"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "move_resize_window",
+            "description": "Moves and/or resizes a window.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string"
+                    },
+                    "x": {
+                        "type": "integer"
+                    },
+                    "y": {
+                        "type": "integer"
+                    },
+                    "width": {
+                        "type": "integer"
+                    },
+                    "height": {
+                        "type": "integer"
+                    }
+                },
+                "required": [
+                    "app_name"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_active_window",
+            "description": "Returns the title of the currently focused/active OS window.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "move_to",
+            "description": "Moves the OS cursor to absolute screen coordinates.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {
+                        "type": "integer"
+                    },
+                    "y": {
+                        "type": "integer"
+                    },
+                    "duration": {
+                        "type": "number",
+                        "description": "Time in seconds"
+                    }
+                },
+                "required": [
+                    "x",
+                    "y"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "copy_text",
+            "description": "Sends Ctrl+C to copy selected text to the clipboard.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "paste_text",
+            "description": "Sends Ctrl+V to paste text from the clipboard.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "select_all",
+            "description": "Sends Ctrl+A to select all content in the current focus.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_clipboard",
+            "description": "Reads text from the OS clipboard.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_clipboard",
+            "description": "Writes text to the OS clipboard.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "text"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "execute_command",
+            "description": "Executes a shell command internally. Can run powershell, cmd, or python.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string"
+                    },
+                    "shell": {
+                        "type": "string",
+                        "description": "The shell to use: 'powershell', 'cmd', or 'python'. Defaults to 'powershell'."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Working directory to execute the command in."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "description": "Defaults to COMMAND_TIMEOUT from settings (60 seconds)"
+                    }
+                },
+                "required": [
+                    "command"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Reads the contents of a file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "path"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Writes content to a file. Requires overwrite=True to overwrite.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string"
+                    },
+                    "content": {
+                        "type": "string"
+                    },
+                    "overwrite": {
+                        "type": "boolean"
+                    }
+                },
+                "required": [
+                    "path",
+                    "content"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "append_file",
+            "description": "Appends content to the end of a file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string"
+                    },
+                    "content": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "path",
+                    "content"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_folder",
+            "description": "Creates a new folder/directory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "path"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_directory",
+            "description": "Lists contents of a directory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "path"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_files",
+            "description": "Searches for files matching a query.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "directory": {
+                        "type": "string"
+                    },
+                    "query": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "directory",
+                    "query"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rename_file",
+            "description": "Renames a file or folder.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "old_path": {
+                        "type": "string"
+                    },
+                    "new_path": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "old_path",
+                    "new_path"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "move_file",
+            "description": "Moves a file or folder to a new location.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source": {
+                        "type": "string"
+                    },
+                    "destination": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "source",
+                    "destination"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "copy_file",
+            "description": "Copies a file to a new location.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source": {
+                        "type": "string"
+                    },
+                    "destination": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "source",
+                    "destination"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_file",
+            "description": "Deletes a file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "path"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_folder",
+            "description": "Deletes a folder and all its contents.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "path"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_recent_failures",
+            "description": "Retrieves recent historical failures and forensics analysis to help understand why previous tasks or actions failed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "Number of recent failures to retrieve. Default is 5."
+                    }
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_knowledge",
+            "description": "Searches the local project's knowledge base using keyword and semantic retrieval. Use this to find information about the project's architecture, documentation, files, or existing code logic. Do NOT use this for generic knowledge that the LLM already knows.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "The search query (e.g., 'how does recovery system work')."
+                    }
+                },
+                "required": [
+                    "query"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_url",
+            "description": "Opens a URL in the autonomous browser (Playwright Chromium). Use this for web automation, NOT for launching the user's desktop browser.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "url"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_webpage",
+            "description": "Returns a semantic summary of the current webpage including interactive elements and their echo_ids.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "click_web_element",
+            "description": "Clicks a web element identified by its echo_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "echo_id": {
+                        "type": "string"
+                    },
+                    "is_consequential_action": {
+                        "type": "boolean",
+                        "description": "Must be True if this click performs a final submit, payment, transfer, purchase, or major account change."
+                    }
+                },
+                "required": [
+                    "echo_id"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "type_into_web_element",
+            "description": "Types text into a web element identified by its echo_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "echo_id": {
+                        "type": "string"
+                    },
+                    "text": {
+                        "type": "string"
+                    },
+                    "is_consequential_action": {
+                        "type": "boolean",
+                        "description": "Must be True if typing this text constitutes a final consequential action (e.g. entering a password or confirming a transfer)."
+                    }
+                },
+                "required": [
+                    "echo_id",
+                    "text"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_webpage",
+            "description": "Reads the visible text of the current webpage.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_active_window_ui",
+            "description": "Returns a structured semantic summary of the interactive elements in the currently active OS window.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "click_ui_element",
+            "description": "Clicks an OS UI element identified by its echo_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "echo_id": {
+                        "type": "string"
+                    },
+                    "is_consequential_action": {
+                        "type": "boolean",
+                        "description": "Must be True if this click performs a final submit, payment, transfer, purchase, or major account change."
+                    }
+                },
+                "required": [
+                    "echo_id"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "type_into_ui_element",
+            "description": "Types text into an OS UI element identified by its echo_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "echo_id": {
+                        "type": "string"
+                    },
+                    "text": {
+                        "type": "string"
+                    },
+                    "is_consequential_action": {
+                        "type": "boolean",
+                        "description": "Must be True if typing this text constitutes a final consequential action (e.g. entering a password or confirming a transfer)."
+                    }
+                },
+                "required": [
+                    "echo_id",
+                    "text"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "scroll_webpage",
+            "description": "Scrolls the current webpage 'up' or 'down'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "direction"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "go_back",
+            "description": "Navigates back in browser history.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_hardware_profile",
+            "description": "Gets static hardware information like CPU, RAM capacity, GPU, NPU, and Windows version.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_live_system_state",
+            "description": "Gets live system stats like CPU usage, RAM usage, Battery percentage, and charging state.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_folder_in_app",
+            "description": "Opens a specific folder path in an application (e.g., VS Code or Eclipse).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "folder_path": {
+                        "type": "string"
+                    },
+                    "app_name": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "folder_path",
+                    "app_name"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_local_files",
+            "description": "Searches the local filesystem for files or folders matching a query.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string"
+                    },
+                    "directory": {
+                        "type": "string",
+                        "description": "Optional directory to limit search"
+                    }
+                },
+                "required": [
+                    "query"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_document_text",
+            "description": "Reads structured content from a PDF, Excel, or CSV document.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string"
+                    },
+                    "section": {
+                        "type": "string",
+                        "description": "Optional page number for PDFs or sheet name for Excel."
+                    }
+                },
+                "required": [
+                    "path"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "extract_document_metadata",
+            "description": "Retrieves metadata such as author, page count, or sheet names from a document.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "path"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_document",
+            "description": "Searches for a specific text query within a PDF, Excel, or CSV document and returns the surrounding context.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string"
+                    },
+                    "query": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "path",
+                    "query"
+                ]
             }
         }
     }
