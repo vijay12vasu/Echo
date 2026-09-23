@@ -9,6 +9,79 @@ logging.basicConfig(filename=LOG_FILE, level=logging.DEBUG,
                     format='%(asctime)s %(levelname)s: %(message)s')
 
 MAX_MESSAGE_SIZE = 1024 * 1024  # 1MB limit
+IPC_PIPE_NAME = r"\\.\pipe\EchoAI_Chrome_IPC"
+
+def get_ipc_handle():
+    import win32file
+    import win32pipe
+    import pywintypes
+    try:
+        win32pipe.WaitNamedPipe(IPC_PIPE_NAME, 500)
+        handle = win32file.CreateFile(
+            IPC_PIPE_NAME,
+            win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+            0,
+            None,
+            win32file.OPEN_EXISTING,
+            0,
+            None
+        )
+        return handle
+    except pywintypes.error as e:
+        logging.error(f"Failed to connect to IPC pipe: {e}")
+        return None
+
+def read_exactly_ipc(handle, size):
+    import win32file
+    import pywintypes
+    buf = b''
+    while len(buf) < size:
+        try:
+            hr, data = win32file.ReadFile(handle, size - len(buf))
+            if not data:
+                break
+            buf += data
+        except pywintypes.error:
+            break
+    return buf
+
+def send_ipc_message(msg_dict):
+    handle = get_ipc_handle()
+    if not handle:
+        return {"request_id": msg_dict.get("request_id"), "status": "error", "error": "EchoAI server unavailable"}
+        
+    import win32file
+    import pywintypes
+    try:
+        payload = json.dumps(msg_dict).encode('utf-8')
+        header = struct.pack('<I', len(payload))
+        
+        win32file.WriteFile(handle, header + payload)
+        
+        header_in = read_exactly_ipc(handle, 4)
+        if len(header_in) < 4:
+            return {"request_id": msg_dict.get("request_id"), "status": "error", "error": "IPC truncated header"}
+            
+        msg_len = struct.unpack('<I', header_in)[0]
+        if msg_len > MAX_MESSAGE_SIZE:
+            return {"request_id": msg_dict.get("request_id"), "status": "error", "error": "IPC oversized payload"}
+            
+        payload_in = read_exactly_ipc(handle, msg_len)
+        if len(payload_in) < msg_len:
+            return {"request_id": msg_dict.get("request_id"), "status": "error", "error": "IPC truncated payload"}
+            
+        try:
+            return json.loads(payload_in.decode('utf-8'))
+        except json.JSONDecodeError:
+            return {"request_id": msg_dict.get("request_id"), "status": "error", "error": "IPC invalid JSON"}
+            
+    except pywintypes.error as e:
+        return {"request_id": msg_dict.get("request_id"), "status": "error", "error": "IPC communication error"}
+    finally:
+        try:
+            win32file.CloseHandle(handle)
+        except Exception:
+            pass
 
 def setup_io():
     """Ensure stdin/stdout are in binary mode on Windows."""
@@ -71,14 +144,20 @@ def main():
             msg = read_message()
             logging.debug(f"Received: {msg}")
             
-            # Simple echo response for Stage 1 validation
+            # Stage 2A routing
             req_id = msg.get("request_id", "unknown")
-            response = {
-                "request_id": req_id,
-                "status": "success",
-                "message": "Stage 1 Native Messaging Foundation: Message received successfully."
-            }
-            send_message(response)
+            
+            if msg.get("type") == "PING":
+                response = send_ipc_message(msg)
+                send_message(response)
+            else:
+                # Simple echo response for Stage 1 validation
+                response = {
+                    "request_id": req_id,
+                    "status": "success",
+                    "message": "Stage 1 Native Messaging Foundation: Message received successfully."
+                }
+                send_message(response)
             
         except SystemExit:
             raise
