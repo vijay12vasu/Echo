@@ -1,6 +1,6 @@
 import os
 import json
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Any
 from config.constants import DATABASE_DIR
 from brain.agent.models import TaskState
 
@@ -116,3 +116,36 @@ class TaskMemory:
             "interrupted": active.interrupted,
             "recent_failures": active.failures[-3:] if active.failures else []
         }
+
+    def get_recent_completed_summary(self) -> Optional[Dict[str, Any]]:
+        """Return a bounded summary of the latest successfully completed task."""
+        history = self._load_all().get("history", [])
+        for task in reversed(history):
+            if task.get("status") != "completed":
+                continue
+            actions = []
+            for record in task.get("action_history", [])[-8:]:
+                action = record.get("action", "")
+                result = record.get("result", "")
+                if action or result:
+                    actions.append(f"{action}: {result}"[:500])
+            return {
+                "task_id": task.get("task_id", ""),
+                "original_task": task.get("original_task", ""),
+                "result": task.get("final_result", ""),
+                "actions": actions,
+            }
+        return None
+
+    def get_task_by_id(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """Return a stored active or completed task for notification activation."""
+        if not task_id:
+            return None
+        data = self._load_all()
+        task = data.get("active_tasks", {}).get(str(task_id))
+        if task is None:
+            task = next((
+                item for item in reversed(data.get("history", []))
+                if str(item.get("task_id", "")) == str(task_id)
+            ), None)
+        return dict(task) if isinstance(task, dict) else None

@@ -1,25 +1,23 @@
 """
 interfaces/qt_dock.py
 
-PySide6 implementation of the Echo Dock (Island).
-Provides true per-pixel alpha transparency and fluid expansion.
+PySide6 implementation of the Echo Desktop Dock.
+A modern, intentionally positioned top-center assistant bar.
 """
-from PySide6.QtWidgets import QWidget, QLabel, QHBoxLayout, QVBoxLayout, QPushButton, QProgressBar, QGraphicsDropShadowEffect
-from PySide6.QtCore import Qt, QPropertyAnimation, QRect, QPoint, QEasingCurve, QTimer, Signal, QSize, QAbstractAnimation
-from PySide6.QtGui import QColor, QPainter, QPainterPath
-from enum import Enum
+from PySide6.QtWidgets import (QWidget, QLabel, QHBoxLayout, QVBoxLayout, 
+                               QPushButton, QGraphicsDropShadowEffect, QApplication)
+from PySide6.QtCore import Qt, Signal, QRect
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QCursor
 
-class DockState(Enum):
+class DockState:
     HIDDEN = "hidden"
-    COMPACT_STATUS = "compact_status"
-    EXPANDED_STATUS = "expanded_status"
-    NOTIFICATION = "notification"
+    IDLE = "idle"
+    WORKING = "working"
+    WAITING = "waiting"
+    SUCCESS = "success"
+    ERROR = "error"
+    ATTENTION = "attention"
     ACTION_REQUIRED = "action_required"
-
-DOCK_WIDTH_COMPACT = 200
-DOCK_HEIGHT_COMPACT = 52
-DOCK_WIDTH_EXPANDED = 280
-DOCK_HEIGHT_EXPANDED = 140
 
 class DockWindow(QWidget):
     action_requested = Signal(str)
@@ -28,112 +26,141 @@ class DockWindow(QWidget):
         super().__init__()
         self.brain = brain
         
-        # Setup frameless and translucent
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         
-        self.is_expanded = False
         self.current_brain_state = "idle"
         self.current_dock_state = DockState.HIDDEN
-        self.anim = None
-        self.hide()
+        
+        # Calculate dynamic size based on DPI/Screen
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.dock_width = min(320, max(220, int(screen.width() * 0.15)))
+        self.dock_height = 46
         
         self.init_ui()
-        self.resize(DOCK_WIDTH_COMPACT, DOCK_HEIGHT_COMPACT)
-        
-        # Center at top of primary screen
+        self.resize(self.dock_width, self.dock_height)
         self.anchor_top_center()
+        self.hide()
 
     def init_ui(self):
-        # We don't use stylesheets for the main rounded rect because 
-        # drawing it manually in paintEvent guarantees anti-aliased alpha transparency.
+        self.main_layout = QHBoxLayout(self)
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
         
-        # Main layout
-        self.main_layout = QVBoxLayout(self)
-        self.main_layout.setContentsMargins(15, 10, 15, 10)
-        self.main_layout.setSpacing(5)
+        self.container = QWidget()
+        self.container.setObjectName("container")
+        self.container_layout = QHBoxLayout(self.container)
+        self.container_layout.setContentsMargins(15, 0, 15, 0)
+        self.container_layout.setSpacing(10)
         
-        # Top row (Compact content)
-        self.top_row = QHBoxLayout()
-        self.top_row.setSpacing(10)
-        
-        # Dot indicator
+        # Indicator Dot
         self.dot = QWidget()
         self.dot.setFixedSize(10, 10)
         self.dot.setStyleSheet("background-color: #7b5cff; border-radius: 5px;")
         
-        self.title_label = QLabel("")
-        self.title_label.setStyleSheet("color: white; font-weight: bold; font-size: 13px;")
+        # Identity Name (Clickable via event filter later, or just simple layout)
+        self.title_label = QLabel("Echo")
+        self.title_label.setStyleSheet("color: white; font-weight: bold; font-size: 13px; background: transparent;")
         
-        self.detail_label = QLabel("")
-        self.detail_label.setStyleSheet("color: #a0a0a0; font-size: 11px;")
+        # Separator
+        self.sep_label = QLabel("│")
+        self.sep_label.setStyleSheet("color: rgba(255, 255, 255, 50); font-size: 12px; background: transparent;")
         
-        self.top_row.addWidget(self.dot)
-        self.top_row.addWidget(self.title_label)
-        self.top_row.addStretch()
-        self.top_row.addWidget(self.detail_label)
+        # Status Message
+        self.status_label = QLabel("Ready")
+        self.status_label.setStyleSheet("color: #d1d5db; font-size: 13px; background: transparent;")
         
-        self.main_layout.addLayout(self.top_row)
+        # Spacer
+        self.container_layout.addWidget(self.dot)
+        self.container_layout.addWidget(self.title_label)
+        self.container_layout.addWidget(self.sep_label)
+        self.container_layout.addWidget(self.status_label)
+        self.container_layout.addStretch()
         
-        # Expanded content (hidden by default)
-        self.expanded_content = QWidget()
-        self.expanded_layout = QVBoxLayout(self.expanded_content)
-        self.expanded_layout.setContentsMargins(0, 0, 0, 0)
-        
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setFixedHeight(4)
-        self.progress_bar.setTextVisible(False)
-        self.progress_bar.setStyleSheet("""
-            QProgressBar { background-color: #303030; border-radius: 2px; }
-            QProgressBar::chunk { background-color: #7b5cff; border-radius: 2px; }
+        # Action Button (Open Status)
+        self.status_btn = QPushButton("≡")
+        self.status_btn.setFixedSize(24, 24)
+        self.status_btn.setStyleSheet("""
+            QPushButton {
+                background-color: transparent;
+                color: rgba(255,255,255,150);
+                font-size: 15px;
+                border-radius: 4px;
+            }
+            QPushButton:hover {
+                background-color: rgba(255, 255, 255, 20);
+                color: white;
+            }
         """)
-        self.progress_bar.setVisible(False)
         
-        self.actions_layout = QHBoxLayout()
-        self.actions_layout.setSpacing(10)
+        # Since we don't have direct access to SelfStateWindow here, we'll emit a signal or use global routing.
+        # But we can also just emit an action_requested signal that the UIController handles.
+        self.status_btn.clicked.connect(lambda: self.action_requested.emit("open_status"))
+        self.container_layout.addWidget(self.status_btn)
         
-        self.expanded_layout.addWidget(self.progress_bar)
-        self.expanded_layout.addLayout(self.actions_layout)
+        # Close Button
+        self.close_btn = QPushButton("×")
+        self.close_btn.setFixedSize(28, 28)
+        self.close_btn.setStyleSheet("""
+            QPushButton {
+                background-color: transparent;
+                color: rgba(255,255,255,150);
+                font-size: 20px;
+                border-radius: 6px;
+            }
+            QPushButton:hover {
+                background-color: rgba(255, 255, 255, 20);
+                color: white;
+            }
+        """)
+        self.close_btn.clicked.connect(self.hide)
+        self.container_layout.addWidget(self.close_btn)
         
-        self.expanded_content.setVisible(False)
-        self.main_layout.addWidget(self.expanded_content)
+        self.main_layout.addWidget(self.container)
         
-        # Apply drop shadow
+        # Drop Shadow
         shadow = QGraphicsDropShadowEffect(self)
         shadow.setBlurRadius(20)
         shadow.setXOffset(0)
         shadow.setYOffset(10)
         shadow.setColor(QColor(0, 0, 0, 150))
-        self.setGraphicsEffect(shadow)
+        self.container.setGraphicsEffect(shadow)
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         
-        # Background pill
         path = QPainterPath()
         rect = self.rect()
         
-        # Corner radius depends on height (fully rounded if compact)
-        radius = min(rect.width(), rect.height()) / 2.0 if not self.is_expanded else 20.0
-        
-        # Determine background color by state
-        bg_color = QColor(15, 12, 22, 240) # Dark slightly transparent
-        if self.current_dock_state in [DockState.ACTION_REQUIRED, DockState.NOTIFICATION] or self.current_brain_state == "error":
-            bg_color = QColor(40, 10, 15, 240) # Reddish
-        
-        path.addRoundedRect(rect, radius, radius)
+        # Determine background color based on state
+        bg_color = QColor(24, 22, 34, 245)
+        if self.current_dock_state in [DockState.ACTION_REQUIRED, DockState.ERROR, DockState.ATTENTION]:
+            bg_color = QColor(40, 10, 15, 245)  # Error/Attention Reddish
+        elif self.current_dock_state == DockState.SUCCESS:
+            bg_color = QColor(10, 40, 20, 245)  # Success Greenish
+            
+        path.addRoundedRect(rect, 16, 16)
         painter.fillPath(path, bg_color)
         
-        # Subtle border
-        painter.setPen(QColor(255, 255, 255, 30))
+        painter.setPen(QColor(255, 255, 255, 40))
         painter.drawPath(path)
 
     def anchor_top_center(self):
-        screen = self.screen().availableGeometry()
+        screen = QApplication.primaryScreen().availableGeometry()
         x = screen.x() + (screen.width() - self.width()) // 2
         y = screen.y() + 20
         self.move(x, y)
+
+    def mousePressEvent(self, event):
+        # Allow dragging the dock
+        if event.button() == Qt.LeftButton:
+            self.drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() == Qt.LeftButton and hasattr(self, 'drag_pos'):
+            self.move(event.globalPosition().toPoint() - self.drag_pos)
+            event.accept()
 
     def update_presence(self, state, data):
         self.current_brain_state = state
@@ -142,134 +169,43 @@ class DockWindow(QWidget):
             self.set_dock_state(DockState.HIDDEN)
             return
             
-        # Determine target state
-        if state in ["attention", "error", "waiting", "needs_attention", "waiting_for_user"]:
-            self.set_dock_state(DockState.ACTION_REQUIRED)
-        else:
-            if self.current_dock_state not in [DockState.EXPANDED_STATUS, DockState.ACTION_REQUIRED]:
-                self.set_dock_state(DockState.COMPACT_STATUS)
-        
-        # Update text
-        if state == "listening":
-            self.title_label.setText("Listening...")
-            self.detail_label.setText("")
-        elif state == "thinking":
-            self.title_label.setText(f"Thinking ({data.get('provider', '')})")
-            self.detail_label.setText("")
+        if state in ["attention", "needs_attention", "waiting_for_user"]:
+            self.set_dock_state(DockState.ATTENTION)
+        elif state == "error":
+            self.set_dock_state(DockState.ERROR)
+        elif state == "success":
+            self.set_dock_state(DockState.SUCCESS)
         elif state == "working":
-            self.title_label.setText(data.get("task", "Working..."))
-            self.detail_label.setText(data.get("step", ""))
+            self.set_dock_state(DockState.WORKING)
+        elif state == "waiting":
+            self.set_dock_state(DockState.WAITING)
         else:
-            self.title_label.setText(state.capitalize())
-            self.detail_label.setText(data.get("task", ""))
+            self.set_dock_state(DockState.WORKING)
             
-        # Update actions
-        self.clear_actions()
-        if state == "working":
-            if data.get("can_pause"):
-                self.add_action_button("Pause", "pause")
-            self.add_action_button("Stop", "stop", "#ff4d4d")
-            
-        if "progress" in data:
-            self.progress_bar.setVisible(True)
-            self.progress_bar.setValue(int(max(0, min(100, data["progress"]))))
-        else:
-            self.progress_bar.setVisible(False)
-        
-        # Force repaint for color changes
-        self.update()
+        msg = data.get("message", state.capitalize()) if data else state.capitalize()
+        self.status_label.setText(msg)
 
-    def set_dock_state(self, state: DockState):
-        if self.current_dock_state == state:
-            return
-            
+    def set_dock_state(self, state):
         self.current_dock_state = state
         
         if state == DockState.HIDDEN:
-            self.collapse()
             self.hide()
-        elif state == DockState.COMPACT_STATUS:
+            return
+            
+        if state == DockState.WORKING:
+            self.dot.setStyleSheet("background-color: #3b82f6; border-radius: 6px;") # Blue
+        elif state == DockState.ATTENTION or state == DockState.WAITING:
+            self.dot.setStyleSheet("background-color: #f59e0b; border-radius: 6px;") # Orange
+        elif state == DockState.SUCCESS:
+            self.dot.setStyleSheet("background-color: #10b981; border-radius: 6px;") # Green
+        elif state == DockState.ERROR:
+            self.dot.setStyleSheet("background-color: #ef4444; border-radius: 6px;") # Red
+        else:
+            self.dot.setStyleSheet("background-color: #7b5cff; border-radius: 6px;") # Purple
+            
+        # Ensure it's correctly anchored if it was hidden
+        if self.isHidden():
+            self.anchor_top_center()
             self.show()
-            self.collapse()
-        elif state == DockState.EXPANDED_STATUS or state == DockState.ACTION_REQUIRED:
-            self.show()
-            self.expand()
-
-    def clear_actions(self):
-        while self.actions_layout.count():
-            child = self.actions_layout.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
-
-    def add_action_button(self, label, action_id, color="#404040"):
-        btn = QPushButton(label)
-        btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {color};
-                color: white;
-                border: none;
-                border-radius: 5px;
-                padding: 5px 10px;
-                font-size: 11px;
-            }}
-            QPushButton:hover {{
-                background-color: #505050;
-            }}
-        """)
-        btn.clicked.connect(lambda: self.action_requested.emit(action_id))
-        self.actions_layout.addWidget(btn)
-
-    def expand(self):
-        if self.is_expanded: return
-        if self.anim and self.anim.state() == QAbstractAnimation.Running:
-            self.anim.stop()
-        self.is_expanded = True
-        
-        self.anim = QPropertyAnimation(self, b"geometry")
-        self.anim.setDuration(300)
-        self.anim.setEasingCurve(QEasingCurve.OutExpo)
-        
-        # Target geometry (keep center anchored)
-        screen = self.screen().availableGeometry()
-        x = screen.x() + (screen.width() - DOCK_WIDTH_EXPANDED) // 2
-        y = screen.y() + 20
-        target = QRect(x, y, DOCK_WIDTH_EXPANDED, DOCK_HEIGHT_EXPANDED)
-        
-        self.anim.setEndValue(target)
-        self.anim.valueChanged.connect(self.update) # Repaint during animation for radius change
-        self.anim.finished.connect(lambda: self.expanded_content.setVisible(True))
-        self.anim.start()
-
-    def collapse(self):
-        if not self.is_expanded: return
-        if self.anim and self.anim.state() == QAbstractAnimation.Running:
-            self.anim.stop()
-        self.is_expanded = False
-        self.expanded_content.setVisible(False)
-        
-        self.anim = QPropertyAnimation(self, b"geometry")
-        self.anim.setDuration(300)
-        self.anim.setEasingCurve(QEasingCurve.OutExpo)
-        
-        screen = self.screen().availableGeometry()
-        x = screen.x() + (screen.width() - DOCK_WIDTH_COMPACT) // 2
-        y = screen.y() + 20
-        target = QRect(x, y, DOCK_WIDTH_COMPACT, DOCK_HEIGHT_COMPACT)
-        
-        self.anim.setEndValue(target)
-        self.anim.valueChanged.connect(self.update)
-        self.anim.start()
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            if self.anim and self.anim.state() == QAbstractAnimation.Running:
-                return # Ignore clicks while animating
-                
-            if self.current_dock_state == DockState.ACTION_REQUIRED:
-                # Proactive message handoff to Chat
-                self.action_requested.emit("open_chat")
-                self.set_dock_state(DockState.HIDDEN)
-            elif self.is_expanded:
-                self.set_dock_state(DockState.COMPACT_STATUS)
-            else:
-                self.set_dock_state(DockState.EXPANDED_STATUS)
+            
+        self.update() # Force repaint for background color

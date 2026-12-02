@@ -149,17 +149,8 @@ def focus_window(app_name: str) -> str:
 
 
 def list_open_windows() -> str:
-    """Tool function exposed to the AI - reuses
-    brain/perception/all_windows.py rather than re-implementing
-    enumeration a second time here.
-    """
-
-    titles = get_all_windows()
-
-    if not titles:
-        return "No open windows detected."
-
-    return "Open windows:\n" + "\n".join(f"- {t}" for t in titles)
+    """Alias for list_windows."""
+    return list_windows()
 
 
 def minimize_window(app_name: str) -> str:
@@ -208,12 +199,136 @@ def move_resize_window(app_name: str, x: int = None, y: int = None, width: int =
     return f"Moved/Resized '{window.title}'."
 
 
+import psutil
+from typing import Dict, List, Any
+
+# We avoid re-typing GetWindowRect to avoid conflicting with pygetwindow
+
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+
+user32.IsZoomed.argtypes = [wintypes.HWND]
+user32.IsZoomed.restype = wintypes.BOOL
+
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
+
+SM_CXSCREEN = 0
+SM_CYSCREEN = 1
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+def get_screen_info() -> str:
+    """Gets the dimensions of the primary screen and virtual screen (multi-monitor)."""
+    try:
+        width = user32.GetSystemMetrics(SM_CXSCREEN)
+        height = user32.GetSystemMetrics(SM_CYSCREEN)
+        v_x = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+        v_y = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        v_width = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+        v_height = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+        return (f"Primary Display: {width}x{height}\n"
+                f"Virtual Screen (All monitors): Bounds(x={v_x}, y={v_y}, width={v_width}, height={v_height})")
+    except Exception as e:
+        return f"Failed to get screen info: {e}"
+
+
+def _get_window_metadata(hwnd: int) -> Dict[str, Any]:
+    """Retrieves structured metadata for a given window handle."""
+    if not hwnd or not user32.IsWindowVisible(hwnd):
+        return None
+        
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return None
+        
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    title = buf.value
+    
+    # Filter out common invisible system windows that have titles
+    if title in ("Program Manager", "Settings", "Microsoft Text Input Application"):
+        return None
+        
+    rect = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    # Filter out weird 0-sized windows
+    if rect.right - rect.left <= 0 or rect.bottom - rect.top <= 0:
+        return None
+        
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    
+    app_name = "Unknown"
+    if pid.value > 0:
+        try:
+            p = psutil.Process(pid.value)
+            app_name = p.name()
+        except Exception:
+            pass
+            
+    is_minimized = user32.IsIconic(hwnd) != 0
+    is_maximized = user32.IsZoomed(hwnd) != 0
+    state = "Minimized" if is_minimized else ("Maximized" if is_maximized else "Normal")
+    
+    return {
+        "hwnd": hwnd,
+        "title": title,
+        "pid": pid.value,
+        "app": app_name,
+        "bounds": {"left": rect.left, "top": rect.top, "right": rect.right, "bottom": rect.bottom},
+        "state": state
+    }
+
 def get_active_window() -> str:
+    """Returns structured information about the currently active foreground window."""
     hwnd = user32.GetForegroundWindow()
-    if hwnd:
+    if not hwnd:
+        return "No active window detected."
+        
+    meta = _get_window_metadata(hwnd)
+    if not meta:
+        # Fallback if metadata extraction fails or it's a window we normally filter
         length = user32.GetWindowTextLengthW(hwnd)
         if length > 0:
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
-            return buf.value
-    return "No active window detected."
+            return f"Active Window Title: {buf.value} (Handle: {hwnd})"
+        return f"Active Window Handle: {hwnd} (No title)"
+        
+    b = meta['bounds']
+    return (f"Active Window:\n"
+            f"- Title: {meta['title']}\n"
+            f"- App: {meta['app']} (PID: {meta['pid']})\n"
+            f"- Handle: {meta['hwnd']}\n"
+            f"- State: {meta['state']}\n"
+            f"- Bounds: L:{b['left']}, T:{b['top']}, R:{b['right']}, B:{b['bottom']}")
+
+def list_windows() -> str:
+    """Returns a structured list of visible, usable windows."""
+    EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    
+    windows = []
+    
+    def foreach_window(hwnd, lParam):
+        meta = _get_window_metadata(hwnd)
+        if meta:
+            windows.append(meta)
+        return True
+        
+    user32.EnumWindows(EnumWindowsProc(foreach_window), 0)
+    
+    if not windows:
+        return "No open windows detected."
+        
+    lines = ["Visible Usable Windows:"]
+    for w in windows:
+        b = w['bounds']
+        lines.append(f"[{w['hwnd']}] {w['title']} | App: {w['app']} | State: {w['state']} | Bounds: {b['left']},{b['top']},{b['right']},{b['bottom']}")
+        
+    return "\n".join(lines)

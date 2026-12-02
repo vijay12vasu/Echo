@@ -1,23 +1,32 @@
 // ==WindhawkMod==
 // @id              echoai-taskbar-status
-// @name            EchoAI Taskbar Status
-// @description     Shows EchoAI agent status on the Windows taskbar progress bar
+// @name            Echo Taskbar Status
+// @description     Shows Echo status on the Windows taskbar progress bar
 // @version         1.0.0
-// @author          EchoAI
+// @author          Echo
 // @include         explorer.exe
 // @architecture    x86-64
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
 /*
-# EchoAI Taskbar Status
+# Echo Taskbar Status
 
-This mod polls EchoAI's local status endpoint at `http://127.0.0.1:8765/status`
-and maps the agent's presence state to the Windows taskbar progress bar.
+This optional progress-bar mod polls Echo's structured endpoint at
+`http://127.0.0.1:8765/status` and maps the presence state to Windows taskbar
+progress. It parses the JSON and does not render the response body as text.
+
+For a Windhawk Web Content Item or other consumer that displays the HTTP
+response body directly, use `http://127.0.0.1:8765/display-status`. That
+endpoint returns only a short plain-text label. Pointing a body-rendering item
+at `/status` displays the structured JSON by design. If the status server is
+unavailable, configure that text item to show `Echo • Status unavailable` if
+the item supports a fallback value. The progress-bar mod clears its stale
+progress indication when Echo cannot be reached.
 
 ## State Mapping
 
-| EchoAI State | Taskbar Appearance |
+| Echo State | Taskbar Appearance |
 |---|---|
 | idle | No progress bar |
 | thinking | Pulsing green (indeterminate) |
@@ -29,12 +38,12 @@ and maps the agent's presence state to the Windows taskbar progress bar.
 
 ## Requirements
 
-- EchoAI must be running with the status server enabled
-- The EchoAI window must be visible in the taskbar
+- Echo must be running with the status server enabled
+- The Echo window must be visible in the taskbar
 
 ## Notes
 
-- This mod is OPTIONAL. EchoAI also has a built-in ITaskbarList3 bridge
+- This mod is OPTIONAL. Echo also has a built-in ITaskbarList3 bridge
   that provides the same functionality without Windhawk.
 - All data from the endpoint is treated as untrusted.
 - Connection failures are handled silently with exponential backoff.
@@ -164,7 +173,7 @@ static int MapStateToTBPF(const std::string& state) {
 // Fetch status from Echo's local endpoint
 static std::string FetchStatus(int connectTimeoutMs, int readTimeoutMs) {
     HINTERNET hSession = InternetOpenA(
-        "EchoAI-Windhawk/1.0",
+        "Echo-Windhawk/1.0",
         INTERNET_OPEN_TYPE_DIRECT,
         nullptr, nullptr, 0
     );

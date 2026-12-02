@@ -11,12 +11,46 @@ movement alone (move_to, scroll) can't change any state, so it stays
 ungated - same risk tier as focus_window.
 """
 
+from enum import Enum
+
 REQUIRES_CONFIRMATION = {
-    "click_ui_element",
-    "type_into_ui_element",
-    "click_at",
+    # UI Interaction
+    "click",
     "type_text",
     "hotkey",
+    "press_key",
+    "paste_text",
+    "close_window",
+
+    # Web Interaction
     "click_web_element",
     "type_into_web_element",
-}
+
+    # File Modification
+    "write_file",
+    "append_file",
+    "delete_file",
+    "delete_folder",
+    "rename_file",
+    "move_file",
+    "copy_file",
+
+    # Process
+    "terminate_process",
+    "manage_windows_service",
+}class FileWriteRisk(str, Enum):
+    CREATE_NEW_FILE = "CREATE_NEW_FILE"
+    OVERWRITE_EXISTING_FILE = "OVERWRITE_EXISTING_FILE"
+    APPEND_EXISTING_FILE = "APPEND_EXISTING_FILE"
+    OTHER_WRITE_OPERATION = "OTHER_WRITE_OPERATION"
+
+
+def classify_file_write_risk(name: str, *, target_exists: bool = False, overwrite: bool = False) -> FileWriteRisk:
+    """Classify file writes; ToolExecutor applies the trusted-intent exception."""
+    if name == "append_file":
+        return FileWriteRisk.APPEND_EXISTING_FILE
+    if name != "write_file":
+        return FileWriteRisk.OTHER_WRITE_OPERATION
+    if target_exists or overwrite:
+        return FileWriteRisk.OVERWRITE_EXISTING_FILE
+    return FileWriteRisk.CREATE_NEW_FILE

@@ -1,12 +1,16 @@
 .env
 database/*.json
 database/*.db
+database/*.ready
+database/*.ui_ready
+database/*.log
+data/
 __pycache__/
 *.pyc
 *.pyo
 .venv/
 venv/
-logs/*.log
+logs/
 generated_files/
 
 # Workspace Cleanup Additions
@@ -17,10 +21,7 @@ llama_cpp/
 models/
 /*.log
 /*.txt
-logs/*.png
-logs/ui_audit/
 /*_report.md
-/PROJECT_STATE.md
 /app_cache.json
 /benchmark_results.json
 /test_*.py
@@ -38,3 +39,7 @@ tools/ui_audit/
 /test_conversation_state.json
 /test_transparency.html
 /diagnostic_logger.py
+tmp_chrome_profile*/
+.pytest_cache/
+chrome_host/*.log
+/phi4_mini_benchmark_results.json

@@ -32,15 +32,15 @@ def test_context_analyzer_retrieval(tmp_path, monkeypatch):
 
     mem = MagicMock()
     mem.recent_conversation.return_value = [{"user": "Hi", "assistant": "Hello"}]
-    mem.project_data.return_value = {"EchoAI": {"current_focus": "Router", "recent_problems": [], "decisions": []}}
+    mem.project_data.return_value = {"Echo": {"current_focus": "Router", "recent_problems": [], "decisions": []}}
 
     analyzer = ContextAnalyzer(mem)
 
     # Seed knowledge base with some data
-    analyzer.kb.add_conversation_exchange("session1", "EchoAI", "I'm fixing the planner bug", "Got it.", "2026-08-16T10:00:00")
+    analyzer.kb.add_conversation_exchange("session1", "Echo", "I'm fixing the planner bug", "Got it.", "2026-08-16T10:00:00")
 
     # Test retrieval
-    res = analyzer.analyze("that bug is back", current_project="EchoAI")
+    res = analyzer.analyze("that bug is back", current_project="Echo")
     history_ctx = res["history_context"]
 
     # Should include the recent convo
@@ -49,7 +49,7 @@ def test_context_analyzer_retrieval(tmp_path, monkeypatch):
     assert "fixing the planner bug" in history_ctx
 
     # Situational context
-    assert "Active Project: EchoAI" in res["situational_context"]
+    assert "Active Project: Echo" in res["situational_context"]
     assert "Router" in res["situational_context"]
 
 def test_summarizer(tmp_path, monkeypatch):

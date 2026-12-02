@@ -41,9 +41,11 @@ def test_local_mode_fallback():
     router = setup_router()
     router.force_local_mode = True
 
-    # Mock local_qwen to fail
+    # Mock local_qwen and phi4_mini to fail
     if "local_qwen" in router.providers:
         router.providers["local_qwen"].generate.side_effect = Exception("Local Qwen failed")
+    if "phi4_mini" in router.providers:
+        router.providers["phi4_mini"].generate.side_effect = Exception("phi4_mini failed")
 
     response = router.generate("SIMPLE_CHAT", "this is a test prompt")
     # If ollama is in the chain, it should pick it up
@@ -60,6 +62,8 @@ def test_local_mode_total_failure():
         router.providers["local_qwen"].generate.side_effect = Exception("Fail")
     if "ollama" in router.providers:
         router.providers["ollama"].generate.side_effect = Exception("Fail")
+    if "phi4_mini" in router.providers:
+        router.providers["phi4_mini"].generate.side_effect = Exception("Fail")
 
     response = router.generate("SIMPLE_CHAT", "this is a test prompt")
     # Should not fall back to cloud, should return the local-specific failure message

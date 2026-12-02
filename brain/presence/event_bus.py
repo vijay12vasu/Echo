@@ -13,6 +13,7 @@ threading.Timer for coalesced event delivery.
 
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Any
 
@@ -26,6 +27,13 @@ class PresenceEvent:
     data: dict = field(default_factory=dict)
     timestamp: float = field(default_factory=time.time)
     coalesce_key: str = ""  # Events with the same key within a window get merged
+    event_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    deduplication_key: str = ""
+    deduplication_seconds: float = 2.0
+    expires_at: Optional[float] = None
+    requires_user_attention: bool = False
+    requires_user_input: bool = False
+    message: str = ""
 
 
 class PresenceEventBus:
@@ -92,6 +100,8 @@ class PresenceEventBus:
         unless the event has a coalesce_key, in which case delivery
         is deferred by COALESCE_WINDOW_MS to merge rapid updates.
         """
+        if event.expires_at is not None and event.expires_at <= time.time():
+            return
         if self._is_duplicate(event):
             return
         
@@ -103,14 +113,18 @@ class PresenceEventBus:
     def _is_duplicate(self, event: PresenceEvent) -> bool:
         """Check if an identical event was emitted very recently."""
         now = time.time()
-        data_hash = hash(str(sorted(event.data.items())) if event.data else "")
-        event_sig = (event.type, event.source, data_hash)
+        if event.deduplication_key:
+            event_sig = ("dedupe", event.deduplication_key)
+        else:
+            data_hash = hash(str(sorted(event.data.items())) if event.data else "")
+            event_sig = (event.type, event.source, data_hash)
+        dedupe_seconds = max(0.0, float(getattr(event, "deduplication_seconds", self.DEDUP_WINDOW_S)))
         
         with self._lock:
             # Prune old entries
             self._recent_events = [
                 (ts, *sig) for ts, *sig in self._recent_events
-                if now - ts < self.DEDUP_WINDOW_S
+                if now - ts < dedupe_seconds
             ]
             
             for ts, *sig in self._recent_events:

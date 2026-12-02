@@ -14,6 +14,7 @@ Simple requests bypass the orchestrator entirely.
 """
 
 import time
+import threading
 from typing import Optional
 
 from .models import TaskState, TaskStatus, ActionRecord, FailureCategory
@@ -50,6 +51,9 @@ class AgentOrchestrator:
 
         # Active runs dictionary mapped by task_id
         self.active_runs: dict[str, TaskState] = {}
+        self._run_state_lock = threading.RLock()
+        self._terminal_event_lock = threading.RLock()
+        self._terminal_events_emitted: set[str] = set()
 
     # ------------------------------------------------------------------
     # Public API
@@ -66,8 +70,11 @@ class AgentOrchestrator:
         is_short = (complexity == TaskComplexity.SHORT_WORKFLOW)
         if resume_task:
             run = resume_task
-            self.active_runs[run.task_id] = run
-            run.status = TaskStatus.ANALYZING
+            with self._run_state_lock:
+                if run.cancellation_requested or run.status == TaskStatus.CANCELLED:
+                    return run.final_result or "Task cancelled by user."
+                self.active_runs[run.task_id] = run
+                run.status = TaskStatus.ANALYZING
             self.ai._notify("Resuming interrupted task...")
             
             # Restore plan if it exists
@@ -113,6 +120,7 @@ class AgentOrchestrator:
             except Exception as e:
                 run.status = TaskStatus.FAILED
                 run.final_result = f"Error during planning: {e}"
+                self._emit_terminal_progress(run, None)
                 self._checkpoint(run, None, context)
                 if run.task_id in self.active_runs:
                     del self.active_runs[run.task_id]
@@ -123,14 +131,8 @@ class AgentOrchestrator:
             if not plan.steps:
                 run.status = TaskStatus.FAILED
                 run.final_result = "Could not generate a plan for this task."
+                self._emit_terminal_progress(run, None)
                 
-                # Presence Event: Failed
-                try:
-                    from brain.presence.event_bus import PresenceEventBus, PresenceEvent
-                    PresenceEventBus().emit(PresenceEvent(type="task_failed", source="orchestrator", priority=3, data={"task": run.original_task, "status": run.status}))
-                except Exception:
-                    pass
-
                 self._checkpoint(run, plan, context)
                 if run.task_id in self.active_runs:
                     del self.active_runs[run.task_id]
@@ -150,29 +152,11 @@ class AgentOrchestrator:
             
         self._checkpoint(run, plan, context)
 
-        # Presence Event: Started
-        try:
-            from brain.presence.event_bus import PresenceEventBus, PresenceEvent
-            PresenceEventBus().emit(PresenceEvent(type="task_started", source="orchestrator", priority=2, data={"task": run.original_task, "task_id": run.run_id}))
-        except Exception:
-            pass
-
         # ---- STEP LOOP ----
         result = self._execute_plan(run, plan, context)
 
-        # Presence Event: Completed/Failed
-        if run.status == TaskStatus.COMPLETED:
-            try:
-                from brain.presence.event_bus import PresenceEventBus, PresenceEvent
-                PresenceEventBus().emit(PresenceEvent(type="task_completed", source="orchestrator", priority=2, data={"task": run.original_task}))
-            except Exception:
-                pass
-        elif run.status in [TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.TIMED_OUT]:
-            try:
-                from brain.presence.event_bus import PresenceEventBus, PresenceEvent
-                PresenceEventBus().emit(PresenceEvent(type="task_failed", source="orchestrator", priority=3, data={"task": run.original_task, "status": run.status}))
-            except Exception:
-                pass
+        if run.is_terminal():
+            self._emit_terminal_progress(run, plan)
 
         if run.task_id in self.active_runs and run.is_terminal():
             del self.active_runs[run.task_id]
@@ -208,82 +192,175 @@ class AgentOrchestrator:
         return "Task resumed."
         
     def resume_and_run_pending(self, task_id: str, pending_action: dict) -> str:
-        """
-        Resumes a paused task, but executes its pending tool action inside the newly
-        spawned background thread rather than the UI thread.
-        """
-        if task_id not in self.active_runs:
-            return "Task not found."
-            
-        run = self.active_runs[task_id]
-        if run.status != TaskStatus.WAITING_CONFIRMATION:
-            return "Task is not waiting for confirmation."
-            
-        # We need the background thread to run the pending action, verify it, and continue.
-        # But `self.execute` just calls `_execute_plan`.
-        # If we just mutate the run state and schedule a wrapper that runs the tool then resumes,
-        # it will perfectly decouple it from the UI thread!
-        
+        """Claim the waiting task, execute its held action once, then continue that run."""
+        with self._run_state_lock:
+            run = self.active_runs.get(task_id)
+            if run is None:
+                return "Task not found."
+            if run.status != TaskStatus.WAITING_CONFIRMATION:
+                return f"Task is not waiting for confirmation (status: {run.status.value})."
+            if pending_action.get("task_id") != task_id:
+                return "The confirmation does not match this task."
+
+            try:
+                plan = self._restore_confirmation_plan(run)
+            except Exception as exc:
+                return self._fail_confirmation_resume(run, None, f"Could not restore the waiting step: {exc}")
+
+            action_name = pending_action.get("name")
+            action_args = dict(pending_action.get("arguments") or {})
+            action_args.pop("bypass_confirmation", None)
+            def _same_arguments(step):
+                step_args = dict(step.arguments or {})
+                step_args.pop("bypass_confirmation", None)
+                return step_args == action_args
+            blocked_step = next((
+                step for step in plan.steps
+                if step.status == StepStatus.PENDING
+                and step.tool_name == action_name
+                and _same_arguments(step)
+            ), None)
+            if blocked_step is None:
+                return self._fail_confirmation_resume(
+                    run, plan, "The confirmed action no longer matches a pending task step."
+                )
+
+            step_index = plan.steps.index(blocked_step) + 1
+            run.status = TaskStatus.EXECUTING
+            blocked_step.status = StepStatus.RUNNING
+            blocked_step._ui_status = "active"
+            plan.state = ExecutionState.OBSERVING
+            self._checkpoint(run, plan, run.current_task_context)
+            self._emit_progress(run, plan, "task_confirmation_received")
+            self._emit_progress(run, plan, "action_started")
+
         def background_resume():
             try:
-                run.status = TaskStatus.EXECUTING
-                self._emit_progress(run, None, "action_started")
-                
-                # Execute tool
-                result = self.executor.tool_executor.run_pending(pending_action)
-                
-                # Directly apply result to the plan step just like resume_task_with_result
-                if run.current_plan_dict:
-                    from brain.agent.models import Plan, PlanStep, StepStatus, ExecutionState
-                    steps = []
-                    for s_dict in run.current_plan_dict.get('steps', []):
-                        steps.append(PlanStep(**{k:v for k,v in s_dict.items() if k != 'status'}))
-                        steps[-1].status = StepStatus(s_dict['status']) if isinstance(s_dict['status'], str) else s_dict['status']
-                    plan = Plan(goal=run.current_plan_dict.get('goal', ''), steps=steps)
-                    plan.state = ExecutionState.IN_PROGRESS
-                    
-                    pending = next((s for s in plan.steps if s.status == StepStatus.PENDING), None)
-                    if pending:
-                        pending.status = StepStatus.SUCCESS
-                        pending.result = result
-                        run.status = TaskStatus.EXECUTING
+                with self._run_state_lock:
+                    if run.cancellation_requested or run.status == TaskStatus.CANCELLED:
+                        return
+                    # Serialize the safe-boundary check with cancel(): once
+                    # the held action starts, cancellation waits for it to
+                    # finish and prevents every subsequent plan step.
+                    action_result = self.executor.tool_executor.run_pending_action(pending_action)
+                result = str(action_result.result or "")
+
+                with self._run_state_lock:
+                    if run.cancellation_requested or run.status == TaskStatus.CANCELLED:
                         self._checkpoint(run, plan, run.current_task_context)
-                
-                # Now resume the normal orchestrator loop
+                        return
+                    if action_result.success:
+                        blocked_step.status = StepStatus.SUCCESS
+                        blocked_step._ui_status = "completed"
+                        blocked_step.result = result
+                        run.record_action(ActionRecord(
+                            step_index=step_index,
+                            action=blocked_step.tool_name or "none",
+                            args_summary=self._safe_args(blocked_step.arguments),
+                            start_time=time.monotonic(),
+                            result=result[:200],
+                            verification_result="Confirmed tool operation completed successfully.",
+                        ))
+                        self._checkpoint(run, plan, run.current_task_context)
+                        self._emit_progress(run, plan, "action_completed")
+                    else:
+                        self._fail_confirmation_resume(
+                            run, plan, action_result.error or result or "The confirmed action failed.",
+                            step=blocked_step, step_index=step_index,
+                        )
+                        return
+
+                # Continue the same TaskState and restored plan after the blocked step.
                 self.execute(run.original_task, run.current_task_context, run)
-                
-            except Exception as e:
-                run.status = TaskStatus.FAILED
-                run.final_result = f"Error during background execution: {e}"
-                
-        from execution.scheduler import scheduler, Priority
-        scheduler.submit(Priority.NORMAL, background_resume)
-        return "Task resuming in background."
+            except Exception as exc:
+                with self._run_state_lock:
+                    if run.status != TaskStatus.CANCELLED:
+                        self._fail_confirmation_resume(
+                            run, plan, f"Resumed execution failed: {exc}",
+                            step=blocked_step, step_index=step_index,
+                        )
+
+        try:
+            from execution.scheduler import scheduler, Priority
+            scheduler.submit(Priority.NORMAL, background_resume)
+        except Exception as exc:
+            with self._run_state_lock:
+                return self._fail_confirmation_resume(
+                    run, plan, f"Could not schedule the confirmed task: {exc}",
+                    step=blocked_step, step_index=step_index,
+                )
+        return f"✅ Confirmation received. Resuming task {task_id} at Step {step_index}/{run.total_steps}."
+
+    def _restore_confirmation_plan(self, run: TaskState) -> Plan:
+        if not run.current_plan_dict:
+            raise ValueError("the saved task has no plan")
+        plan_data = run.current_plan_dict
+        plan = Plan(goal=plan_data.get("goal", run.original_task))
+        state = plan_data.get("state", ExecutionState.OBSERVING.value)
+        try:
+            plan.state = ExecutionState(state)
+        except ValueError:
+            plan.state = ExecutionState.OBSERVING
+        plan.cancelled = bool(plan_data.get("cancelled", False))
+        for step_data in plan_data.get("steps", []):
+            clean = {key: value for key, value in step_data.items() if key != "_ui_status"}
+            if isinstance(clean.get("status"), str):
+                clean["status"] = StepStatus(clean["status"])
+            step = PlanStep(**clean)
+            step._ui_status = step_data.get("_ui_status") or (
+                "completed" if step.status in (StepStatus.SUCCESS, StepStatus.COMPLETED, StepStatus.SKIPPED)
+                else "pending"
+            )
+            plan.steps.append(step)
+        return plan
+
+    def _fail_confirmation_resume(self, run, plan, reason, step=None, step_index=None):
+        run.status = TaskStatus.FAILED
+        step = step or next((item for item in (plan.steps if plan else []) if item.status == StepStatus.RUNNING), None)
+        step_index = step_index or (plan.steps.index(step) + 1 if step and plan else run.current_step or 1)
+        if step:
+            step.status = StepStatus.FAILED
+            step._ui_status = "failed"
+            step.result = str(reason)
+        run.final_result = f"Task failed at Step {step_index}/{run.total_steps}: {reason}"
+        run.record_action(ActionRecord(
+            step_index=step_index,
+            action=(step.tool_name if step else "confirmed_action") or "confirmed_action",
+            result=str(reason)[:200],
+            failure=str(reason),
+        ))
+        self._checkpoint(run, plan, run.current_task_context)
+        self._emit_terminal_progress(run, plan)
+        self.active_runs.pop(run.task_id, None)
+        return run.final_result
 
     def cancel(self, task_id: Optional[str] = None) -> str:
         """Safely cancel the active runs. If task_id is None, cancels all active runs."""
-        if not self.active_runs:
-            return "No active agent task to cancel."
+        with self._run_state_lock:
+            if not self.active_runs:
+                return "No active agent task to cancel."
 
-        if task_id and task_id in self.active_runs:
-            runs_to_cancel = [self.active_runs[task_id]]
-        else:
-            runs_to_cancel = list(self.active_runs.values())
-            
-        results = []
-        for run in runs_to_cancel:
-            run.cancellation_requested = True
-            run.status = TaskStatus.CANCELLED
-            run.final_result = "Task cancelled by user."
-            results.append(f"Agent task '{run.original_task}' cancelled.\n{run.summary()}")
-            self._emit_progress(run, None, "task_cancelled")
-            self._checkpoint(run, None, None)
-            if run.task_id in self.active_runs:
-                del self.active_runs[run.task_id]
+            if task_id and task_id in self.active_runs:
+                runs_to_cancel = [self.active_runs[task_id]]
+            else:
+                runs_to_cancel = list(self.active_runs.values())
+
+            results = []
+            for run in runs_to_cancel:
+                if run.is_terminal():
+                    continue
+                run.cancellation_requested = True
+                run.status = TaskStatus.CANCELLED
+                run.final_result = "Task cancelled by user."
+                results.append(f"Agent task '{run.original_task}' cancelled.\n{run.summary()}")
+                self._emit_terminal_progress(run, None)
+                self._checkpoint(run, None, None)
+                self.active_runs.pop(run.task_id, None)
                 
         try:
             from execution.terminal import cancel_all_processes
-            cancel_all_processes()
+            for run in runs_to_cancel:
+                cancel_all_processes(run.task_id)
         except Exception as e:
             print(f"Failed to cancel active subprocesses: {e}")
                 
@@ -365,14 +442,42 @@ class AgentOrchestrator:
                 return run.final_result
 
             # ---- find next pending step ----
-            pending = next(
-                (s for s in plan.steps if s.status == StepStatus.PENDING),
-                None,
-            )
+            # First, update steps whose dependencies have failed
+            for s in plan.steps:
+                if s.status == StepStatus.PENDING and getattr(s, 'dependencies', None):
+                    for dep_id in s.dependencies:
+                        dep_step = next((x for x in plan.steps if getattr(x, 'step_id', None) == dep_id), None)
+                        if dep_step and dep_step.status in [StepStatus.FAILED, StepStatus.VERIFICATION_FAILED, StepStatus.CANCELLED]:
+                            s.status = StepStatus.CANCELLED
+                            s.result = f"Cancelled due to failed dependency: {dep_id}"
+                            s._ui_status = "failed"
+
+            pending = None
+            for s in plan.steps:
+                if s.status == StepStatus.PENDING:
+                    all_deps_satisfied = True
+                    if getattr(s, 'dependencies', None):
+                        for dep_id in s.dependencies:
+                            dep_step = next((x for x in plan.steps if getattr(x, 'step_id', None) == dep_id), None)
+                            if dep_step and dep_step.status not in [StepStatus.SUCCESS, StepStatus.SKIPPED, StepStatus.COMPLETED]:
+                                all_deps_satisfied = False
+                                break
+                    if all_deps_satisfied:
+                        pending = s
+                        break
+
             if not pending:
-                # All steps completed
+                # Check if there are still pending steps (deadlock)
+                if any(s.status == StepStatus.PENDING for s in plan.steps):
+                    run.status = TaskStatus.FAILED
+                    run.final_result = "Plan execution deadlocked due to circular or unsatisfied dependencies."
+                    self._checkpoint(run, plan, context)
+                    return run.final_result
+
+                # All steps completed or cancelled
                 run.status = TaskStatus.COMPLETED
                 run.final_result = self._summarize(run, plan)
+                self._emit_terminal_progress(run, plan)
                 self._checkpoint(run, plan, context)
                 return run.final_result
 
@@ -477,12 +582,23 @@ class AgentOrchestrator:
         # ---- 3. ACT via existing ToolExecutor ----
         run.status = TaskStatus.EXECUTING
         step.status = StepStatus.RUNNING
-        result = self.executor.tool_executor.execute(
-            step.tool_name, step.arguments
-        )
+        if step.tool_name == "execute_command":
+            step.arguments.setdefault("session_id", run.task_id)
+        tool_executor = self.executor.tool_executor
+        request_context = getattr(tool_executor, "user_request_context", None)
+        if callable(request_context):
+            with request_context(run.original_task):
+                action_result = tool_executor.execute_action(
+                    step.tool_name, step.arguments
+                )
+        else:
+            action_result = tool_executor.execute_action(
+                step.tool_name, step.arguments
+            )
+        result = str(action_result.result)
 
         # ---- 4. Handle permission pause ----
-        if "[This action requires the user to confirm" in result:
+        if action_result.requires_confirmation:
             if getattr(self.executor.tool_executor, "pending_action", None) is not None:
                 self.executor.tool_executor.pending_action["task_id"] = run.task_id
                 
@@ -505,13 +621,29 @@ class AgentOrchestrator:
                 f"Please say 'yes' to proceed, or anything else to cancel."
             )
 
-        # ---- 5. OBSERVE & VERIFY (Selectively) ----
+        # ---- 5. Handle Action Error ----
+        if not action_result.success:
+            return self._handle_failure(
+                run, plan, step, step_idx,
+                action_result.error or result, action_start, pre_context, None
+            )
+
+        # ---- 6. OBSERVE & VERIFY (Selectively) ----
         # Do not add expensive UI analysis after every single trivial action
-        consequential_tools = {"execute_command", "click_at", "type_text", "click_element", "type_into_element", "open_application"}
+        consequential_tools = {"click_at", "type_text", "click_element", "type_into_element", "open_application"}
+        terminal_requires_verification = False
+        if step.tool_name == "execute_command":
+            try:
+                from execution.terminal import validate_command
+                terminal_requires_verification = validate_command(
+                    step.arguments.get("command", ""), step.arguments.get("shell", "powershell")
+                ).requires_confirmation
+            except Exception:
+                terminal_requires_verification = True
         needs_verification = (
             step.retry_count > 0 or 
             step.tool_name in consequential_tools or 
-            "Error" in result or
+            terminal_requires_verification or
             not step.tool_name
         )
         
@@ -520,11 +652,14 @@ class AgentOrchestrator:
         reason = "Assumed successful based on lack of errors."
         
         if needs_verification:
-            run.status = TaskStatus.OBSERVING
-            try:
-                post_context = self.observer.get_snapshot(scopes, force_refresh=True).to_dict()
-            except Exception:
-                post_context = self.observer.observe()
+            if step.tool_name != "execute_command":
+                run.status = TaskStatus.OBSERVING
+                try:
+                    post_context = self.observer.get_snapshot(scopes, force_refresh=True).to_dict()
+                except Exception:
+                    post_context = self.observer.observe()
+            else:
+                post_context = {}
     
             if run.cancellation_requested: return None
             run.status = TaskStatus.VERIFYING
@@ -544,11 +679,6 @@ class AgentOrchestrator:
             return self._handle_failure(
                 run, plan, step, step_idx,
                 f"Verification failed: {reason} (Tool output: {result})", action_start, pre_context, post_context
-            )
-            
-        if "Error" in result and not is_verified:
-            return self._handle_failure(
-                run, plan, step, step_idx, result, action_start, pre_context, post_context
             )
 
         # ---- 8. SUCCESS ----
@@ -665,6 +795,15 @@ class AgentOrchestrator:
             run.status = TaskStatus.FAILED
             step.status = StepStatus.VERIFICATION_FAILED if category.value == "verification_failure" else StepStatus.FAILED
             step.result = error_text
+
+            # Cancel any steps that depend on this one
+            for s in plan.steps:
+                if s.status == StepStatus.PENDING and getattr(s, 'dependencies', None):
+                    if getattr(step, 'step_id', None) in s.dependencies:
+                        s.status = StepStatus.CANCELLED
+                        s.result = f"Cancelled due to failed dependency: {getattr(step, 'step_id', None)}"
+                        s._ui_status = "failed"
+
             run.final_result = (
                 f"Task failed at step {step_idx}: {step.description}\n"
                 f"Error: {error_text}\n"
@@ -725,8 +864,8 @@ class AgentOrchestrator:
         run.status = TaskStatus.FAILED
         step.status = StepStatus.FAILED
         step._ui_status = "failed"
-        self._emit_progress(run, plan, "task_failed")
         run.final_result = f"Task failed: {error_text}"
+        self._emit_progress(run, plan, "task_failed")
         return run.final_result
 
     def resume_task_with_result(self, task_id: str, result: str, context: dict = None) -> str:
@@ -868,14 +1007,68 @@ class AgentOrchestrator:
         if run.recovery_attempts > 0:
             parts.append(f"\n({run.recovery_attempts} recovery attempt(s) were needed)")
 
-        self._emit_progress(run, plan, "task_completed")
         return "\n".join(parts)
 
+    def _emit_terminal_progress(self, run: TaskState, plan: Optional[Plan]):
+        """Publish at most one authoritative terminal event for each task."""
+        event = {
+            TaskStatus.COMPLETED: "task_completed",
+            TaskStatus.FAILED: "task_failed",
+            TaskStatus.CANCELLED: "task_cancelled",
+            TaskStatus.TIMED_OUT: "task_failed",
+        }.get(run.status)
+        if event:
+            self._emit_progress(run, plan, event)
+
     def _emit_progress(self, run: TaskState, plan: Optional[Plan], event: str):
+        if event in ("task_completed", "task_failed", "task_cancelled"):
+            with self._terminal_event_lock:
+                if run.task_id in self._terminal_events_emitted:
+                    return
+                self._terminal_events_emitted.add(run.task_id)
+            if self.memory and hasattr(self.memory, "events"):
+                try:
+                    self.memory.events.add({
+                        "type": "autonomous_task_terminal",
+                        "task_id": run.task_id,
+                        "task": run.original_task,
+                        "status": run.status.value,
+                        "result": run.final_result,
+                        "completed_at": time.time(),
+                    })
+                except Exception:
+                    pass
+            if event == "task_completed" and plan and self.memory and hasattr(self.memory, "conversation"):
+                try:
+                    from brain.memory.result_entities import build_tool_result_snapshot
+                    snapshots = []
+                    for step in plan.steps:
+                        if step.status not in (StepStatus.SUCCESS, StepStatus.COMPLETED, StepStatus.SKIPPED):
+                            continue
+                        if not step.tool_name:
+                            continue
+                        snapshots.append(build_tool_result_snapshot(
+                            step.tool_name,
+                            step.arguments,
+                            step.result or "",
+                            success=True,
+                        ))
+                    # Keep the final entity-producing operation newest so
+                    # "Open it" resolves the actual final output.
+                    snapshots.sort(key=lambda item: bool(item.get("entities")))
+                    self.memory.conversation.save(
+                        run.original_task,
+                        run.final_result or "Task completed successfully.",
+                        intent="BACKGROUND_TASK",
+                        tool_results=snapshots,
+                    )
+                except Exception:
+                    pass
         if not hasattr(self.ai, "_notify_event"):
             return
             
         payload = {
+            "task_id": run.task_id,
             "run_id": run.run_id,
             "event": event,
             "task": run.original_task,
@@ -884,8 +1077,10 @@ class AgentOrchestrator:
             "steps": []
         }
         
-        if run.status == TaskStatus.FAILED and run.final_result:
+        if run.status in (TaskStatus.FAILED, TaskStatus.TIMED_OUT) and run.final_result:
             payload["error"] = run.final_result
+        if run.is_terminal() and run.final_result:
+            payload["result_summary"] = run.final_result
         
         if plan and plan.steps:
             for s in plan.steps:
@@ -911,13 +1106,19 @@ class AgentOrchestrator:
         try:
             from brain.presence.event_bus import PresenceEventBus, PresenceEvent
             
-            allowed_events = {"task_started", "task_completed", "task_failed", "task_blocked", "task_input_required"}
+            allowed_events = {
+                "task_started", "task_waiting_confirmation", "task_completed",
+                "task_failed", "task_cancelled", "task_blocked", "task_input_required",
+            }
             if event in allowed_events:
                 bus = PresenceEventBus()
                 bus.emit(PresenceEvent(
                     type=event,
                     source="orchestrator",
-                    data=payload
+                    data=payload,
+                    deduplication_key=f"{run.task_id}:{event}",
+                    deduplication_seconds=60,
+                    expires_at=time.time() + 24 * 60 * 60,
                 ))
         except ImportError:
             pass

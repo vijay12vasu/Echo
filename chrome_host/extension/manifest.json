@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Echo Browser Bridge",
+  "version": "1.0",
+  "description": "Echo Chrome Integration",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3Z8SjZEhWTMd60WvNSDL0XKpHnimZeyiDbKJZl3Rk6wV1B17vfrv4C9cB/3PAhzAGx4heZQUL9wOPLYZSlMtPZXeQCjjqZXk0qOChKX3W8I84UYvI/pYHhpbKXuJ9kiqBYiccCEtcW7R5lyUoVK/03KZpcKSP37StMo13Dwv6zZMqbachqZHgBQywYo3ccIoi3hdKGCsvdjRmcSDfqQUXuLxmHCJ2o9fSL+u6DjnIlz1NCQOCDM/UDBrJpXFNKz+xk2fg7QLI4nGcbX0o3bwuxRBN4tEf+NMuATBTbzXE5ZpHmQE77dIblvYnUIekhqyR5BMlH0iwkWgmkPfM84jkQIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}

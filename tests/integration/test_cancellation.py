@@ -10,12 +10,17 @@ from brain.ai.router import AIRouter
 from brain.memory.memory import Memory
 from brain.perception.observer import Observer
 
+from brain.agent.models import ActionResult
+
 class MockToolExecutor:
-    def execute(self, tool_name, args):
+    def execute_action(self, tool_name, args):
         if tool_name == "get_live_system_state":
             time.sleep(0.5)
-            return "Woke up"
-        return "Success"
+            return ActionResult(success=True, action=tool_name, result="Woke up")
+        return ActionResult(success=True, action=tool_name, result="Success")
+        
+    def execute(self, tool_name, args):
+        return str(self.execute_action(tool_name, args).result)
 
     def take_pending(self):
         return None

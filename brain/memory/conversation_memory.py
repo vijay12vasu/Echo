@@ -1,27 +1,45 @@
 import json
 import os
+import re
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from config.constants import CONVERSATIONS_FILE
 
+_SECRET_PATTERN = re.compile(
+    r"(?i)\b(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|"
+    r"xox[baprs]-[a-z0-9-]{12,}|akia[a-z0-9]{12,}|eyj[a-z0-9_-]{20,})\b"
+)
+
+def _sanitize_message(text: str) -> str:
+    if not text or not isinstance(text, str):
+        return text
+    return _SECRET_PATTERN.sub("[REDACTED_SECRET]", text)
+
 class ConversationMemory:
+    MAX_CONVERSATION_HISTORY = 50
 
-    def __init__(self):
+    def __init__(self, file_path=None, archive=True):
 
-        self.file = CONVERSATIONS_FILE
+        self.file = file_path or CONVERSATIONS_FILE
+        self.archive = archive
         self._lock = threading.Lock()
         
         # Local state for deterministic selection
         self.pending_selection = None
+        from brain.memory.intention_memory import ProactiveIntentionMemory
+        self.intentions = ProactiveIntentionMemory()
 
         print(f"[ConversationMemory] Using file: {self.file}")
 
+        os.makedirs(os.path.dirname(os.path.abspath(self.file)), exist_ok=True)
         if not os.path.exists(self.file):
             with open(self.file, "w") as f:
                 json.dump([], f)
 
-    def save(self, user, assistant, project=None):
+    def save(self, user, assistant, project=None, intent=None, tool_results=None):
+        clean_user = _sanitize_message(str(user or ""))
+        clean_assistant = _sanitize_message(str(assistant or ""))
         with self._lock:
             with open(self.file, "r") as f:
                 try:
@@ -51,27 +69,77 @@ class ConversationMemory:
                 session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
 
             exchange = {
-                "user": user,
-                "assistant": assistant,
+                "user": clean_user,
+                "assistant": clean_assistant,
                 "time": now_iso,
                 "session_id": session_id
             }
+            self.intentions.capture(clean_user, session_id)
+            if intent:
+                exchange["intent"] = str(intent)[:80]
+            if tool_results:
+                exchange["tool_results"] = list(tool_results)[-5:]
             data.append(exchange)
 
             # --- Phase A: Archive to Long-Term Memory ---
-            try:
-                from brain.memory.knowledge_base import KnowledgeBase
-                kb = KnowledgeBase(start_background=False)
-                kb.add_conversation_exchange(session_id, project or "unknown", user, assistant, now_iso)
-            except Exception as e:
-                print(f"[ConversationMemory] Error archiving to long-term memory: {e}")
+            if self.archive:
+                try:
+                    from brain.memory.knowledge_base import KnowledgeBase
+                    kb = KnowledgeBase(start_background=False)
+                    kb.add_conversation_exchange(session_id, project or "unknown", clean_user, clean_assistant, now_iso)
+                except Exception as e:
+                    print(f"[ConversationMemory] Error archiving to long-term memory: {e}")
 
-            data = data[-20:]
+            data = data[-self.MAX_CONVERSATION_HISTORY:]
 
             with open(self.file, "w") as f:
                 json.dump(data, f, indent=4)
                 
             return session_id, old_session_id
+
+    def latest_tool_result(self, list_result=None, max_age_hours=6):
+        """Return the newest unexpired structured result, optionally a list result."""
+        with self._lock:
+            try:
+                with open(self.file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                return None
+        now = datetime.now(timezone.utc)
+        for exchange in reversed(data[-20:]):
+            for result in reversed(exchange.get("tool_results", [])):
+                if list_result is not None and bool(result.get("list_result")) != list_result:
+                    continue
+                try:
+                    created = datetime.fromisoformat(result.get("created_at", ""))
+                    if created.tzinfo is None:
+                        created = created.replace(tzinfo=timezone.utc)
+                    expires = datetime.fromisoformat(result.get("expires_at", ""))
+                    if expires.tzinfo is None:
+                        expires = expires.replace(tzinfo=timezone.utc)
+                except (TypeError, ValueError):
+                    continue
+                if created <= now <= expires and now - created <= timedelta(hours=max_age_hours):
+                    return {"exchange": exchange, "result": result}
+        return None
+
+    def annotate_latest_selection(self, entity_id):
+        """Persist a resolved selection on the result that supplied the entity."""
+        with self._lock:
+            try:
+                with open(self.file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                return False
+            for exchange in reversed(data[-20:]):
+                for result in reversed(exchange.get("tool_results", [])):
+                    for entity in result.get("entities", []):
+                        if entity.get("id") == entity_id:
+                            result["selected_entity"] = entity
+                            with open(self.file, "w", encoding="utf-8") as f:
+                                json.dump(data[-20:], f, indent=2, ensure_ascii=False)
+                            return True
+        return False
 
     def load(self):
         with self._lock:
@@ -80,3 +148,29 @@ class ConversationMemory:
                     return json.load(f)
             except:
                 return []
+
+    def forget_conversations_containing(self, keyword: str) -> int:
+        if not keyword or not isinstance(keyword, str):
+            return 0
+        kw = keyword.lower().strip()
+        with self._lock:
+            try:
+                with open(self.file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                return 0
+            original_len = len(data)
+            data = [
+                ex for ex in data
+                if kw not in str(ex.get("user", "")).lower() and kw not in str(ex.get("assistant", "")).lower()
+            ]
+            removed = original_len - len(data)
+            with open(self.file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4)
+            try:
+                from brain.memory.knowledge_base import KnowledgeBase
+                kb = KnowledgeBase(start_background=False)
+                kb.delete_conversations_containing(keyword)
+            except Exception:
+                pass
+            return removed

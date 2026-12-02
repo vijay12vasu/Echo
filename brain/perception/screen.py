@@ -11,7 +11,7 @@ quota, and a real privacy concern (see execution/screen.py for where
 the image actually gets sent).
 
 Uses PIL's ImageGrab - Windows and macOS only, which is fine since
-echoAI targets Windows. No new dependency: Pillow is already installed
+Echo targets Windows. No new dependency: Pillow is already installed
 for the tray icon (interfaces/tray.py).
 """
 

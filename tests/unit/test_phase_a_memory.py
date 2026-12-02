@@ -16,22 +16,22 @@ def test_project_memory_rich_state(tmp_path, monkeypatch):
     monkeypatch.setattr("brain.memory.project_memory.PROJECTS_FILE", str(test_file))
 
     pm = ProjectMemory()
-    pm.remember("EchoAI")
+    pm.remember("Echo")
 
-    pm.update_focus("EchoAI", "router debugging")
-    pm.add_problem("EchoAI", "planner bypass issue")
-    pm.add_decision("EchoAI", "use FTS5 for memory")
+    pm.update_focus("Echo", "router debugging")
+    pm.add_problem("Echo", "planner bypass issue")
+    pm.add_decision("Echo", "use FTS5 for memory")
 
     data = pm.load()
-    assert "EchoAI" in data
-    assert data["EchoAI"]["current_focus"] == "router debugging"
-    assert "planner bypass issue" in data["EchoAI"]["recent_problems"]
-    assert "use FTS5 for memory" in data["EchoAI"]["decisions"]
+    assert "Echo" in data
+    assert data["Echo"]["current_focus"] == "router debugging"
+    assert "planner bypass issue" in data["Echo"]["recent_problems"]
+    assert "use FTS5 for memory" in data["Echo"]["decisions"]
 
     # Test resolve problem
-    pm.resolve_problem("EchoAI", "planner bypass issue")
+    pm.resolve_problem("Echo", "planner bypass issue")
     data2 = pm.load()
-    assert "planner bypass issue" not in data2["EchoAI"]["recent_problems"]
+    assert "planner bypass issue" not in data2["Echo"]["recent_problems"]
 
 
 def test_knowledge_base_conversation_tables(tmp_path, monkeypatch):
@@ -57,8 +57,8 @@ def test_add_and_search_conversations(tmp_path, monkeypatch):
     kb = KnowledgeBase(start_background=False)
 
     session_id = "test_session_1"
-    kb.add_conversation_exchange(session_id, "EchoAI", "Hello", "Hi there!", "2026-08-16T10:00:00")
-    kb.add_conversation_exchange(session_id, "EchoAI", "Fix that weird router bug", "Okay, fixing router bug.", "2026-08-16T10:01:00")
+    kb.add_conversation_exchange(session_id, "Echo", "Hello", "Hi there!", "2026-08-16T10:00:00")
+    kb.add_conversation_exchange(session_id, "Echo", "Fix that weird router bug", "Okay, fixing router bug.", "2026-08-16T10:01:00")
 
     kb.add_conversation_summary("test_session_2", "MusicApp", "We discussed the music app UI and fixed a bug.", "2026-08-16T11:00:00")
 

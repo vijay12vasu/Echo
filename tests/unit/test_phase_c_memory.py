@@ -20,7 +20,7 @@ def test_query_expansion(tmp_path, monkeypatch):
 
     # Active focus is "Firebase Authentication"
     mem.project_data.return_value = {
-        "EchoAI": {
+        "Echo": {
             "current_focus": "Firebase Authentication",
             "recent_problems": ["Code 10 error"],
             "decisions": []
@@ -28,11 +28,11 @@ def test_query_expansion(tmp_path, monkeypatch):
     }
 
     analyzer = ContextAnalyzer(mem)
-    analyzer.kb.add_conversation_exchange("session1", "EchoAI", "I tried Firebase", "Code 10 still happening", "2026-08-16T10:00:00")
+    analyzer.kb.add_conversation_exchange("session1", "Echo", "I tried Firebase", "Code 10 still happening", "2026-08-16T10:00:00")
 
-    # "fix it" should be expanded to include "EchoAI Firebase Authentication Code 10 error"
+    # "fix it" should be expanded to include "Echo Firebase Authentication Code 10 error"
     # which will successfully retrieve the conversation.
-    res = analyzer.analyze("fix it", current_project="EchoAI")
+    res = analyzer.analyze("fix it", current_project="Echo")
 
     assert "Firebase" in res["history_context"]
 

@@ -23,6 +23,7 @@ APP_CACHE_FILE = os.path.join(DATABASE_DIR, "app_cache.json")
 # Simple fallback for things that might not be registered nicely
 APP_ALIASES = {
     "calculator": "calc.exe",
+    "notepad": "notepad.exe",
     "word": "winword.exe",
     "excel": "excel.exe",
     "explorer": "explorer.exe",
@@ -31,6 +32,7 @@ APP_ALIASES = {
     "cmd": "cmd.exe",
     "command prompt": "cmd.exe",
     "powershell": "powershell.exe",
+    "task manager": "taskmgr.exe",
     "paint": "mspaint.exe",
 }
 
@@ -53,7 +55,11 @@ def _save_cache(cache: dict):
 
 def discover_application(app_name: str) -> str:
     """Finds the absolute path to an executable using a tiered search."""
-    app_name_lower = app_name.lower().strip()
+    app_name_lower = str(app_name or "").lower().strip()
+    if (not app_name_lower or len(app_name_lower) > 80
+            or any(char in app_name_lower for char in ("/", "\\", ":"))
+            or app_name_lower.endswith((".exe", ".bat", ".cmd", ".ps1"))):
+        return None
     
     # Check simple aliases first for built-in windows tools
     if app_name_lower in APP_ALIASES:
@@ -140,6 +146,15 @@ def discover_application(app_name: str) -> str:
 
 def open_application(app_name: str, arguments: str = None) -> str:
     """Opens a desktop application by dynamically discovering its path, optionally passing arguments."""
+    app_name = str(app_name or "").strip()
+    # Models may name a friendly app, but executable paths and explicit binaries
+    # are never accepted as launch targets. Resolution stays in the approved
+    # alias/registry/Start Menu/PATH discovery layer.
+    if (not app_name or len(app_name) > 80 or any(char in app_name for char in ("/", "\\", ":"))
+            or app_name.lower().endswith((".exe", ".bat", ".cmd", ".ps1"))):
+        return "Application launch requires a friendly registered application name; executable paths are not accepted."
+    if arguments:
+        return "Application launch arguments are disabled; ask to open the application by its friendly name."
     exe_path = discover_application(app_name)
     
     if not exe_path:

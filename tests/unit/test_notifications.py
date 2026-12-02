@@ -65,5 +65,15 @@ class TestNotificationManager(unittest.TestCase):
         self.assertTrue(preview.endswith("..."))
         self.assertEqual(len(preview), 60 + 3) # 60 chars + "..."
 
+    @patch('interfaces.notifications.Toast')
+    def test_background_task_toast_uses_mockable_native_boundary(self, MockToast):
+        self.manager.notify_task_update("Task completed: EchoTest.txt", is_focused=False)
+
+        self.mock_toaster.show_toast.assert_called_once_with(MockToast.return_value)
+        self.assertEqual(
+            MockToast.return_value.text_fields,
+            ["Echo", "Task completed: EchoTest.txt"],
+        )
+
 if __name__ == '__main__':
     unittest.main()

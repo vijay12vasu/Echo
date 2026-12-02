@@ -1,64 +1,64 @@
-# execution/keyboard.py
-"""
-execution/keyboard.py
-
-Real keyboard control, same reasoning as execution/mouse.py. Not yet
-an AI tool - primitives only, pending the same confirmation-gating
-decision noted there.
-"""
-
 import pyautogui
 from config.settings import COMPUTER_CONTROL_DEBUG
 
 def _log(msg: str):
     if COMPUTER_CONTROL_DEBUG:
-        # Don't log the actual typed text for security reasons (passwords etc)
         if msg.startswith("TYPE"):
             print("[Echo Control] Action: TYPE text (content hidden)")
         else:
             print(f"[Echo Control] Action: {msg}")
 
-pyautogui.PAUSE = 0.02
+pyautogui.FAILSAFE = True
 
+# Explicitly allowed hotkeys/keys to prevent destructive or arbitrary long combinations
+ALLOWED_KEYS = set(pyautogui.KEYBOARD_KEYS)
+MAX_TEXT_LENGTH = 500
 
 def type_text(text: str, interval: float = 0.02) -> str:
-    """interval is delay between keystrokes - too fast (pyautogui's
-    own default is 0) can make some apps drop characters."""
+    """Types text with bounded length to prevent runaway typing."""
+    if not text:
+        return "No text provided."
+        
+    if len(text) > MAX_TEXT_LENGTH:
+        return f"Error: Text length exceeds maximum allowed length of {MAX_TEXT_LENGTH} characters."
+        
     _log("TYPE")
+    # Failsafe is active, moving mouse to corner will abort typing
     pyautogui.write(text, interval=interval)
-    return f"Typed: {text}"
-
+    return "Typed text successfully."
 
 def press_key(key: str) -> str:
-    """e.g. 'enter', 'tab', 'esc', 'backspace' - see
-    pyautogui.KEYBOARD_KEYS for the full valid list."""
+    """Presses a single allowed key."""
+    key = key.lower()
+    if key not in ALLOWED_KEYS:
+        return f"Error: '{key}' is not a valid or allowed key."
+        
     _log(f"PRESS KEY: {key}")
     pyautogui.press(key)
     return f"Pressed '{key}'."
 
-
 def hotkey(keys: list[str]) -> str:
-    """e.g. hotkey(['ctrl', 'c']) for copy. Takes a list rather than
-    *args so this can be called by the AI tool-calling system, which
-    invokes tools via function(**arguments)."""
-    _log(f"HOTKEY: {'+'.join(keys)}")
-    pyautogui.hotkey(*keys)
-    return f"Pressed hotkey: {'+'.join(keys)}."
-
+    """Presses a combination of keys sequentially."""
+    if len(keys) > 5:
+        return "Error: Maximum of 5 keys allowed in a hotkey combination."
+        
+    normalized_keys = [k.lower() for k in keys]
+    for k in normalized_keys:
+        if k not in ALLOWED_KEYS:
+            return f"Error: '{k}' is not a valid or allowed key."
+            
+    _log(f"HOTKEY: {'+'.join(normalized_keys)}")
+    pyautogui.hotkey(*normalized_keys)
+    return f"Pressed hotkey: {'+'.join(normalized_keys)}."
 
 def copy_text() -> str:
-    """Sends Ctrl+C to copy text."""
     pyautogui.hotkey('ctrl', 'c')
     return "Pressed Ctrl+C to copy."
 
-
 def paste_text() -> str:
-    """Sends Ctrl+V to paste text."""
     pyautogui.hotkey('ctrl', 'v')
     return "Pressed Ctrl+V to paste."
 
-
 def select_all() -> str:
-    """Sends Ctrl+A to select all."""
     pyautogui.hotkey('ctrl', 'a')
-    return "Pressed Ctrl+A to select all."
+    return "Pressed Ctrl+A to select all."

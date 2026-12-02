@@ -15,7 +15,7 @@ Why ctypes and not a library like `pynput`:
 - No new dependency. ctypes is part of the Python standard library;
   pynput would be one more third-party package to install and trust.
 
-This only works on Windows, which is fine - echoAI ships as a Windows
+This only works on Windows, which is fine - Echo ships as a Windows
 tray app (see launcher/autostart).
 """
 
@@ -53,3 +53,39 @@ def get_idle_seconds() -> float:
     idle_millis = millis_since_boot - info.dwTime
 
     return idle_millis / 1000.0
+
+
+def is_foreground_fullscreen() -> bool:
+    """Return whether the foreground window covers its monitor, without capture/hooks."""
+    if not hasattr(ctypes, "windll"):
+        return False
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", _RECT),
+                    ("rcWork", _RECT), ("dwFlags", ctypes.c_ulong)]
+
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        rect = _RECT()
+        monitor = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not monitor or not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return False
+        if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            return False
+        screen = info.rcMonitor
+        tolerance = 2
+        return (abs(rect.left - screen.left) <= tolerance
+                and abs(rect.top - screen.top) <= tolerance
+                and abs(rect.right - screen.right) <= tolerance
+                and abs(rect.bottom - screen.bottom) <= tolerance)
+    except Exception:
+        return False

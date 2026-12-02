@@ -44,25 +44,29 @@ class GeminiModel(BaseModel):
     }
 
     def __init__(self, model="gemini-2.5-flash"):
-        self.client = genai.Client(
-            api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(
-                timeout=self.REQUEST_TIMEOUT_MS,
-                # The SDK retries a failed request automatically (up
-                # to 4 times, waiting longer each time - confirmed
-                # from logs/ai.log to add up to 2+ minutes on a single
-                # 429). That's wasted time here specifically: the free
-                # tier's quota is a DAILY limit, so retrying seconds
-                # later can never succeed - it can only ever delay how
-                # fast AIRouter moves on to Groq. http_status_codes=[]
-                # means nothing triggers an automatic retry; a failure
-                # raises immediately instead.
-                retry_options=types.HttpRetryOptions(http_status_codes=[])
-            )
-        )
         self.model = model
+        self.client = None
+        if GEMINI_API_KEY:
+            self.client = genai.Client(
+                api_key=GEMINI_API_KEY,
+                http_options=types.HttpOptions(
+                    timeout=self.REQUEST_TIMEOUT_MS,
+                    # The SDK retries a failed request automatically (up
+                    # to 4 times, waiting longer each time - confirmed
+                    # from logs/ai.log to add up to 2+ minutes on a single
+                    # 429). That's wasted time here specifically: the free
+                    # tier's quota is a DAILY limit, so retrying seconds
+                    # later can never succeed - it can only ever delay how
+                    # fast AIRouter moves on to Groq. http_status_codes=[]
+                    # means nothing triggers an automatic retry; a failure
+                    # raises immediately instead.
+                    retry_options=types.HttpRetryOptions(http_status_codes=[])
+                )
+            )
 
     def is_healthy(self) -> bool:
+        if not GEMINI_API_KEY:
+            return False
         try:
             # Recreate lightweight client for quick ping
             client = genai.Client(
@@ -107,6 +111,8 @@ class GeminiModel(BaseModel):
         raise ValueError(f"Gemini returned no text (finish_reason: {reason})")
 
     def generate(self, prompt: str, timeout: float = None) -> str:
+        if not self.client:
+            raise ValueError("GEMINI_API_KEY is not set.")
 
         client = self.client
         if timeout is not None:
@@ -136,6 +142,9 @@ class GeminiModel(BaseModel):
         used in chat_with_tools rather than introducing a different
         pattern for this one method.
         """
+
+        if not self.client:
+            raise ValueError("GEMINI_API_KEY is not set.")
 
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")
@@ -178,6 +187,9 @@ class GeminiModel(BaseModel):
         Returns:
             A tuple of (final_reply, tool_names_used).
         """
+
+        if not self.client:
+            raise ValueError("GEMINI_API_KEY is not set.")
 
         config = types.GenerateContentConfig(
             tools=tools,

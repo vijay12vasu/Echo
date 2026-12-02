@@ -16,7 +16,7 @@ def temp_files(tmp_path):
     doc = fitz.open()
     page = doc.new_page()
     page.insert_text((50, 50), "Hello PDF World. This is a secret message.")
-    doc.set_metadata({"title": "Test Document", "author": "EchoAI"})
+    doc.set_metadata({"title": "Test Document", "author": "Echo"})
     doc.save(pdf_path)
     doc.close()
     
@@ -68,7 +68,7 @@ class TestSecureDocumentReader:
     def test_metadata_extraction(self, temp_files, bypass_path_security):
         pdf_meta = SecureDocumentReader.extract_metadata(temp_files["pdf"])
         assert "Test Document" in pdf_meta
-        assert "EchoAI" in pdf_meta
+        assert "Echo" in pdf_meta
         assert "Pages: 1" in pdf_meta
         
         xlsx_meta = SecureDocumentReader.extract_metadata(temp_files["xlsx"])

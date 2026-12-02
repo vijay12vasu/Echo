@@ -35,10 +35,12 @@ class GroqModel(BaseModel):
     REQUEST_TIMEOUT_SECONDS = 5
 
     def __init__(self, model="qwen/qwen3.8-27b"):
-        self.client = Groq(api_key=GROQ_API_KEY, timeout=self.REQUEST_TIMEOUT_SECONDS)
         self.model = model
+        self.client = Groq(api_key=GROQ_API_KEY, timeout=self.REQUEST_TIMEOUT_SECONDS) if GROQ_API_KEY else None
 
     def is_healthy(self) -> bool:
+        if not self.client:
+            return False
         try:
             self.client.models.list(timeout=2.0)
             return True
@@ -46,6 +48,8 @@ class GroqModel(BaseModel):
             return False
 
     def generate(self, prompt: str, timeout: float = None) -> str:
+        if not self.client:
+            raise ValueError("GROQ_API_KEY is not set.")
 
         response = self.client.chat.completions.create(
             model=self.model,
@@ -81,6 +85,9 @@ class GroqModel(BaseModel):
         Returns:
             A tuple of (final_reply, tool_names_used).
         """
+
+        if not self.client:
+            raise ValueError("GROQ_API_KEY is not set.")
 
         messages = [
             {

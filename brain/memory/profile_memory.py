@@ -1,14 +1,27 @@
 import json
 import os
+import re
+import threading
+from datetime import datetime, timedelta, timezone
 
 from config.constants import PROFILE_FILE
 
 
 class ProfileMemory:
 
+    MAX_PREFERENCES = 30
+    PREFERENCE_TTL_DAYS = 365
+    _RESERVED = "_echo_preferences_v1"
+    _SECRET = re.compile(r"(?i)(?:password|passcode|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|credential)")
+    _SECRET_VALUE = re.compile(
+        r"(?i)\b(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|"
+        r"xox[baprs]-[a-z0-9-]{12,}|akia[a-z0-9]{12,}|eyj[a-z0-9_-]{20,})\b"
+    )
+
     def __init__(self):
 
         self.file = PROFILE_FILE
+        self._lock = threading.RLock()
 
         print(f"[ProfileMemory] Using file: {self.file}")
 
@@ -16,23 +29,115 @@ class ProfileMemory:
             with open(self.file, "w") as f:
                 json.dump({}, f)
 
-    def load(self):
+    def _load_raw(self):
+        try:
+            with open(self.file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
 
-        with open(self.file, "r") as f:
-            return json.load(f)
+    def load(self):
+        """Return legacy profile fields plus sanitized, current preferences."""
+        with self._lock:
+            data = self._load_raw()
+            preferences = self._current_preferences(data)
+            data.pop(self._RESERVED, None)
+            if preferences:
+                data["preferences"] = [
+                    {key: item.get(key) for key in ("key", "value", "source", "confidence", "updated_at")}
+                    for item in preferences
+                ]
+            return data
 
     def save(self, data):
-
-        with open(self.file, "w") as f:
+        with self._lock, open(self.file, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=4)
 
     def remember(self, key, value):
-
-        data = self.load()
-        data[key] = value
-        self.save(data)
+        with self._lock:
+            data = self._load_raw()
+            data[str(key)] = value
+            with open(self.file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4)
 
     def recall(self, key):
-
         data = self.load()
         return data.get(key)
+
+    @staticmethod
+    def _safe_preference(key, value):
+        key = " ".join(str(key or "").strip().lower().split())[:60]
+        value = " ".join(str(value or "").strip().split())[:240]
+        if (not key or not value or ProfileMemory._SECRET.search(key)
+                or ProfileMemory._SECRET.search(value) or ProfileMemory._SECRET_VALUE.search(value)):
+            return None
+        return key, value
+
+    def remember_preference(self, key, value, *, source="explicit", confidence=None):
+        """Store a bounded low-risk preference; explicit user corrections win."""
+        safe = self._safe_preference(key, value)
+        if not safe or source not in {"explicit", "inferred"}:
+            return False
+        key, value = safe
+        confidence = float(confidence if confidence is not None else (1.0 if source == "explicit" else 0.5))
+        confidence = max(0.0, min(1.0, confidence))
+        if source == "inferred":
+            confidence = min(confidence, 0.79)
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            data = self._load_raw()
+            entries = self._current_preferences(data)
+            old = next((item for item in entries if item.get("key") == key), None)
+            if old and old.get("source") == "explicit" and source == "inferred":
+                return False
+            updated = {
+                "key": key,
+                "value": value,
+                "source": source,
+                "confidence": max(confidence, float(old.get("confidence", 0)) if old and old.get("source") == source else 0),
+                "updated_at": now.isoformat(),
+                "expires_at": (now + timedelta(days=self.PREFERENCE_TTL_DAYS)).isoformat(),
+            }
+            entries = [item for item in entries if item.get("key") != key]
+            entries.append(updated)
+            data[self._RESERVED] = entries[-self.MAX_PREFERENCES:]
+            with open(self.file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4)
+        return True
+
+    def forget_preference(self, key):
+        target = " ".join(str(key or "").strip().lower().split())
+        with self._lock:
+            data = self._load_raw()
+            entries = data.get(self._RESERVED, [])
+            kept = [item for item in entries if item.get("key") != target]
+            data[self._RESERVED] = kept
+            with open(self.file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4)
+            return len(kept) != len(entries)
+
+    def preferences(self):
+        with self._lock:
+            return list(self._current_preferences(self._load_raw()))
+
+    @classmethod
+    def _current_preferences(cls, data):
+        now = datetime.now(timezone.utc)
+        current = []
+        for item in data.get(cls._RESERVED, []) if isinstance(data.get(cls._RESERVED), list) else []:
+            if not isinstance(item, dict):
+                continue
+            safe = cls._safe_preference(item.get("key"), item.get("value"))
+            if not safe:
+                continue
+            try:
+                expires = datetime.fromisoformat(item.get("expires_at", ""))
+                if expires.tzinfo is None:
+                    expires = expires.replace(tzinfo=timezone.utc)
+                if expires <= now:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            current.append(dict(item, key=safe[0], value=safe[1]))
+        return current[-cls.MAX_PREFERENCES:]

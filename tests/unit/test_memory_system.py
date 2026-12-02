@@ -79,13 +79,13 @@ class TestMemorySystem:
             memory.conversation.save(f"User {i}", f"Assistant {i}")
             
         recent = memory.recent_conversation()
-        assert len(recent) == 10
+        assert len(recent) == 20
         assert recent[-1]["user"] == "User 24"
-        assert recent[0]["user"] == "User 15"
+        assert recent[0]["user"] == "User 5"
         
-        # Underlying file should only hold 20
+        # Underlying file should hold all saved entries bounded by MAX_CONVERSATION_HISTORY (50)
         all_data = memory.conversation.load()
-        assert len(all_data) == 20
+        assert len(all_data) == 25
 
     def test_invalid_data_recovery(self, memory, temp_memory_files):
         # Corrupt the JSON file manually

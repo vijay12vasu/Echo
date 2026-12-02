@@ -11,6 +11,23 @@ from enum import Enum
 from typing import List, Optional, Dict, Any
 from dataclasses import dataclass, field, asdict
 
+@dataclass
+class ActionResult:
+    """Unified result structure returned by all ToolExecutor actions."""
+    success: bool
+    action: str
+    request_id: Optional[str] = None
+    result: Any = None
+    error: Optional[str] = None
+    error_type: Optional[str] = None
+    retryable: bool = False
+    requires_confirmation: bool = False
+    duration: float = 0.0
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
 class TaskStatus(str, Enum):
     """Explicit state machine for a persistent autonomous task."""
     CREATED = "created"
@@ -31,12 +48,17 @@ class TaskStatus(str, Enum):
     TIMED_OUT = "timed_out"
 
 class FailureCategory(str, Enum):
-    TRANSIENT = "transient"
-    STATE_CHANGED = "state_changed"
-    WRONG_STRATEGY = "wrong_strategy"
+    TRANSIENT = "transient"               # temporary failure
+    STATE_CHANGED = "state_changed"       # stale state
+    WRONG_STRATEGY = "wrong_strategy"     # validation failure
     MISSING_INFORMATION = "missing_information"
-    PERMISSION_REQUIRED = "permission_required"
-    HARD_FAILURE = "hard_failure"
+    PERMISSION_REQUIRED = "permission_required" # permission failure
+    CONFIRMATION_REQUIRED = "confirmation_required" # confirmation required
+    TIMEOUT = "timeout"                   # timeout
+    UNAVAILABLE_RESOURCE = "unavailable_resource" # unavailable resource
+    UNSUPPORTED_ACTION = "unsupported_action" # unsupported action
+    HARD_FAILURE = "hard_failure"         # permanent failure
+    CANCELLATION = "cancellation"         # cancellation
     UNKNOWN = "unknown"
 
 @dataclass

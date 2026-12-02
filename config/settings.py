@@ -5,8 +5,8 @@ load_dotenv()
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-CEREBRAS_API_KEY = os.getenv("CEREBRAS_API_KEY")
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
+GROK_API_KEY = os.getenv("GROK_API_KEY")
 
 OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "120"))
 
@@ -35,7 +35,11 @@ MAX_COMMAND_OUTPUT = int(os.getenv("MAX_COMMAND_OUTPUT", "4000"))
 MAX_COMMAND_RETRIES = int(os.getenv("MAX_COMMAND_RETRIES", "2"))
 
 KNOWLEDGE_ENABLED = os.getenv("KNOWLEDGE_ENABLED", "true").lower() == "true"
-KNOWLEDGE_ROOTS = [r"D:\echoAI_structure\echoAIfinal"] # Start with the project dir
+import os
+
+# Legacy roots removed, use current root directory relative to settings.py
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+KNOWLEDGE_ROOTS = [PROJECT_ROOT]
 KNOWLEDGE_MAX_FILE_SIZE = int(os.getenv("KNOWLEDGE_MAX_FILE_SIZE", "1048576")) # 1MB limit
 KNOWLEDGE_CHUNK_SIZE = int(os.getenv("KNOWLEDGE_CHUNK_SIZE", "1000")) # 1000 chars per chunk
 KNOWLEDGE_TOP_K = int(os.getenv("KNOWLEDGE_TOP_K", "5"))
@@ -47,3 +51,15 @@ UI_AUTOMATION_ENABLED = os.getenv("UI_AUTOMATION_ENABLED", "false").lower() == "
 COMPUTER_CONTROL_DEBUG = os.getenv("COMPUTER_CONTROL_DEBUG", "false").lower() == "true"
 DESKTOP_NOTIFICATIONS_ENABLED = os.getenv("DESKTOP_NOTIFICATIONS_ENABLED", "true").lower() == "true"
 MEMORY_DEBOUNCE_SECONDS = int(os.getenv("MEMORY_DEBOUNCE_SECONDS", "5"))
+
+# Proactive Conversation Engine settings
+PROACTIVE_CONVERSATION_ENABLED = os.getenv("PROACTIVE_CONVERSATION_ENABLED", "true").lower() == "true"
+PROACTIVE_QUIET_HOURS_START = os.getenv("PROACTIVE_QUIET_HOURS_START", "22:00")
+PROACTIVE_QUIET_HOURS_END = os.getenv("PROACTIVE_QUIET_HOURS_END", "08:00")
+PROACTIVE_IDLE_TRIGGER_SECONDS = int(os.getenv("PROACTIVE_IDLE_TRIGGER_SECONDS", "180"))
+PROACTIVE_MIN_COOLDOWN_SECONDS = int(os.getenv("PROACTIVE_MIN_COOLDOWN_SECONDS", "1200"))
+PROACTIVE_MAX_PER_HOUR = int(os.getenv("PROACTIVE_MAX_PER_HOUR", "2"))
+
+# Perceived latency / response style settings
+CONCISE_RESPONSES = os.getenv("ECHO_CONCISE_RESPONSES", "true").lower() == "true"
+

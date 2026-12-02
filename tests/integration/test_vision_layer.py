@@ -15,7 +15,7 @@ analyzer.capture_screen = dummy_capture
 
 # We also need to mock OCR since it will return None for empty red image
 import brain.vision.ocr as ocr
-ocr.extract_screen_text = lambda img: "Dummy text for testing: Welcome to EchoAI."
+ocr.extract_screen_text = lambda img: "Dummy text for testing: Welcome to Echo."
 
 # Mock live API models to prevent hanging and real requests
 analyzer._fast_router.generate = lambda *args, **kwargs: "REQUIRE_VISION"

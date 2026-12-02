@@ -2,7 +2,7 @@ import time
 import pytest
 from brain.presence.event_bus import PresenceEventBus, PresenceEvent
 from brain.presence.state import PresenceStateMachine, PresenceState
-from brain.presence.engine import PresenceEngine, PresentationChannel
+from brain.presence.engine import PresenceEngine
 
 @pytest.fixture(autouse=True)
 def reset_presence_singletons():
@@ -62,18 +62,20 @@ def test_presence_engine_routing():
 
     surface_events = []
     toast_events = []
+    chat_events = []
 
     engine.on_surface_update = lambda state, data: surface_events.append(state)
     engine.on_toast = lambda e: toast_events.append(e)
+    engine.on_chat_message = lambda event, message: chat_events.append((event, message))
 
-    # Visible window, normal priority -> surface
+    # Visible window, task start -> in-app state surface
     engine.set_window_visible(True)
-    engine.emit(PresenceEvent(type="status_thinking", source="test", priority=2))
+    engine.emit(PresenceEvent(type="task_started", source="test", priority=2, data={"task": "test task"}))
     assert len(surface_events) >= 1
     assert len(toast_events) == 0
 
-    # Hidden window, high priority -> surface and toast
+    # Task completion is informational and uses a notification even when Echo is focused.
     engine.set_window_visible(False)
-    engine.emit(PresenceEvent(type="task_progress", source="test", priority=1, data={"event": "task_completed"}))
-    assert len(surface_events) >= 2  # State transitioned
+    engine.emit(PresenceEvent(type="task_completed", source="test", priority=1, data={"task": "test task"}))
+    assert len(chat_events) == 0
     assert len(toast_events) == 1

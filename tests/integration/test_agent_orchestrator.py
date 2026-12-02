@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from brain.agent.orchestrator import AgentOrchestrator
-from brain.agent.models import AgentRunStatus, FailureCategory
+from brain.agent.models import AgentRunStatus, FailureCategory, ActionResult
 from brain.planner.models import Plan, PlanStep, StepStatus
 from brain.brain import Brain
 import config.settings
@@ -63,6 +63,9 @@ class TestAgentOrchestrator(unittest.TestCase):
         config.settings.AGENT_MAX_RECOVERY_ATTEMPTS = 2
         config.settings.AGENT_MAX_STEPS = 5
 
+    def tearDown(self):
+        self.brain.shutdown()
+
     def test_simple_request_bypass(self):
         """Simple requests should not trigger the orchestrator."""
         self.brain.ai.generate_with_tools.return_value = ("Hello there!", [])
@@ -91,6 +94,9 @@ class TestAgentOrchestrator(unittest.TestCase):
         # 'create... and then open...' triggers multi-step logic
         response = self.brain.think("create file test.txt and then open it with notepad")
 
+        import time
+        time.sleep(0.5)  # Allow background thread to call planner
+
         self.assertTrue(self.brain.planner.create_plan.called)
         if isinstance(response, dict):
             self.assertEqual(response.get('mode'), 'action_progress')
@@ -103,7 +109,8 @@ class TestAgentOrchestrator(unittest.TestCase):
         plan.steps = [PlanStep(description="step 1", tool_name="execute_command", arguments={"arg": "val"})]
         self.brain.planner.create_plan.return_value = plan
 
-        self.brain.tool_executor.execute.return_value = "Tool result"
+        action_res = ActionResult(success=True, action="execute_command", result="Tool result")
+        self.brain.tool_executor.execute_action.return_value = action_res
         self.brain.executor.verify_action.return_value = (True, "Verified")
         self.brain.ai.last_used_provider = "groq"
 
@@ -122,7 +129,8 @@ class TestAgentOrchestrator(unittest.TestCase):
         plan.steps = [PlanStep(description="step 1", tool_name="execute_command", arguments={"arg": "val"})]
         self.brain.planner.create_plan.return_value = plan
 
-        self.brain.tool_executor.execute.return_value = "Tool result"
+        action_res = ActionResult(success=True, action="execute_command", result="Tool result")
+        self.brain.tool_executor.execute_action.return_value = action_res
         self.brain.executor.verify_action.return_value = (True, "Verified")
 
         # Run it directly to inspect the run object before it's cleared
@@ -143,7 +151,8 @@ class TestAgentOrchestrator(unittest.TestCase):
         plan.steps = [PlanStep(description="step 1", tool_name="open_application", arguments={"arg": "val"})]
         self.brain.planner.create_plan.return_value = plan
 
-        self.brain.tool_executor.execute.return_value = "Tool result"
+        action_res = ActionResult(success=True, action="execute_command", result="Tool result")
+        self.brain.tool_executor.execute_action.return_value = action_res
         # First verification fails, second succeeds
         self.brain.executor.verify_action.side_effect = [(False, "Verification failed"), (True, "Verified")]
 
@@ -163,7 +172,8 @@ class TestAgentOrchestrator(unittest.TestCase):
         plan.steps = [PlanStep(description="step 1", tool_name="execute_command", arguments={"arg": "val"})]
         self.brain.planner.create_plan.return_value = plan
 
-        self.brain.tool_executor.execute.return_value = "Tool result"
+        action_res = ActionResult(success=True, action="execute_command", result="Tool result")
+        self.brain.tool_executor.execute_action.return_value = action_res
         # Always fail verification
         self.brain.executor.verify_action.return_value = (False, "Always fails")
 
@@ -186,8 +196,11 @@ class TestAgentOrchestrator(unittest.TestCase):
         self.brain.planner.create_plan.side_effect = [plan, plan2]
 
         # First execution returns 'not found' -> triggers replan
-        self.brain.tool_executor.execute.side_effect = ["File not found", "Success"]
-        self.brain.executor.verify_action.side_effect = [(False, "File not found"), (True, "Verified")]
+        self.brain.tool_executor.execute_action.side_effect = [
+            ActionResult(success=False, action="open_application", error="File not found", result="File not found"),
+            ActionResult(success=True, action="click_at", result="Success")
+        ]
+        self.brain.executor.verify_action.return_value = (True, "Verified")
 
         with patch.object(self.brain.orchestrator, '_checkpoint') as mock_sum:
             self.brain.orchestrator.execute("do step 1")
@@ -220,9 +233,9 @@ class TestAgentOrchestrator(unittest.TestCase):
         # The loop runs. We intercept the executor to trigger a cancel.
         def mock_execute(*args, **kwargs):
             self.brain.orchestrator.cancel()
-            return "Success"
+            return ActionResult(success=True, action="execute_command", result="Success")
 
-        self.brain.tool_executor.execute.side_effect = mock_execute
+        self.brain.tool_executor.execute_action.side_effect = mock_execute
         self.brain.executor.verify_action.return_value = (True, "Verified")
 
         res = self.brain.orchestrator.execute("do step 1")
@@ -234,7 +247,8 @@ class TestAgentOrchestrator(unittest.TestCase):
         plan.steps = [PlanStep(description="step 1", tool_name="dangerous_tool", arguments={})]
         self.brain.planner.create_plan.return_value = plan
 
-        self.brain.tool_executor.execute.return_value = "[This action requires the user to confirm]"
+        action_res = ActionResult(success=False, action="dangerous_tool", requires_confirmation=True, result="[This action requires the user to confirm]")
+        self.brain.tool_executor.execute_action.return_value = action_res
 
         res = self.brain.orchestrator.execute("do step 1")
 
@@ -264,7 +278,8 @@ class TestAgentOrchestrator(unittest.TestCase):
         plan.steps = [PlanStep(description="step 1", tool_name="login", arguments={"API_KEY": "super_secret_123"})]
         self.brain.planner.create_plan.return_value = plan
 
-        self.brain.tool_executor.execute.return_value = "Success"
+        action_res = ActionResult(success=True, action="login", result="Success")
+        self.brain.tool_executor.execute_action.return_value = action_res
         self.brain.executor.verify_action.return_value = (True, "Verified")
 
         with patch.object(self.brain.orchestrator, '_checkpoint') as mock_sum:
@@ -274,6 +289,26 @@ class TestAgentOrchestrator(unittest.TestCase):
             history = run_obj.action_history
             self.assertIn("[REDACTED]", history[1].args_summary)
             self.assertNotIn("super_secret_123", history[1].args_summary)
+
+    def test_dependency_execution(self):
+        """Test that execution respects step dependencies and handles dependency failure."""
+        plan = Plan(goal="test task")
+        step1 = PlanStep(description="step 1", step_id="step1", tool_name="execute_command", arguments={})
+        step2 = PlanStep(description="step 2", step_id="step2", tool_name="execute_command", arguments={}, dependencies=["step1"])
+        plan.steps = [step1, step2]
+        
+        self.brain.planner.create_plan.return_value = plan
+        
+        # Make step 1 fail unrecoverably
+        self.brain.tool_executor.execute_action.side_effect = [
+            ActionResult(success=False, action="execute_command", error="Failed step 1", result="Error")
+        ]
+        
+        res = self.brain.orchestrator.execute("do task")
+        
+        self.assertEqual(step1.status, StepStatus.FAILED)
+        self.assertEqual(step2.status, StepStatus.CANCELLED)
+        self.assertIn("Task failed at step 1", res)
 
 if __name__ == '__main__':
     unittest.main()

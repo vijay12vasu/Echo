@@ -1,71 +1,94 @@
-import sys
-import os
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
-import os
 import time
-from execution.applications import open_application, close_application, is_application_running
-from execution.windows import minimize_window, maximize_window, restore_window, close_window, get_active_window
-from execution.files import write_file, read_file, create_folder, list_directory, search_files, delete_file, delete_folder
-from execution.terminal import execute_command
-from execution.clipboard import write_clipboard, read_clipboard
-import json
-from config.permissions import REQUIRES_CONFIRMATION
-from brain.ai.tools import AVAILABLE_TOOLS, CANONICAL_TOOL_SCHEMAS
+from unittest.mock import patch
+from brain.ai.tool_executor import ToolExecutor
+from execution.terminal import RequiresConfirmationException
 
 def print_step(msg):
     print(f"\n=== {msg} ===")
 
-def test_all():
-    print_step("Testing Files")
-    test_dir = "test_control_dir"
-    create_folder(test_dir)
-    test_file = os.path.join(test_dir, "test.txt")
-    write_file(test_file, "Hello Echo!", overwrite=True)
-    content = read_file(test_file)
-    print(f"Read content: {content}")
-    assert "Hello Echo!" in content
-    print("Files test passed.")
+def test_observation_layer():
+    print_step("Testing Desktop Observation Layer")
+    executor = ToolExecutor()
+    
+    res = executor.execute_action("get_screen_info", {})
+    assert res.success is True
+    assert "Primary Display:" in res.result
+    
+    res = executor.execute_action("get_active_window", {})
+    assert res.success is True
+    assert "Active Window" in res.result or "No active window" in res.result
+    
+    res = executor.execute_action("list_windows", {})
+    assert res.success is True
+    assert "Visible Usable Windows:" in res.result or "No open windows" in res.result
+    
+    res = executor.execute_action("get_cursor_position", {})
+    assert res.success is True
+    assert "x" in str(res.result)
+    
+    print("Observation tests passed.")
 
-    print_step("Testing Clipboard")
-    write_clipboard("Test Clipboard Echo")
-    clip = read_clipboard()
-    print(f"Clipboard: {clip}")
-    assert "Test Clipboard Echo" in clip
-    print("Clipboard test passed.")
+def test_mouse_control():
+    print_step("Testing Mouse Control")
+    executor = ToolExecutor()
+    
+    # 1. Coordinate Validation
+    res = executor.execute_action("move_cursor", {"x": 999999, "y": 999999})
+    assert "Error: Coordinates" in res.result
+    
+    # 2. Valid Move
+    res = executor.execute_action("move_cursor", {"x": 100, "y": 100})
+    assert res.success is True
+    
+    # 3. Confirmation required for click
+    res = executor.execute_action("click", {"x": 100, "y": 100})
+    assert res.requires_confirmation is True
+    
+    print("Mouse control tests passed.")
 
-    print_step("Testing Terminal")
-    res = execute_command("echo Hello Terminal")
-    print(f"Terminal Output: {res}")
-    try:
-        res_dict = json.loads(res)
-        stdout = res_dict.get("stdout", "")
-    except json.JSONDecodeError:
-        stdout = res
-    assert "Hello" in stdout and "Terminal" in stdout
-    print("Terminal test passed.")
+def test_keyboard_control():
+    print_step("Testing Keyboard Control")
+    executor = ToolExecutor()
+    
+    # 1. Valid Type (Needs confirmation)
+    res = executor.execute_action("type_text", {"text": "hello"})
+    assert res.requires_confirmation is True
+    
+    from execution.keyboard import press_key, hotkey
+    
+    # 2. Invalid Key directly
+    res_key = press_key("invalid_key_name")
+    assert "Error: 'invalid_key_name' is not a valid" in res_key
+    
+    # 3. Hotkey Limits directly
+    res_hk = hotkey(["ctrl", "alt", "shift", "a", "b", "c"])
+    assert "Error: Maximum of 5 keys allowed" in res_hk
+    
+    # 4. Confirmation required for keyboard tools
+    assert executor.execute_action("press_key", {"key": "enter"}).requires_confirmation is True
+    assert executor.execute_action("hotkey", {"keys": ["ctrl", "c"]}).requires_confirmation is True
+    assert executor.execute_action("paste_text", {}).requires_confirmation is True
+    
+    print("Keyboard control tests passed.")
 
-    print_step("Testing Tools Registry")
-    names = [t.__name__ for t in AVAILABLE_TOOLS]
-    schema_names = [s["function"]["name"] for s in CANONICAL_TOOL_SCHEMAS]
-    assert "close_application" in names
-    assert "read_file" in names
-    assert "execute_command" in names
-    assert len(names) == len(schema_names)
-    print("Tools registry passed.")
-
-    print_step("Testing Permissions")
-    from config.permissions import REQUIRES_CONFIRMATION
-    assert "execute_command" not in REQUIRES_CONFIRMATION
-    assert "delete_folder" not in REQUIRES_CONFIRMATION
-    assert "close_application" not in REQUIRES_CONFIRMATION
-    print("Permissions check passed.")
-
-    print_step("Cleaning up")
-    delete_file(test_file)
-    delete_folder(test_dir)
-    print("Cleanup complete.")
-
-    print_step("ALL TESTS PASSED SUCCESSFULLY!")
+def test_window_control():
+    print_step("Testing Window Control")
+    executor = ToolExecutor()
+    
+    # Invalid target
+    res = executor.execute_action("focus_window", {"app_name": "NonExistentApp999"})
+    assert res.success is True
+    assert "couldn't find a window" in res.result
+    
+    # Close window needs confirmation
+    res = executor.execute_action("close_window", {"app_name": "test"})
+    assert res.requires_confirmation is True
+    
+    print("Window control tests passed.")
 
 if __name__ == "__main__":
-    test_all()
+    test_observation_layer()
+    test_mouse_control()
+    test_keyboard_control()
+    test_window_control()
+    print("\nALL COMPUTER CONTROL TESTS PASSED SUCCESSFULLY!")

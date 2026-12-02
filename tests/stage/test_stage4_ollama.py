@@ -79,10 +79,15 @@ def test_stage4_ollama():
     # Use force_local_mode + then disable it to simulate escalation scenario.
     # Alternative: set only local_qwen and gemini, with gemini unavailable initially.
 
+    # Mock internet check to avoid flaky offline mode during test
+    router._has_internet = lambda: True
+
     # Make all cloud providers unavailable initially so local_qwen is selected first
-    for p in ["groq", "nvidia", "gemini"]:
+    for p in ["groq", "grok", "nvidia", "gemini"]:
         if p in router.health.providers:
             router.health.get_health(p).state = HealthState.UNAVAILABLE
+        if p in router.providers and p != "gemini":
+            router.providers[p].is_healthy = lambda: False
 
     # Only local_qwen is available -> it will be selected and timeout
     res = router.generate("SIMPLE_CHAT", "Write me a script")

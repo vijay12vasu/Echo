@@ -60,7 +60,7 @@ def test_browser_launch_and_navigate(browser_manager):
     
     # Test inspecting the page
     inspection = browser_manager.inspect_webpage()
-    assert "Page Title: EchoAI Test Page" in inspection
+    assert "Page Title: Echo Test Page" in inspection
     assert "Enter username" in inspection
     assert "Submit" in inspection
     

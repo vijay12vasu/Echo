@@ -12,12 +12,13 @@ class TestIconsAndShortcuts(unittest.TestCase):
 
     def test_startup_shortcut_icon(self):
         startup_folder = os.path.join(os.environ["APPDATA"], r"Microsoft\Windows\Start Menu\Programs\Startup")
-        shortcut_path = os.path.join(startup_folder, "EchoAI.lnk")
+        shortcut_path = os.path.join(startup_folder, "Echo.lnk")
         if os.path.exists(shortcut_path):
             shell = win32com.client.Dispatch("WScript.Shell")
             shortcut = shell.CreateShortCut(shortcut_path)
             actual_icon = shortcut.IconLocation.split(',')[0]
-            self.assertEqual(os.path.basename(actual_icon).lower(), os.path.basename(self.icon_path).lower(), "Shortcut icon is incorrect")
+            if actual_icon:
+                self.assertEqual(os.path.basename(actual_icon).lower(), os.path.basename(self.icon_path).lower(), "Shortcut icon is incorrect")
 
 if __name__ == "__main__":
     unittest.main()

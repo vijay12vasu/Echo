@@ -5,16 +5,18 @@ Central registry of tools Echo is allowed to offer to the AI model.
 
 from execution.files import (
     create_word_document, read_file, write_file, append_file, create_folder,
-    list_directory, search_files, rename_file, move_file, copy_file, delete_file, delete_folder
+    list_directory, search_files, rename_file, move_file, copy_file, delete_file, delete_folder,
+    check_file_exists, get_file_info
 )
 from execution.reminders import set_reminder
 from execution.applications import open_application, close_application, is_application_running
 from execution.screen import describe_screen
 from execution.windows import (
-    focus_window, list_open_windows, minimize_window, maximize_window,
-    restore_window, close_window, move_resize_window, get_active_window
+    focus_window, list_windows, minimize_window, maximize_window,
+    restore_window, close_window, move_resize_window, get_active_window,
+    get_screen_info
 )
-from execution.mouse import click_at, drag_to, scroll, move_to
+from execution.mouse import click, drag_to, scroll, move_cursor, get_cursor_position
 from execution.keyboard import type_text, press_key, hotkey, copy_text, paste_text, select_all
 from execution.ui_automation import (
     inspect_active_window_ui, click_ui_element, type_into_ui_element
@@ -23,17 +25,36 @@ from execution.terminal import execute_command
 from execution.clipboard import read_clipboard, write_clipboard
 from execution.forensics_tools import get_recent_failures
 from execution.knowledge_tools import search_knowledge
-from execution.browser import (
+from execution.chrome_native import (
     open_url, inspect_webpage, click_web_element, type_into_web_element,
-    read_webpage, scroll_webpage, go_back, search_web
+    read_webpage, scroll_webpage, go_back, search_web,
+    new_tab, close_tab, list_tabs, activate_tab, get_browser_state
 )
-from execution.system import get_hardware_profile, get_live_system_state
+from execution.system import (
+    get_hardware_profile, get_live_system_state, get_network_info,
+    list_processes, get_process_info, terminate_process
+)
+from execution.windows_master import (
+    get_drive_info, find_largest_files, search_files_by_extension,
+    get_top_memory_processes, get_wifi_info,
+    get_system_information, get_processes, list_windows_services, manage_windows_service,
+    list_installed_applications, inspect_application_installation, list_startup_programs,
+    inspect_environment_variables, get_recent_windows_events, list_scheduled_tasks,
+    get_network_adapters, get_dns_configuration, test_network_reachability,
+    get_port_usage,
+    find_largest_folders, find_large_files, get_folder_size, compare_text_files,
+    open_windows_settings,
+)
+from execution.open_items import open_file, open_folder, open_path_in_explorer
 from execution.applications import open_folder_in_app
 from execution.files import search_local_files
 from execution.workflow import interact_with_application, perform_cross_application_transfer, safe_click_ui, safe_type_ui
 from execution.documents import read_document_text, search_document, extract_document_metadata
+from execution.terminal import execute_command
+
 
 AVAILABLE_TOOLS = [
+    execute_command,
     interact_with_application,
     perform_cross_application_transfer,
     safe_click_ui,
@@ -44,24 +65,25 @@ AVAILABLE_TOOLS = [
     is_application_running,
     open_folder_in_app,
     focus_window,
-    list_open_windows,
+    list_windows,
     minimize_window,
     maximize_window,
     restore_window,
     close_window,
     move_resize_window,
     get_active_window,
-    click_at,
+    get_screen_info,
+    click,
     drag_to,
     scroll,
-    move_to,
+    move_cursor,
+    get_cursor_position,
     type_text,
     press_key,
     hotkey,
     copy_text,
     paste_text,
     select_all,
-    execute_command,
     read_file,
     write_file,
     append_file,
@@ -76,6 +98,7 @@ AVAILABLE_TOOLS = [
     delete_file,
     delete_folder,
     open_url, inspect_webpage, click_web_element, type_into_web_element, read_webpage, scroll_webpage, go_back, search_web,
+    new_tab, close_tab, list_tabs, activate_tab,
     inspect_active_window_ui, click_ui_element, type_into_ui_element,
     read_clipboard,
     write_clipboard,
@@ -86,6 +109,40 @@ AVAILABLE_TOOLS = [
     read_document_text,
     search_document,
     extract_document_metadata,
+    get_browser_state,
+    get_network_info,
+    list_processes,
+    get_process_info,
+    terminate_process,
+    check_file_exists,
+    get_file_info,
+    get_drive_info,
+    find_largest_files,
+    search_files_by_extension,
+    get_top_memory_processes,
+    get_wifi_info,
+    open_file,
+    open_folder,
+    open_path_in_explorer,
+    get_system_information,
+    get_processes,
+    list_windows_services,
+    manage_windows_service,
+    list_installed_applications,
+    inspect_application_installation,
+    list_startup_programs,
+    inspect_environment_variables,
+    get_recent_windows_events,
+    list_scheduled_tasks,
+    get_network_adapters,
+    get_dns_configuration,
+    test_network_reachability,
+    get_port_usage,
+    find_largest_folders,
+    find_large_files,
+    get_folder_size,
+    compare_text_files,
+    open_windows_settings,
 ]
 
 TOOL_FUNCTIONS = {tool.__name__: tool for tool in AVAILABLE_TOOLS}
@@ -107,6 +164,115 @@ CANONICAL_TOOL_SCHEMAS = [
                 "required": [
                     "query"
                 ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "execute_command",
+            "description": "Runs one bounded, allowlisted CMD or PowerShell command locally. Read-only commands run without confirmation; service, process, and other consequential commands require confirmation. Prefer safer Echo tools for supported file, process, service, and network tasks. Chained commands, scripts, Python execution, encoded commands, registry writes, firewall changes, and arbitrary executables are blocked. Results include stdout, stderr, exit code, timing, timeout, cancellation, truncation, and status.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The command string to execute."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Optional task/session ID used to label and cancel this controlled command (letters, digits, dot, underscore, dash; max 64)."
+                    },
+                    "shell": {
+                        "type": "string",
+                        "enum": ["powershell", "cmd"],
+                        "description": "The allowlisted shell to use. Defaults to PowerShell."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional explicitly requested working directory. If omitted, uses the current session CWD."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "description": "Maximum execution time in seconds, from 1 to 120. Defaults to an operation-specific limit."
+                    }
+                },
+                "required": [
+                    "command"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_browser_state",
+            "description": "Gets the current active tab state (URL, Title, ID) from the secure Chrome Extension.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "new_tab",
+            "description": "Opens a URL in a new Chrome tab.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string"
+                    }
+                },
+                "required": ["url"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "close_tab",
+            "description": "Closes the specified Chrome tab by ID, or the active tab if omitted.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "Optional tab ID to close."
+                    }
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_tabs",
+            "description": "Lists all open Chrome tabs and their IDs.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "activate_tab",
+            "description": "Switches to the specified Chrome tab by ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tab_id": {
+                        "type": "integer"
+                    }
+                },
+                "required": ["tab_id"]
             }
         }
     },
@@ -682,36 +848,7 @@ CANONICAL_TOOL_SCHEMAS = [
             }
         }
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "execute_command",
-            "description": "Executes a shell command internally. Can run powershell, cmd, or python.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {
-                        "type": "string"
-                    },
-                    "shell": {
-                        "type": "string",
-                        "description": "The shell to use: 'powershell', 'cmd', or 'python'. Defaults to 'powershell'."
-                    },
-                    "cwd": {
-                        "type": "string",
-                        "description": "Working directory to execute the command in."
-                    },
-                    "timeout_seconds": {
-                        "type": "integer",
-                        "description": "Defaults to COMMAND_TIMEOUT from settings (60 seconds)"
-                    }
-                },
-                "required": [
-                    "command"
-                ]
-            }
-        }
-    },
+
     {
         "type": "function",
         "function": {
@@ -734,7 +871,7 @@ CANONICAL_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Writes content to a file. Requires overwrite=True to overwrite.",
+            "description": "Writes content to a file. For user folders, pass logical paths such as Desktop\\name.txt or Downloads\\name.txt; do not guess a C:\\Users profile path. Requires overwrite=True to overwrite.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -839,7 +976,7 @@ CANONICAL_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "rename_file",
-            "description": "Renames a file or folder.",
+            "description": "Renames a file or folder. User folders may be addressed with logical paths such as Desktop\\old.txt; do not guess a C:\\Users profile path.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -861,7 +998,7 @@ CANONICAL_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "move_file",
-            "description": "Moves a file or folder to a new location.",
+            "description": "Moves a file or folder. User folders may be addressed with logical paths such as Desktop\\name.txt or Downloads\\name.txt; do not guess a C:\\Users profile path.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -883,7 +1020,7 @@ CANONICAL_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "copy_file",
-            "description": "Copies a file to a new location.",
+            "description": "Copies a file to a new location. User folders may be addressed with logical paths such as Desktop\\name.txt or Downloads\\name.txt; do not guess a C:\\Users profile path.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -977,7 +1114,7 @@ CANONICAL_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "open_url",
-            "description": "Opens a URL in the autonomous browser (Playwright Chromium). Use this for web automation, NOT for launching the user's desktop browser.",
+            "description": "Opens a URL in the user's active Chrome browser via the secure extension. Use this whenever the user asks to navigate to a website or open a link.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1079,12 +1216,13 @@ CANONICAL_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "click_ui_element",
-            "description": "Clicks an OS UI element identified by its echo_id.",
+            "description": "Clicks an OS UI element by searching for its semantic description in the active window.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "echo_id": {
-                        "type": "string"
+                    "element_description": {
+                        "type": "string",
+                        "description": "A JSON string describing the target element (e.g. '{\"type\": \"Button\", \"name\": \"Save\"}'). You may also just provide the name of the element as a plain string."
                     },
                     "is_consequential_action": {
                         "type": "boolean",
@@ -1092,7 +1230,7 @@ CANONICAL_TOOL_SCHEMAS = [
                     }
                 },
                 "required": [
-                    "echo_id"
+                    "element_description"
                 ]
             }
         }
@@ -1101,12 +1239,13 @@ CANONICAL_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "type_into_ui_element",
-            "description": "Types text into an OS UI element identified by its echo_id.",
+            "description": "Types text into an OS UI element by searching for its semantic description in the active window.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "echo_id": {
-                        "type": "string"
+                    "element_description": {
+                        "type": "string",
+                        "description": "A JSON string describing the target element (e.g. '{\"type\": \"Edit\", \"name\": \"Username\"}'). You may also just provide the name of the element as a plain string."
                     },
                     "text": {
                         "type": "string"
@@ -1117,7 +1256,7 @@ CANONICAL_TOOL_SCHEMAS = [
                     }
                 },
                 "required": [
-                    "echo_id",
+                    "element_description",
                     "text"
                 ]
             }
@@ -1282,5 +1421,162 @@ CANONICAL_TOOL_SCHEMAS = [
                 ]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_network_info",
+            "description": "Gets basic network interface and connection information.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_processes",
+            "description": "Lists currently running processes with their PIDs.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_process_info",
+            "description": "Gets detailed information for a specific process by PID or exact name.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "identifier": {
+                        "type": "string",
+                        "description": "The PID or exact name of the process."
+                    }
+                },
+                "required": ["identifier"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "terminate_process",
+            "description": "Terminates a process by PID or exact name. Requires confirmation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "identifier": {
+                        "type": "string",
+                        "description": "The PID or exact name of the process to terminate."
+                    }
+                },
+                "required": ["identifier"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_file_exists",
+            "description": "Checks if a file or directory exists at the given path.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string"
+                    }
+                },
+                "required": ["path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_file_info",
+            "description": "Gets basic metadata about a file or directory (size, creation time, modification time).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string"
+                    }
+                },
+                "required": ["path"]
+            }
+        }
     }
+    ,{
+        "type": "function", "function": {
+            "name": "get_drive_info", "description": "Returns actual total, used, free and percent capacity for a local drive.",
+            "parameters": {"type": "object", "properties": {"drive": {"type": "string", "description": "Drive letter such as C: or C:\\; defaults to C:."}}, "required": [], "additionalProperties": False}
+        }
+    },
+    {
+        "type": "function", "function": {
+            "name": "find_largest_files", "description": "Finds the largest files beneath a specified local directory with bounded traversal.",
+            "parameters": {"type": "object", "properties": {"directory": {"type": "string"}, "limit": {"type": "integer"}, "max_entries": {"type": "integer"}, "timeout_seconds": {"type": "number"}}, "required": ["directory"], "additionalProperties": False}
+        }
+    },
+    {
+        "type": "function", "function": {
+            "name": "search_files_by_extension", "description": "Searches a local directory recursively for files with an extension such as .pdf.",
+            "parameters": {"type": "object", "properties": {"directory": {"type": "string"}, "extension": {"type": "string"}, "max_entries": {"type": "integer"}, "timeout_seconds": {"type": "number"}}, "required": ["directory"], "additionalProperties": False}
+        }
+    },
+    {
+        "type": "function", "function": {
+            "name": "get_top_memory_processes", "description": "Returns running processes sorted by resident memory use.",
+            "parameters": {"type": "object", "properties": {"limit": {"type": "integer"}}, "required": [], "additionalProperties": False}
+        }
+    },
+    {
+        "type": "function", "function": {
+            "name": "get_wifi_info", "description": "Reads local Wi-Fi adapter, connection, SSID and signal details without internet access.",
+            "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+        }
+    },
+    {
+        "type": "function", "function": {
+            "name": "open_file", "description": "Validates an existing local file and opens it with the Windows default associated application.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"], "additionalProperties": False}
+        }
+    },
+    {
+        "type": "function", "function": {
+            "name": "open_folder", "description": "Validates an existing local folder and opens it in Windows File Explorer.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"], "additionalProperties": False}
+        }
+    },
+    {
+        "type": "function", "function": {
+            "name": "open_path_in_explorer", "description": "Opens a validated local path in Explorer, selecting it when it is a file.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"], "additionalProperties": False}
+        }
+    },
+    {"type": "function", "function": {"name": "get_system_information", "description": "Returns actual local OS, CPU, RAM, GPU, screen and battery details.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_processes", "description": "Lists local processes filtered by name and sorted by memory or CPU.", "parameters": {"type": "object", "properties": {"name_query": {"type": "string"}, "sort_by": {"type": "string", "enum": ["memory", "cpu"]}, "limit": {"type": "integer"}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "list_windows_services", "description": "Read-only, bounded listing of Windows services.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "state": {"type": "string", "enum": ["all", "running", "stopped"]}, "limit": {"type": "integer"}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "manage_windows_service", "description": "Start, stop, or restart one exact Windows service; ToolExecutor requires confirmation and the tool verifies the final state.", "parameters": {"type": "object", "properties": {"service_name": {"type": "string"}, "action": {"type": "string", "enum": ["start", "stop", "restart"]}}, "required": ["service_name", "action"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "list_installed_applications", "description": "Reads installed application names and versions from local uninstall registry entries.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "inspect_application_installation", "description": "Checks whether Python, Java, or Ollama is installed and reports its local version.", "parameters": {"type": "object", "properties": {"app_name": {"type": "string", "enum": ["python", "java", "ollama"]}}, "required": ["app_name"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "list_startup_programs", "description": "Read-only listing of Windows Run entries and Startup-folder items.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "inspect_environment_variables", "description": "Lists local environment variables; secret-like variable values are redacted.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_recent_windows_events", "description": "Returns a bounded number of recent critical/error/warning events from System or Application logs.", "parameters": {"type": "object", "properties": {"level": {"type": "string", "enum": ["critical", "error", "warning"]}, "log_name": {"type": "string", "enum": ["System", "Application"]}, "limit": {"type": "integer"}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "list_scheduled_tasks", "description": "Read-only, bounded inspection of Windows scheduled tasks.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_network_adapters", "description": "Reads local network adapter status and assigned addresses without an internet request.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_dns_configuration", "description": "Reads local DNS adapter configuration; does not test internet reachability.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "test_network_reachability", "description": "Explicitly pings router (local network) or Google (internet-dependent); reports when no attempt was made.", "parameters": {"type": "object", "properties": {"target": {"type": "string", "enum": ["router", "google", "internet"]}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "find_largest_folders", "description": "Estimates the largest folders under a bounded scan and timeout.", "parameters": {"type": "object", "properties": {"directory": {"type": "string"}, "limit": {"type": "integer"}, "max_entries": {"type": "integer"}, "timeout_seconds": {"type": "number"}}, "required": ["directory"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "find_large_files", "description": "Finds files at or above a byte threshold using bounded local traversal.", "parameters": {"type": "object", "properties": {"directory": {"type": "string"}, "minimum_bytes": {"type": "integer"}, "limit": {"type": "integer"}, "max_entries": {"type": "integer"}, "timeout_seconds": {"type": "number"}}, "required": ["directory"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_folder_size", "description": "Calculates a folder's size under bounded traversal and timeout.", "parameters": {"type": "object", "properties": {"directory": {"type": "string"}, "max_entries": {"type": "integer"}, "timeout_seconds": {"type": "number"}}, "required": ["directory"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "compare_text_files", "description": "Compares two existing text files with bounded reads and returns a concise diff.", "parameters": {"type": "object", "properties": {"path_a": {"type": "string"}, "path_b": {"type": "string"}, "max_bytes": {"type": "integer"}}, "required": ["path_a", "path_b"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "open_windows_settings", "description": "Opens a fixed allowlist of Windows Settings pages.", "parameters": {"type": "object", "properties": {"page": {"type": "string", "enum": ["home", "bluetooth", "network", "wifi", "windows update", "display", "sound", "apps"]}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_port_usage", "description": "Reads local TCP and UDP connections for one port and reports process/PID where available. This does not contact the network.", "parameters": {"type": "object", "properties": {"port": {"type": "integer", "minimum": 1, "maximum": 65535}}, "required": ["port"], "additionalProperties": False}}}
 ]

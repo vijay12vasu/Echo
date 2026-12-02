@@ -19,7 +19,8 @@ class ExecutiveGate:
         "send", "click", "type", "move", "copy", "paste", "rename", "execute",
         "save", "list", "fetch", "get", "check", "research", "investigate",
         "debug", "troubleshoot", "analyze", "compile", "build",
-        "change", "modify", "update", "edit", "add"
+        "change", "modify", "update", "edit", "add", "go", "navigate", 
+        "inspect", "tell", "summarize", "describe", "explain"
     }
 
     SEQUENTIAL_MARKERS = [

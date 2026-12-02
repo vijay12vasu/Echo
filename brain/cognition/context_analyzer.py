@@ -53,6 +53,7 @@ class ContextAnalyzer:
         Combines immediate short-term memory with relevant long-term memories.
         Maintains a strict context budget.
         """
+        retrieval_started = time.perf_counter()
         context_parts = []
         
         # 1. Retrieve Relevant Memories (Long-term)
@@ -111,8 +112,9 @@ class ContextAnalyzer:
                 
         # 2. Recent Conversation (Short-term)
         recent_raw = self.memory.recent_conversation()
-        # Keep only the last 6 messages to preserve budget, unless we didn't retrieve anything, then maybe 10.
-        budget_limit = 6 if len(context_parts) > 0 else 10
+        # Only a few recent exchanges are needed for a follow-up. Tool items
+        # are stored separately as structured result context.
+        budget_limit = 6
         recent_to_show = recent_raw[-budget_limit:]
         
         if recent_to_show:
@@ -121,53 +123,107 @@ class ContextAnalyzer:
                 context_parts.append(f"User: {item['user']}\nEcho: {item['assistant']}")
                 
         if not context_parts:
+            print(
+                f"[ContextAnalyzer Profiling] memory retrieval took: "
+                f"{time.perf_counter() - retrieval_started:.3f}s"
+            )
             return "No previous conversation history."
             
         full_context = "\n".join(context_parts)
         # Cap to approximately 4000 characters to ensure we fit in Groq's small context window
         # while leaving room for the rest of the prompt and tools.
         if len(full_context) > 4000:
+            print(
+                f"[ContextAnalyzer Profiling] memory retrieval took: "
+                f"{time.perf_counter() - retrieval_started:.3f}s"
+            )
             return full_context[-4000:]
+        print(
+            f"[ContextAnalyzer Profiling] memory retrieval took: "
+            f"{time.perf_counter() - retrieval_started:.3f}s"
+        )
         return full_context
 
-    def analyze(self, user_message: str, current_project: str = None, context: Dict[str, Any] = None) -> Dict[str, Any]:
+    def analyze(self, user_message: str, current_project: str = None, context: Dict[str, Any] = None,
+                intent_assessment=None) -> Dict[str, Any]:
         """
         Analyzes the message and returns the structured historical and situational context.
         Uses intent classification to selectively include task/memory context.
         """
+        analysis_started = time.perf_counter()
         if context is None:
             context = {}
-            
-        # 1. Intent Classification
-        from brain.ai.router import has_action_intent
+
+        from brain.cognition.intent_classifier import Intent, IntentClassifier
         msg_lower = user_message.lower().strip()
-        
-        # Determine intent category
-        intent = "CONVERSATIONAL"
-        if has_action_intent(user_message):
-            intent = "INDEPENDENT_REQUEST"
         import re
-        if re.match(r"^([\d\s\+\-\*\/\(\)\.]+)$", msg_lower):
+        assessment = intent_assessment or IntentClassifier().classify(user_message)
+        intent_map = {
+            Intent.GREETING: "FAST_CONVERSATION",
+            Intent.CASUAL_CONVERSATION: "CASUAL_CONVERSATION",
+            Intent.EMOTIONAL_EXPRESSION: "EMOTIONAL_EXPRESSION",
+            Intent.REQUEST_FOR_ADVICE: "REQUEST_FOR_ADVICE",
+            Intent.GENERAL_QUESTION: "INDEPENDENT_REQUEST",
+            Intent.REQUEST_FOR_ACTION: "INDEPENDENT_REQUEST",
+            Intent.TASK_CONTINUATION: "TASK_CONTINUATION",
+            Intent.CLARIFICATION: "INDEPENDENT_REQUEST",
+            Intent.CONFIRMATION_RESPONSE: "CONFIRMATION_RESPONSE",
+            Intent.CANCELLATION: "CANCELLATION",
+            Intent.UNKNOWN: "CASUAL_CONVERSATION",
+        }
+        intent = intent_map.get(assessment.intent, "CASUAL_CONVERSATION")
+        if re.fullmatch(r"[\d\s+\-*/().]+", msg_lower):
             intent = "INDEPENDENT_REQUEST"
-            
-        continuation_words = ["continue", "resume", "what now", "how's it going", "what's next", "what should we", "what was i"]
-        if any(w in msg_lower for w in continuation_words):
-            intent = "TASK_CONTINUATION"
-            
-        memory_queries = ["what were we doing", "what was i doing", "where were we", "remind me"]
-        if any(w in msg_lower for w in memory_queries):
-            intent = "MEMORY_REFERENCE"
             
         # 2. Build History based on intent
-        if intent in ["INDEPENDENT_REQUEST"]:
-            history_context = "No previous conversation history." # Bypass history
+        if (
+            intent in ["FAST_CONVERSATION", "CONFIRMATION_RESPONSE", "CANCELLATION", "EMOTIONAL_EXPRESSION"]
+            or (intent == "INDEPENDENT_REQUEST" and not self._needs_deep_retrieval(user_message))
+            or re.fullmatch(r"[\d\s+\-*/().]+", msg_lower)
+        ):
+            history_context = "No prior messages needed for this standalone conversation." # Bypass history
         else:
             history_context = self.build_history_context(user_message, current_project)
+
+        result_context = ""
+        uses_recent_result = bool(
+            getattr(assessment, "referent_available", False)
+            or re.search(r"\b(?:file|folder|document)\b", msg_lower)
+        )
+        if intent == "TASK_CONTINUATION" and uses_recent_result and hasattr(self.memory, "conversation"):
+            try:
+                saved = self.memory.conversation.latest_tool_result(list_result=None)
+                if saved:
+                    result = saved["result"]
+                    items = result.get("entities", [])[:10]
+                    lines = [f"Operation: {result.get('operation', result.get('tool', 'unknown'))}"]
+                    if result.get("path"):
+                        lines.append(f"Path: {result['path']}")
+                    lines.append(f"Count: {result.get('count', len(items))}")
+                    for item in items:
+                        lines.append(
+                            f"{item.get('index')}. {item.get('type')}: {item.get('name')} — {item.get('path')}"
+                        )
+                    result_context = "\n".join(lines)
+            except Exception:
+                result_context = ""
         
         # 3. Build Situational Context based on intent
         situation_parts = []
+
+        # Short follow-ups can refer to an event surfaced by PresenceEngine.
+        # Keep that context explicit instead of fabricating a chat exchange.
+        if re.fullmatch(r"(?:why|why\?|what happened|what happened\?|tell me more|details|details\?)", msg_lower):
+            try:
+                latest_event = self.memory.events.latest_proactive()
+                if latest_event:
+                    situation_parts.append(
+                        "Most recent SYSTEM EVENT: " + str(latest_event.get("message", ""))[:500]
+                    )
+            except Exception:
+                pass
         
-        if current_project and intent != "INDEPENDENT_REQUEST":
+        if current_project and intent not in ["FAST_CONVERSATION", "CONFIRMATION_RESPONSE", "CANCELLATION"]:
             situation_parts.append(f"Active Project: {current_project}")
             proj_data = self.memory.project_data().get(current_project, {})
             if proj_data:
@@ -182,14 +238,24 @@ class ContextAnalyzer:
                     situation_parts.append(f"Key Decisions: {', '.join(decisions)}")
         
         # Build Task Context
-        if hasattr(self.memory, 'tasks') and intent in ["TASK_CONTINUATION", "MEMORY_REFERENCE", "CONVERSATIONAL"]:
+        if hasattr(self.memory, 'tasks') and intent in ["TASK_CONTINUATION", "MEMORY_REFERENCE"]:
             active_task = self.memory.tasks.get_summary()
             if active_task:
                 situation_parts.append(f"Active Autonomous Task: {active_task['original_task']} ({active_task['status']}) - Step {active_task['step']}/{active_task['total_steps']}")
+            recent_summary_fn = getattr(self.memory.tasks, "get_recent_completed_summary", None)
+            if callable(recent_summary_fn):
+                completed_task = recent_summary_fn()
+                if completed_task:
+                    details = [
+                        f"Most Recent Completed Task (ID {completed_task['task_id']}): {completed_task['original_task']}",
+                        f"Result: {completed_task['result']}",
+                    ]
+                    details.extend(completed_task.get("actions", []))
+                    situation_parts.append("\n".join(details))
 
         # Build Conversation State Context
         raw_state = {}
-        if hasattr(self, 'conversation_state'):
+        if hasattr(self, 'conversation_state') and intent in ["TASK_CONTINUATION", "MEMORY_REFERENCE"]:
             raw_state = self.conversation_state.get_context()
             
             if intent in ["TASK_CONTINUATION", "MEMORY_REFERENCE"]:
@@ -232,7 +298,7 @@ class ContextAnalyzer:
                     
         # Active Window context (Phase G)
         active_window = context.get("current_window")
-        if active_window:
+        if active_window and intent in ["TASK_CONTINUATION", "MEMORY_REFERENCE"]:
             situation_parts.append(f"Observed context:\n  active_app: {active_window}\n  confidence: medium")
                 
         situational_context = "\n".join(situation_parts) if situation_parts else "No active situation."
@@ -240,10 +306,16 @@ class ContextAnalyzer:
         # Ensure state_context is passed to satisfy Phase E architecture tests
         state_context = f"{situational_context}\n\nRAW_STATE: {str(raw_state)}"
         
-        return {
+        result = {
             "intent": intent,
             "history_context": history_context,
+            "result_context": result_context,
             "state_context": state_context,
             "situational_context": situational_context,
             "raw_state": raw_state
         }
+        print(
+            f"[ContextAnalyzer Profiling] context and memory assembly took: "
+            f"{time.perf_counter() - analysis_started:.3f}s"
+        )
+        return result

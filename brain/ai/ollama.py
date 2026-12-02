@@ -1,6 +1,9 @@
-import ollama
+try:
+    import ollama
+except ImportError:  # Keep Echo able to start when the optional local SDK is absent.
+    ollama = None
 import time
-from httpx import ReadTimeout, ConnectError
+import re
 
 from config.settings import OLLAMA_TIMEOUT
 from brain.ai.base_model import BaseModel
@@ -21,16 +24,21 @@ class OllamaModel(BaseModel):
     }
 
     MAX_TOOL_ROUNDS = 4
+    HOST = "http://127.0.0.1:11434"
 
     def __init__(self, model=None):
+        self.requested_model = model
         self.model = model
+        self.available_models = ()
         self.is_offline = False
-        if not self.model:
-            self._detect_model()
+        self._detect_model()
 
     def _detect_model(self):
         try:
-            client = ollama.Client(timeout=2.0)
+            if ollama is None:
+                self.is_offline = True
+                return
+            client = ollama.Client(host=self.HOST, timeout=2.0)
             models_info = client.list()
             models_list = getattr(models_info, "models", None)
             if models_list is None and isinstance(models_info, dict):
@@ -40,31 +48,97 @@ class OllamaModel(BaseModel):
                 self.is_offline = True
                 return
                 
-            model_names = [m.model if hasattr(m, "model") else m.get("name") for m in models_list]
-            for preferred in ["qwen3:8b", "qwen3:4b", "llama3"]:
+            model_names = []
+            for model_info in models_list:
+                if isinstance(model_info, dict):
+                    name = model_info.get("model") or model_info.get("name")
+                else:
+                    name = getattr(model_info, "model", None) or getattr(model_info, "name", None)
+                if name:
+                    model_names.append(name)
+            self.available_models = tuple(model_names)
+
+            if self.requested_model:
+                requested = self.requested_model
+                candidates = [requested]
+                if ":" not in requested:
+                    candidates.append(f"{requested}:latest")
+                resolved = next((name for name in candidates if name in model_names), None)
+                if resolved is None:
+                    self.is_offline = True
+                    return
+                self.model = resolved
+                return
+
+            for preferred in ("qwen3:8b", "qwen3:4b", "llama3"):
                 if preferred in model_names:
                     self.model = preferred
                     break
             if not self.model and model_names:
                 self.model = model_names[0]
-                
-        except (Exception, ConnectError):
+            self.is_offline = not bool(self.model)
+
+        except Exception:
             self.is_offline = True
 
     def _chat(self, timeout: float = None, **kwargs):
         """Wraps ollama.chat() with timeout handling and think=False."""
-        actual_timeout = max(timeout, OLLAMA_TIMEOUT) if timeout else OLLAMA_TIMEOUT
-        client = ollama.Client(timeout=actual_timeout)
+        if ollama is None:
+            raise RuntimeError("The Ollama Python package is not installed.")
+        # Keep Ollama's configured generation allowance. Router timeouts are
+        # adaptive budgets for hosted providers and can be too short for a
+        # local model's cold load or first response.
+        actual_timeout = max(timeout, OLLAMA_TIMEOUT) if timeout is not None else OLLAMA_TIMEOUT
+        client_start = time.perf_counter()
+        client = ollama.Client(host=self.HOST, timeout=actual_timeout)
+        client_setup_ms = (time.perf_counter() - client_start) * 1000
+        messages = kwargs.get("messages") or []
+        roles = ",".join(str(message.get("role", "unknown")) for message in messages)
+        message_text = "\n".join(str(message.get("content", "")) for message in messages)
+        allowed_sections = {
+            "USER MESSAGE", "USER PROFILE", "SITUATION", "CONVERSATION HISTORY",
+            "CONVERSATION STATE", "SYSTEM CONTEXT", "RECENT EVENTS",
+            "INTERNAL SIGNALS", "RESPONSE GUIDANCE",
+        }
+        sections = sorted(
+            set(re.findall(r"^===\s*([A-Z][A-Z _-]*)\s*===$", message_text, re.MULTILINE))
+            & allowed_sections
+        )
+        model_name = str(kwargs.get("model", self.model))
+        print(
+            f"[Ollama Diagnostics] model={model_name} roles={roles or 'none'} "
+            f"messages={len(messages)} chars={len(message_text)} "
+            f"sections={','.join(sections) or 'none'} tools={len(kwargs.get('tools') or [])} "
+            f"stream={bool(kwargs.get('stream', False))} client_setup_ms={client_setup_ms:.1f}"
+        )
+        request_start = time.perf_counter()
         try:
-            return client.chat(think=False, **kwargs)
+            response = client.chat(think=False, **kwargs)
         except TypeError:
-            return client.chat(**kwargs)
+            response = client.chat(**kwargs)
+        request_wall_seconds = time.perf_counter() - request_start
+        metrics = {}
+        for metric in ("total_duration", "load_duration", "prompt_eval_duration", "eval_duration"):
+            value = response.get(metric) if isinstance(response, dict) else getattr(response, metric, None)
+            if isinstance(value, (int, float)):
+                metrics[metric] = value / 1_000_000_000
+        metric_text = " ".join(f"{key}_s={value:.3f}" for key, value in metrics.items())
+        server_total = metrics.get("total_duration")
+        overhead = max(0.0, request_wall_seconds - server_total) if server_total is not None else None
+        overhead_text = f" client_transport_and_decode_s={overhead:.3f}" if overhead is not None else ""
+        print(
+            f"[Ollama Profiling] request_wall_s={request_wall_seconds:.3f} "
+            f"{metric_text}{overhead_text}".rstrip()
+        )
+        return response
 
     def is_healthy(self) -> bool:
         if self.is_offline:
             return False
         try:
-            client = ollama.Client(timeout=2.0)
+            if ollama is None:
+                return False
+            client = ollama.Client(host=self.HOST, timeout=2.0)
             client.list()
             return True
         except Exception:
@@ -111,14 +185,19 @@ class OllamaModel(BaseModel):
                 tools=tools
             )
 
-            messages.append(response.message)
+            parse_start = time.perf_counter()
+            response_message = response.message
+            tool_calls = response_message.tool_calls
+            response_content = response_message.content
+            parse_elapsed = time.perf_counter() - parse_start
+            print(f"[Ollama Profiling] response parsing took: {parse_elapsed:.3f}s")
 
-            tool_calls = response.message.tool_calls
+            messages.append(response_message)
 
             if not tool_calls:
 
-                if response.message.content:
-                    return response.message.content, tools_used
+                if response_content:
+                    return response_content, tools_used
 
                 raise ValueError("Ollama returned no text and no tool calls.")
 

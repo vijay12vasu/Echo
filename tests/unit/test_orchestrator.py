@@ -1,8 +1,11 @@
 import unittest
 import time
+import threading
+import tempfile
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 from brain.brain import Brain
-from brain.agent.models import AgentRunStatus, ActionRecord
+from brain.agent.models import AgentRunStatus, ActionRecord, ActionResult
 from brain.planner.models import Plan, PlanStep
 
 class TestOrchestrator(unittest.TestCase):
@@ -31,7 +34,7 @@ class TestOrchestrator(unittest.TestCase):
         self.brain.ai._notify_event = MagicMock()
 
         # Mock tools executor so it succeeds
-        self.brain.executor.tool_executor.execute = MagicMock(return_value="Success")
+        self.brain.executor.tool_executor.execute_action = MagicMock(return_value=ActionResult(success=True, action="execute_command", result="Success"))
         self.brain.executor.verify_action = MagicMock(return_value=(True, "Verified"))
 
         # Mock observers
@@ -50,7 +53,7 @@ class TestOrchestrator(unittest.TestCase):
 
     def test_multi_step_task_enters_orchestrator(self):
         # An action phrase
-        message = "Open Chrome and search for EchoAI"
+        message = "Open Chrome and search for Echo"
 
         # We need to wait for the scheduler's background worker to finish
         from execution.scheduler import scheduler
@@ -73,7 +76,7 @@ class TestOrchestrator(unittest.TestCase):
         self.brain.planner.create_plan.assert_called_once()
 
         # Executor should have been called twice (two steps in mock plan)
-        self.assertEqual(self.brain.executor.tool_executor.execute.call_count, 2)
+        self.assertEqual(self.brain.executor.tool_executor.execute_action.call_count, 2)
 
         # Should return a STATUS UI dict immediately
         self.assertIsInstance(result, dict)
@@ -85,6 +88,116 @@ class TestOrchestrator(unittest.TestCase):
         self.assertIn('action_started', events_emitted)
         self.assertIn('action_completed', events_emitted)
         self.assertIn('task_completed', events_emitted)
+
+    def test_single_action_file_request_starts_background_task_and_completes(self):
+        """An executable one-step request gets task lifecycle UI without blocking chat."""
+        from brain.ai.tool_executor import ToolExecutor
+        from brain.agent.models import TaskStatus
+        from execution import files
+
+        message = (
+            'Create a new text file named EchoSafeTest_0910.txt on my Desktop '
+            'with the content "Echo file creation test successful".'
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            desktop = Path(temp_dir) / "Desktop"
+            desktop.mkdir()
+            with patch.object(files, "_known_user_folder", lambda folder: str(Path(temp_dir) / folder)):
+                plan = Plan(goal=message)
+                plan.steps = [PlanStep(
+                    description="Save EchoSafeTest_0910.txt",
+                    tool_name="write_file",
+                    arguments={
+                        "path": "Desktop/EchoSafeTest_0910.txt",
+                        "content": "Echo file creation test successful",
+                        # Match the planner output observed in the failed manual run.
+                        "overwrite": True,
+                    },
+                )]
+                self.brain.planner.create_plan = MagicMock(return_value=plan)
+                self.brain.tool_executor.execute_action = ToolExecutor.execute_action.__get__(
+                    self.brain.tool_executor, ToolExecutor
+                )
+
+                # Keep the test isolated from persistent task history.
+                class TaskStore:
+                    def save_task(self, _task):
+                        pass
+
+                class EventStore:
+                    def add(self, _event):
+                        pass
+
+                class OrchestratorMemory:
+                    tasks = TaskStore()
+                    events = EventStore()
+
+                self.brain.orchestrator.memory = OrchestratorMemory()
+
+                self.brain._answer_proactive_history = MagicMock(return_value=None)
+                self.brain.observer.observe = MagicMock(return_value={})
+                self.brain.context_builder.build = MagicMock(return_value={})
+                self.brain.event_detector.detect = MagicMock(return_value=[])
+                self.brain.attention.analyze = MagicMock(return_value={})
+                self.brain.goal_detector.detect = MagicMock(return_value={})
+                self.brain.guardian.evaluate = MagicMock(return_value=None)
+                self.brain.decision.decide = MagicMock(return_value=None)
+                self.brain.extractor.extract = MagicMock(return_value=None)
+                self.brain.memory.profile_data = MagicMock(return_value={})
+                self.brain.memory.recent_events = MagicMock(return_value=[])
+                self.brain.context_analyzer.analyze = MagicMock(return_value={
+                    "intent": "INDEPENDENT_REQUEST",
+                    "history_context": "",
+                    "state_context": "",
+                    "situational_context": "",
+                })
+                self.brain.personality.get_guidance = MagicMock(return_value="")
+
+                events = []
+                task_finished = threading.Event()
+
+                def record_event(event):
+                    events.append(event)
+                    if event.get("event") in {"task_completed", "task_failed", "task_cancelled"}:
+                        task_finished.set()
+
+                self.brain.ai._notify_event = MagicMock(side_effect=record_event)
+
+                worker_threads = []
+
+                def dispatch_to_worker(_priority, function, *args, **kwargs):
+                    worker = threading.Thread(target=function, args=args, kwargs=kwargs, daemon=True)
+                    worker_threads.append(worker)
+                    worker.start()
+                    return None
+
+                with patch("execution.scheduler.scheduler.submit", side_effect=dispatch_to_worker) as submit:
+                    started_at = time.perf_counter()
+                    result = self.brain.think(message)
+                    elapsed = time.perf_counter() - started_at
+
+                    self.assertIsInstance(result, dict)
+                    self.assertEqual(result.get("mode"), "action_progress")
+                    self.assertLess(elapsed, 1.0, "Brain.think should return while the action runs in the worker")
+                    submit.assert_called_once()
+                    self.assertTrue(task_finished.wait(timeout=5), f"The task did not complete; events={events!r}")
+                    for worker in worker_threads:
+                        worker.join(timeout=1)
+
+                started = next(event for event in events if event.get("event") == "task_started")
+                completed = next(event for event in events if event.get("event") == "task_completed")
+                self.assertTrue(started.get("task_id"))
+                self.assertEqual(started["task_id"], completed["task_id"])
+                self.assertFalse(any(event.get("event") == "task_waiting_confirmation" for event in events))
+                self.assertIsNone(self.brain.tool_executor.pending_action)
+                self.assertEqual(started["status"], TaskStatus.ANALYZING.name)
+                self.assertEqual(completed["status"], TaskStatus.COMPLETED.name)
+                self.assertFalse(self.brain.orchestrator.has_active_run())
+                self.assertTrue((desktop / "EchoSafeTest_0910.txt").is_file())
+                self.assertEqual(
+                    (desktop / "EchoSafeTest_0910.txt").read_text(encoding="utf-8"),
+                    "Echo file creation test successful",
+                )
 
     def test_cancellation(self):
         # We need to simulate a long running task and a cancel from another thread.
@@ -113,7 +226,9 @@ class TestOrchestrator(unittest.TestCase):
 
     def test_step_failure_and_fallback(self):
         # Mock executor to return an error on the first step
-        self.brain.executor.tool_executor.execute = MagicMock(return_value="Error: file not found")
+        self.brain.executor.tool_executor.execute_action = MagicMock(
+            return_value=ActionResult(success=False, action="execute_command", error="Error: file not found", result="Error: file not found")
+        )
         self.brain.executor.verify_action = MagicMock(return_value=(False, "Failed"))
 
         message = "Create a file named test.txt and open it"

@@ -11,6 +11,7 @@ class Memory:
     def __init__(self):
 
         self.conversation = ConversationMemory()
+        self.intentions = self.conversation.intentions
         self.profile = ProfileMemory()
         self.events = EventMemory()
         self.projects = ProjectMemory()
@@ -21,9 +22,12 @@ class Memory:
         self.knowledge = KnowledgeBase()
         self.tasks = TaskMemory()
 
+        from brain.memory.identity_memory import IdentityMemory
+        self.identity = IdentityMemory()
+
     def recent_conversation(self):
 
-        return self.conversation.load()[-10:]
+        return self.conversation.load()[-20:]
 
     def profile_data(self):
 

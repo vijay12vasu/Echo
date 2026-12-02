@@ -276,7 +276,7 @@ class KnowledgeBase:
             
     def search_conversations(self, query: str, limit: int = 5, active_project: str = None) -> List[Dict[str, Any]]:
         """
-        Retrieves relevant conversation exchanges and summaries using BM25.
+        Retrieves relevant conversation exchanges and summaries using BM25 and cosine re-ranking.
         """
         if not self.enabled:
             return []
@@ -286,12 +286,20 @@ class KnowledgeBase:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
                 
-                words = [w for w in query.replace('"', '').split() if w.isalnum()]
-                if not words:
+                all_words = [w for w in query.replace('"', '').split() if w.isalnum()]
+                if not all_words:
                     return []
-                    
-                fts_query = " OR ".join(words)
                 
+                stop_words = {
+                    "what", "is", "are", "was", "were", "a", "an", "the", "my", "your", "our", "i", "you",
+                    "he", "she", "it", "they", "we", "me", "do", "did", "does", "have", "has", "had",
+                    "to", "for", "in", "on", "at", "by", "from", "of", "and", "or", "so", "that", "this",
+                    "there", "again", "tell", "say", "know", "think", "about"
+                }
+                content_words = [w for w in all_words if w.lower() not in stop_words and len(w) > 1]
+                search_words = content_words if content_words else all_words
+                fts_query = " OR ".join(search_words)
+                candidate_limit = max(25, limit * 5)
                 # Search history
                 cursor.execute('''
                     SELECT session_id, project, user_msg, ai_reply, timestamp, 'history' as type, rank 
@@ -299,7 +307,7 @@ class KnowledgeBase:
                     WHERE conversation_history MATCH ? 
                     ORDER BY rank 
                     LIMIT ?
-                ''', (fts_query, limit))
+                ''', (fts_query, candidate_limit))
                 history_candidates = [dict(r) for r in cursor.fetchall()]
                 
                 # Search summaries
@@ -309,7 +317,7 @@ class KnowledgeBase:
                     WHERE conversation_summaries MATCH ? 
                     ORDER BY rank 
                     LIMIT ?
-                ''', (fts_query, limit))
+                ''', (fts_query, candidate_limit))
                 summary_candidates = [dict(r) for r in cursor.fetchall()]
                 
                 # Combine and re-rank via cosine similarity with recency & project boosting
@@ -326,6 +334,15 @@ class KnowledgeBase:
                         
                     sim = compute_cosine_similarity(query, content_to_score)
                     
+                    # Content word overlap boost
+                    if content_words:
+                        lower_content = content_to_score.lower()
+                        matched_words = sum(1 for w in content_words if w.lower() in lower_content)
+                        if matched_words == len(content_words):
+                            sim += 0.25
+                        elif matched_words > 0:
+                            sim += 0.10 * (matched_words / len(content_words))
+
                     # 1. Project match boost
                     if active_project and row.get("project") == active_project:
                         sim += 0.20
@@ -343,15 +360,12 @@ class KnowledgeBase:
                     except:
                         pass
                         
-                    # 3. FTS5 Rank boost (FTS5 rank is usually a large negative number, lower is better, but since it depends on corpus size, we normalize heuristically)
-                    # We'll just add a small boost if the text match is extremely strong.
-                    
                     row["score"] = sim
                     
                     # Assign Confidence
-                    if sim > 0.8:
+                    if sim > 0.7:
                         row["confidence"] = "high"
-                    elif sim > 0.5:
+                    elif sim >= 0.4:
                         row["confidence"] = "medium"
                     else:
                         row["confidence"] = "low"
@@ -364,6 +378,26 @@ class KnowledgeBase:
         except Exception as e:
             print(f"[KnowledgeBase] Search failed: {e}")
             return []
+
+    def delete_conversations_containing(self, keyword: str) -> int:
+        if not self.enabled or not keyword:
+            return 0
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "DELETE FROM conversation_history WHERE user_msg LIKE ? OR ai_reply LIKE ?",
+                    (f"%{keyword}%", f"%{keyword}%")
+                )
+                deleted = cursor.rowcount
+                cursor.execute(
+                    "DELETE FROM conversation_summaries WHERE summary_text LIKE ?",
+                    (f"%{keyword}%",)
+                )
+                conn.commit()
+                return deleted
+        except Exception:
+            return 0
 
     # ---------------------------------------------------------
     # Phase 4: Experience Memory

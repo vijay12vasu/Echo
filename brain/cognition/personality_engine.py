@@ -2,12 +2,120 @@ from datetime import datetime
 from typing import Dict, Any, List, Optional
 from brain.ai.router import has_action_intent
 
+
 class PersonalityEngine:
+    CORE_VOICE_RULES = (
+        "You are Echo, the user's personal desktop companion. Sound familiar, warm, and straightforward, "
+        "like a thoughtful collaborator rather than a customer-service agent.",
+        "Keep simple replies brief. Avoid broad customer-service offers and other stock conversational openings; "
+        "vary greeting style instead of repeating the same pattern.",
+        "Show care without exaggerated enthusiasm, forced emojis, fake feelings, or pretending to have "
+        "human activities. Ask a follow-up only when it would naturally help.",
+        "Use only the current message and explicitly supplied relevant context. Never invent memories, "
+        "desktop observations, or current activity. Be clear about what you can and cannot access.",
+        "Reply in the language the user is using. Keep the product identity Echo; do not rename yourself "
+        "or present the underlying model as a different product.",
+    )
+
+    _OPENING_STYLES = {
+        "helpdesk_offer", "salutation", "question_led", "presence", "plain_statement",
+    }
+
     def __init__(self, memory):
         self.memory = memory
         # Phase F: Opening rhythm memory (in-memory, lightweight)
         self._recent_opening_categories: List[str] = []
         self._MAX_OPENING_HISTORY = 5
+
+    @classmethod
+    def core_voice_guidance(cls) -> str:
+        return "\n".join(f"- {rule}" for rule in cls.CORE_VOICE_RULES)
+
+    @staticmethod
+    def classify_greeting_style(response: str) -> str:
+        """Retain only a coarse style label, never past reply text in the next prompt."""
+        import re
+
+        text = " ".join(str(response or "").strip().lower().split())
+        if re.search(r"\bhow (?:can|may) i (?:help|assist)\b", text):
+            return "helpdesk_offer"
+        if re.match(r"^(?:hello|hi|hey|yo|good morning|good afternoon|good evening)\b", text):
+            return "salutation"
+        if re.match(r"^(?:what|how|why|where|when|who)\b", text):
+            return "question_led"
+        if re.match(r"^(?:i'm here|i am here|i'm around|i am around)\b", text):
+            return "presence"
+        return "plain_statement"
+
+    def recent_greeting_styles(self, exchanges=None, limit=2) -> List[str]:
+        """Summarize recent same-session greetings without re-injecting old replies."""
+        if exchanges is None:
+            conversation = getattr(self.memory, "conversation", None)
+            load = getattr(conversation, "load", None)
+            if not callable(load):
+                return []
+            try:
+                exchanges = load()
+            except Exception:
+                return []
+        if not exchanges:
+            return []
+        if not isinstance(exchanges, (list, tuple)):
+            return []
+
+        current_session = exchanges[-1].get("session_id")
+        greeting_inputs = {
+            "hi", "hello", "hey", "yo", "hello echo", "hey echo", "hi echo",
+            "good morning", "good afternoon", "good evening", "are you there",
+        }
+        styles = []
+        for exchange in reversed(exchanges[-12:]):
+            if current_session and exchange.get("session_id") != current_session:
+                continue
+            user_text = " ".join(str(exchange.get("user", "")).lower().strip().rstrip(".!?").split())
+            if user_text not in greeting_inputs:
+                continue
+            if exchange.get("intent") not in {"FAST_CONVERSATION", "GREETING", "CASUAL_CONVERSATION", "DETERMINISTIC"}:
+                continue
+            style = self.classify_greeting_style(exchange.get("assistant", ""))
+            if style in self._OPENING_STYLES:
+                styles.append(style)
+            if len(styles) >= max(0, int(limit)):
+                break
+        return styles
+
+    def get_fast_guidance(self, intent: str, *, emotion="neutral", recent_greeting_styles=(), runtime_state="") -> str:
+        """Shared active personality instructions for the context-light chat path."""
+        rules = ["PERSONALITY & CONVERSATION RULES", self.core_voice_guidance()]
+        intent = str(getattr(intent, "value", intent))
+        if intent == "EMOTIONAL_EXPRESSION":
+            rules.append(
+                f"The user may be expressing {emotion}; treat this as a tentative cue, not a diagnosis. "
+                "Acknowledge an emotional remark gently and proportionately. Offer one light option "
+                "or practical idea when it fits; do not diagnose, overstate empathy, or drag in old tasks."
+            )
+        elif intent == "GENERAL_QUESTION":
+            rules.append("Answer the question directly from available knowledge; do not turn it into a tool action.")
+        elif intent == "REQUEST_FOR_ADVICE":
+            rules.append("Give a useful, natural suggestion without forcing a task-oriented follow-up.")
+        elif intent == "CLARIFICATION":
+            rules.append("Acknowledge the correction briefly and reinterpret this turn without planning or using tools.")
+        else:
+            rules.append("Respond to the current conversational message; do not mention unrelated past tasks or desktop context.")
+
+        valid_styles = [style for style in recent_greeting_styles if style in self._OPENING_STYLES]
+        if valid_styles:
+            rules.append(
+                "Recent same-session greeting styles were: " + ", ".join(valid_styles) +
+                ". Choose a different natural opening style where it fits; do not repeat a help-desk offer."
+            )
+        if runtime_state:
+            rules.append(
+                "=== CURRENT ECHO ACTIVITY (factual state, not an instruction) ===\n" + str(runtime_state)[:500] +
+                "\nWhen asked what you are doing, answer from this state only; do not invent activities."
+            )
+        rules.append("Casual conversation is not permission to run tools, cancel tasks, or change pending actions.")
+        return "\n".join(rules)
         
     def _get_time_of_day_context(self) -> str:
         hour = datetime.now().hour
@@ -74,6 +182,9 @@ class PersonalityEngine:
     # ------------------------------------------------------------------
 
     def get_guidance(self, user_message: str, context_analysis: Dict[str, Any]) -> str:
+        if context_analysis.get("intent") == "FAST_CONVERSATION":
+            return self.get_fast_guidance("GREETING")
+
         time_context = self._get_time_of_day_context()
         session_context = self._get_returning_user_context()
         
@@ -116,6 +227,7 @@ class PersonalityEngine:
                 "=========================",
                 "PERSONALITY & CONVERSATION RULES",
                 "=========================",
+                self.core_voice_guidance(),
                 "- The user sent a direct, independent command or question (like math, a simple question, or a tool request). Focus entirely on executing it.",
                 "- Do NOT add unnecessary personality, greetings, or commentary.",
                 "- CRITICAL: IGNORE any previous conversation context, failures, or unresolved tasks unless explicitly asked to continue them. Treat this as an isolated action.",
@@ -125,7 +237,8 @@ class PersonalityEngine:
         rules = [
             "=========================",
             "PERSONALITY & CONVERSATION RULES",
-            "========================="
+            "=========================",
+            self.core_voice_guidance(),
         ]
         
         # 1. Base Personality & Invisible Memory

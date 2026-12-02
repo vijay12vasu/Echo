@@ -138,12 +138,18 @@ class TaskExecutor:
         # Fast deterministic local state checks
         if tool_name in ["create_word_document", "write_file", "append_file", "create_folder"]:
             path = args.get("path") or args.get("folder_path") or args.get("filename")
+            if path:
+                from execution.files import resolve_user_path
+                path = resolve_user_path(path)
             if path and os.path.exists(path):
                 return True, "Path exists."
             return False, "Path not found after creation/modification."
             
         elif tool_name in ["delete_file", "delete_folder"]:
             path = args.get("path")
+            if path:
+                from execution.files import resolve_user_path
+                path = resolve_user_path(path)
             if path and not os.path.exists(path):
                 return True, "Path successfully removed."
             return False, "Path still exists after deletion."
@@ -152,6 +158,8 @@ class TaskExecutor:
             src = args.get("old_path") or args.get("source")
             dst = args.get("new_path") or args.get("destination")
             if src and dst:
+                from execution.files import resolve_user_path
+                src, dst = resolve_user_path(src), resolve_user_path(dst)
                 if not os.path.exists(src) and os.path.exists(dst):
                     return True, "Source removed and destination exists."
                 return False, f"Move/rename verification failed. src_exists={os.path.exists(src)}, dst_exists={os.path.exists(dst)}"
@@ -159,6 +167,9 @@ class TaskExecutor:
             
         elif tool_name == "copy_file":
             dst = args.get("destination")
+            if dst:
+                from execution.files import resolve_user_path
+                dst = resolve_user_path(dst)
             if dst and os.path.exists(dst):
                 return True, "Destination path exists."
             return False, "Destination path not found."
@@ -188,6 +199,19 @@ class TaskExecutor:
                 res_dict = json.loads(result)
                 if not res_dict.get("success", False):
                     return False, res_dict.get("stderr", "Command returned non-zero exit code.")
+                from execution.terminal import validate_command
+                policy = validate_command(args.get("command", ""), args.get("shell", "powershell"))
+                if policy.requires_confirmation:
+                    import re
+                    command = str(args.get("command", ""))
+                    pid_match = (re.search(r"(?i)\btaskkill\s+/PID\s+(\d+)", command)
+                                 or re.search(r"(?i)\bStop-Process\s+-Id\s+(\d+)", command))
+                    if pid_match:
+                        import psutil
+                        pid = int(pid_match.group(1))
+                        if psutil.pid_exists(pid):
+                            return False, f"Process {pid} is still running after the terminal command."
+                        return True, f"Verified process {pid} is no longer running."
                 return True, "Command executed successfully."
             except Exception:
                 if "Error" in str(result):

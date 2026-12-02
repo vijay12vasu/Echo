@@ -90,7 +90,7 @@ class CapabilityRegistry:
             requires_internet=True,
             offline_capable=False,  # Can theoretically open local HTML, but usually web
             resource_cost="high",
-            tags=["search", "web", "browser", "website", "http", "www", "duckduckgo", "google", "online", "download"]
+            tags=["search", "web", "browser", "website", "http", "www", "duckduckgo", "google", "online", "download", "chrome", "page", "url", "youtube", "navigate", "site", "inspect"]
         ))
         
         # 3. File System
@@ -102,7 +102,8 @@ class CapabilityRegistry:
             tools=[
                 "create_word_document", "read_file", "write_file", "append_file",
                 "create_folder", "list_directory", "search_files", "search_local_files",
-                "rename_file", "move_file", "copy_file", "delete_file", "delete_folder"
+                "rename_file", "move_file", "copy_file", "delete_file", "delete_folder",
+                "open_file", "open_folder", "open_path_in_explorer"
             ],
             requires_internet=False,
             offline_capable=True,
@@ -191,13 +192,13 @@ class CapabilityRegistry:
             id="terminal_execution",
             name="Terminal Execution",
             category=CapabilityCategory.TERMINAL,
-            description="Execute shell commands (powershell, cmd, python).",
+            description="Run one locally validated, bounded CMD or PowerShell command without requiring internet access.",
             tools=["execute_command"],
             requires_internet=False,
             offline_capable=True,
             resource_cost="medium",
-            requires_confirmation=True,
-            tags=["cmd", "powershell", "terminal", "shell", "script", "command", "run script"]
+            requires_confirmation=False,
+            tags=["cmd", "powershell", "terminal", "shell", "command", "run command", "run powershell", "run cmd", "systeminfo", "ipconfig", "tracert", "nslookup", "hostname", "whoami", "tasklist", "netstat", "dir", "get-process", "get-service", "get-computerinfo", "get-netadapter", "get-netipconfiguration", "get-nettcpconnection", "get-childitem", "get-item", "get-volume", "get-ciminstance", "get-date", "get-location", "get-command", "get-psdrive", "test-connection", "resolve-dnsname", "get-winevent"]
         ))
         
         # 9. Knowledge & Forensics
@@ -231,14 +232,86 @@ class CapabilityRegistry:
             id="system_state",
             name="System State",
             category=CapabilityCategory.SYSTEM,
-            description="Check hardware profile, battery, and live system state.",
-            tools=["get_hardware_profile", "get_live_system_state"],
+            description="Inspect actual local hardware, Windows, battery, CPU, and RAM state.",
+            tools=["get_hardware_profile", "get_live_system_state", "get_system_information"],
             requires_internet=False,
             offline_capable=True,
             resource_cost="low",
-            tags=["system", "hardware", "battery", "cpu", "memory", "ram", "specs", "state"]
+            tags=["system", "hardware", "battery", "cpu", "memory", "ram", "specs", "laptop specifications", "screen resolution", "gpu", "windows version", "state"]
+        ))
+
+        self.register(Capability(
+            id="windows_administration",
+            name="Windows Administration and Diagnostics",
+            category=CapabilityCategory.SYSTEM,
+            description="Local process, service, application, startup, environment, event, scheduled-task, and network inspection.",
+            tools=["get_processes", "get_process_info", "get_top_memory_processes", "terminate_process",
+                   "list_windows_services", "manage_windows_service", "list_installed_applications",
+                   "inspect_application_installation", "list_startup_programs", "inspect_environment_variables",
+                   "get_recent_windows_events", "list_scheduled_tasks", "get_network_adapters", "get_port_usage",
+                   "get_dns_configuration", "test_network_reachability", "open_windows_settings"],
+            requires_internet=False,
+            offline_capable=True,
+            resource_cost="low",
+            tags=["process", "processes", "ram usage", "cpu usage", "chrome processes", "python processes",
+                  "pid", "terminate", "service", "windows update", "mongodb service", "installed applications",
+                  "python installed", "java version", "ollama installed", "startup", "starts automatically",
+                  "environment variable", "path", "java_home", "event log", "windows errors", "crash",
+                  "scheduled tasks", "network adapter", "dns", "ping router", "google reachable", "internet not working",
+                  "port", "listening port", "what is using port",
+                  "settings", "bluetooth settings"]
+        ))
+
+        self.register(Capability(
+            id="windows_storage_analysis",
+            name="Windows Storage Analysis",
+            category=CapabilityCategory.FILESYSTEM,
+            description="Bounded local scans for largest folders, large files, folder size, and text-file comparison.",
+            tools=["get_drive_info", "find_largest_files", "find_largest_folders", "find_large_files",
+                   "get_folder_size", "get_file_info", "compare_text_files", "search_files_by_extension"],
+            requires_internet=False,
+            offline_capable=True,
+            resource_cost="medium",
+            tags=["largest folders", "biggest folders", "what is using", "drive space", "files larger than",
+                  "largest files on c", "space is downloads using", "desktop using", "file information", "file modified date",
+                  "compare text files"]
+        ))
+
+        self.register(Capability(
+            id="windows_local_inspection",
+            name="Windows Local Inspection",
+            category=CapabilityCategory.SYSTEM,
+            description="Inspect local drive storage, files, processes, network adapters, and Wi-Fi without internet access.",
+            tools=["get_drive_info", "find_largest_files", "search_files_by_extension",
+                   "get_top_memory_processes", "get_wifi_info", "get_network_info", "get_port_usage",
+                   "list_directory", "search_files", "create_folder", "delete_folder", "delete_file",
+                   "open_file", "open_folder", "open_path_in_explorer"],
+            requires_internet=False,
+            offline_capable=True,
+            resource_cost="low",
+            tags=["drive storage", "disk space", "largest files", "largest file", "downloads",
+                  "desktop", "pdf", "wifi", "wi-fi", "wireless", "processes", "process",
+                  "using the most ram", "ram processes", "network configuration", "file explorer",
+                  "open the first", "open that file", "open that folder", "open downloads"]
         ))
         
+        # 12. Browser
+        self.register(Capability(
+            id="browser",
+            name="Browser and Web Navigation",
+            category=CapabilityCategory.BROWSER,
+            description="Control Chrome, navigate websites, inspect pages, and interact with web elements.",
+            tools=[
+                "open_url", "inspect_webpage", "click_web_element", "type_into_web_element",
+                "read_webpage", "scroll_webpage", "go_back", "search_web", "new_tab",
+                "close_tab", "list_tabs", "activate_tab", "get_browser_state"
+            ],
+            requires_internet=True,
+            offline_capable=False,
+            resource_cost="medium",
+            tags=["browser", "chrome", "web", "internet", "website", "url", "tab", "search", "google", "youtube", "navigate", "page"]
+        ))
+
     def register(self, capability: Capability):
         self.capabilities[capability.id] = capability
 

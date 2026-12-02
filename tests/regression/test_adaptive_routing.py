@@ -1,5 +1,5 @@
 """
-Regression tests for EchoAI adaptive routing architecture.
+Regression tests for Echo adaptive routing architecture.
 
 Tests the core product requirements:
 1. Context isolation (no contamination)
@@ -151,9 +151,13 @@ def test_reasoning_prefers_cloud_even_more():
     chain = router._get_provider_chain("REASONING", requires_tools=False)
     names = [n for n, _ in chain]
 
-    # For REASONING, cloud gets a big bonus
+    # For REASONING, strong local models lead offline-first with cloud fallbacks ahead of phi4_mini
     if names:
-        assert names[0] in ("groq", "nvidia", "gemini"), f"REASONING should start with cloud: {names}"
+        assert names[0] in ("local_qwen", "ollama", "groq", "grok", "nvidia", "gemini"), (
+            f"REASONING should start with strong local or cloud: {names}"
+        )
+        cloud_fallbacks = [n for n in names if n in ("groq", "grok", "nvidia", "gemini")]
+        assert cloud_fallbacks, f"Expected healthy cloud fallbacks in REASONING chain: {names}"
 
 
 # ============================================================
@@ -175,10 +179,10 @@ def test_qwen_before_ollama_in_local_chain():
 # 6. Low-risk actions don't trigger permission prompts
 # ============================================================
 
-def test_permissions_are_empty():
+def test_permissions_now_require_confirmation():
     from config.permissions import REQUIRES_CONFIRMATION
     assert "execute_command" not in REQUIRES_CONFIRMATION
-    assert "delete_folder" not in REQUIRES_CONFIRMATION
+    assert "delete_folder" in REQUIRES_CONFIRMATION
     assert "close_application" not in REQUIRES_CONFIRMATION
 
 
