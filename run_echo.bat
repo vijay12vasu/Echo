@@ -1,4 +1,4 @@
 @echo off
-cd /d "D:\echoAI_structure\echoAIfinal"
+cd /d "%~dp0"
 python main.py
 pause

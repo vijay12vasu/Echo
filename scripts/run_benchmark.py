@@ -8,9 +8,11 @@ import threading
 import sys
 import os
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER_URL = "http://127.0.0.1:8085/v1/chat/completions"
 HEALTH_URL = "http://127.0.0.1:8085/health"
-MODEL_PATH = ".\\models\\qwen2.5-3b-instruct\\qwen2.5-3b-instruct-q4_k_m.gguf"
+SERVER_EXE = os.path.join(REPO_ROOT, "llama_cpp", "llama-server.exe")
+MODEL_PATH = os.path.join(REPO_ROOT, "models", "qwen2.5-3b-instruct", "qwen2.5-3b-instruct-q4_k_m.gguf")
 
 PROMPTS = [
     {
@@ -74,7 +76,7 @@ def run_tests():
     start_time = time.time()
     
     server_cmd = [
-        ".\\llama_cpp\\llama-server.exe",
+        SERVER_EXE,
         "-m", MODEL_PATH,
         "--port", "8085",
         "-c", "4096",
@@ -189,7 +191,7 @@ def run_tests():
     print(f"Peak RAM: {sys_metrics.get('peak_ram', 0) / (1024*1024):.2f} MB")
     print(f"Avg CPU Utilization: {sys_metrics.get('avg_cpu', 0):.2f}%")
     
-    with open("benchmark_results.json", "w") as f:
+    with open(os.path.join(REPO_ROOT, "benchmark_results.json"), "w") as f:
         json.dump({
             "model_load_time": model_load_time,
             "peak_ram_mb": sys_metrics.get('peak_ram', 0) / (1024*1024),

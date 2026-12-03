@@ -21,6 +21,7 @@ llama_cpp/
 models/
 /*.log
 /*.txt
+!/requirements-dev.txt
 /*_report.md
 /app_cache.json
 /benchmark_results.json
