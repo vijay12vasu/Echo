@@ -4,7 +4,16 @@ interfaces/qt_chat.py
 PySide6 implementation of the Echo Chat window.
 Handles dynamic resizing based on content and fluid animations.
 """
+import html
+import json
+import os
+import re
 import time
+
+import psutil
+
+from config.constants import DATABASE_DIR, UI_STATE_FILE
+from config.settings import CHAT_IDLE_CLEAR_MINUTES
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QLineEdit, QPushButton, QScrollArea, QFrame)
@@ -14,6 +23,30 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QFont, QShortcut, QKey
 CHAT_WIDTH = 390
 MAX_CHAT_HEIGHT = 600
 MIN_CHAT_HEIGHT = 70 # Just enough for input field
+
+_MARKDOWN_INLINE_RE = re.compile(r"\*\*[^*\n]+?\*\*|__[^_\n]+?__|`[^`\n]+`")
+
+
+def format_bubble_text(text: str):
+    """Render inline Markdown (**bold**, __bold__, `code`) cleanly as Qt rich text.
+
+    Plain strings without inline Markdown stay Qt.PlainText so callers/tests
+    reading ``text_label.text()`` receive exact unescaped text.
+    """
+    raw = str(text)
+    if not _MARKDOWN_INLINE_RE.search(raw):
+        return raw, Qt.PlainText
+
+    escaped = html.escape(raw)
+    escaped = re.sub(
+        r"`([^`\n]+)`",
+        r'<code style="background-color: rgba(255, 255, 255, 0.08); padding: 1px 4px; border-radius: 4px;">\1</code>',
+        escaped,
+    )
+    escaped = re.sub(r"\*\*([^*\n]+?)\*\*", r"<b>\1</b>", escaped)
+    escaped = re.sub(r"__([^_\n]+?)__", r"<b>\1</b>", escaped)
+    escaped = escaped.replace("\n", "<br>")
+    return escaped, Qt.RichText
 
 class MessageBubble(QFrame):
     def __init__(self, text, is_user=False, is_system=False, is_proactive=False):
@@ -42,10 +75,10 @@ class MessageBubble(QFrame):
         # Message text — use QLabel with word wrap.
         # QLabel respects stylesheet `color` property directly,
         # unlike QTextEdit.setHtml() which renders in HTML-default black.
-        self.text_label = QLabel(text)
+        self.text_label = QLabel()
         self.text_label.setWordWrap(True)
-        self.text_label.setTextFormat(Qt.PlainText)
         self.text_label.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
+        self.set_text(self._text)
 
         # Ensure the label can expand vertically for long text
         from PySide6.QtWidgets import QSizePolicy
@@ -72,14 +105,24 @@ class MessageBubble(QFrame):
             }}
         """)
 
+    def set_text(self, text):
+        self._text = str(text)
+        formatted, fmt = format_bubble_text(self._text)
+        self.text_label.setTextFormat(fmt)
+        self.text_label.setText(formatted)
+
 class ChatWindow(QWidget):
     message_sent = Signal(str)
     close_requested = Signal()  # Emitted when user presses Escape
     user_typing = Signal(bool)
 
-    def __init__(self, brain=None):
+    def __init__(self, brain=None, ui_state_file=None):
         super().__init__()
         self.brain = brain
+        self._ui_state_file = ui_state_file
+        self._idle_clear_minutes = CHAT_IDLE_CLEAR_MINUTES
+        self._restoring_history = False
+        self._last_interaction_ts, self._last_boot_time = self._load_interaction_state()
         self._restart_notice = None
         self._conversation_gen = 0  # Incremented on each new user submission
         self._request_started_at = {}
@@ -92,6 +135,12 @@ class ChatWindow(QWidget):
         self._streaming_bubbles = {}
         self._streaming_texts = {}
         self._streaming_first_chunk_at = {}
+        self._stream_max_height = 0
+        self._locked_x = None
+        self._stream_reflow_timer = QTimer(self)
+        self._stream_reflow_timer.setSingleShot(True)
+        self._stream_reflow_timer.setInterval(40)
+        self._stream_reflow_timer.timeout.connect(self._flush_stream_reflow)
         
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -218,12 +267,86 @@ class ChatWindow(QWidget):
         self.move(x, y)
 
     def showEvent(self, event):
+        self.apply_idle_reset_if_expired()
         self._ensure_latest_exchange_loaded()
         self._prune_to_latest_exchange()
         self.input_field.setFocus()
         self.recalculate_geometry()
         QTimer.singleShot(0, self._adjust_scroll_position)
         super().showEvent(event)
+
+    @staticmethod
+    def _current_boot_time() -> float:
+        try:
+            return float(psutil.boot_time())
+        except Exception:
+            return 0.0
+
+    def _effective_ui_state_path(self) -> str:
+        return str(self._ui_state_file or UI_STATE_FILE)
+
+    def _load_interaction_state(self) -> tuple[float | None, float | None]:
+        path = self._effective_ui_state_path()
+        try:
+            if not os.path.isfile(path):
+                return None, None
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return None, None
+            raw_ts = data.get("last_interaction_ts")
+            raw_boot = data.get("last_boot_time")
+            ts = float(raw_ts) if raw_ts is not None else None
+            boot = float(raw_boot) if raw_boot is not None else None
+            return ts, boot
+        except Exception:
+            return None, None
+
+    def _save_interaction_state(self):
+        path = self._effective_ui_state_path()
+        default_prod_path = os.path.normcase(os.path.abspath(os.path.join(DATABASE_DIR, "ui_state.json")))
+        target_norm = os.path.normcase(os.path.abspath(path))
+        if "PYTEST_CURRENT_TEST" in os.environ and self._ui_state_file is None and target_norm == default_prod_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            data = {}
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+            data["last_interaction_ts"] = self._last_interaction_ts
+            data["last_boot_time"] = self._last_boot_time
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception:
+            pass
+
+    def record_interaction(self, *, now: float = None, boot_time: float = None):
+        """Record timestamp and Windows boot session of the latest live chat interaction."""
+        self._last_interaction_ts = float(time.time() if now is None else now)
+        self._last_boot_time = float(self._current_boot_time() if boot_time is None else boot_time)
+        self._save_interaction_state()
+
+    def should_clear_for_inactivity(self, *, now: float = None, boot_time: float = None) -> bool:
+        """Return True when chat has been idle >= CHAT_IDLE_CLEAR_MINUTES or OS rebooted."""
+        now_ts = float(time.time() if now is None else now)
+        cur_boot = float(self._current_boot_time() if boot_time is None else boot_time)
+        if self._last_boot_time is not None and cur_boot > 0 and abs(cur_boot - self._last_boot_time) > 5.0:
+            return True
+        timeout_seconds = max(0.0, float(getattr(self, "_idle_clear_minutes", CHAT_IDLE_CLEAR_MINUTES)) * 60.0)
+        if self._last_interaction_ts is not None and (now_ts - self._last_interaction_ts) >= timeout_seconds:
+            return True
+        return False
+
+    def apply_idle_reset_if_expired(self, *, now: float = None, boot_time: float = None) -> bool:
+        """Clear only visible UI bubbles after idle timeout or reboot, keeping all stored memory."""
+        if not self.should_clear_for_inactivity(now=now, boot_time=boot_time):
+            return False
+        self.clear_chat()
+        self._history_loaded = True
+        return True
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -259,6 +382,7 @@ class ChatWindow(QWidget):
             visual_text = text
 
         self.append_message(visual_text, is_user=True)
+        self.record_interaction()
         self.message_sent.emit(full_message)
         self.user_typing.emit(False)
 
@@ -431,6 +555,11 @@ class ChatWindow(QWidget):
             if started_at is not None:
                 ttft_ms = (self._streaming_first_chunk_at[gen] - started_at) * 1000
                 print(f"[Echo UI Profiling] time_to_first_token_ms={ttft_ms:.1f}")
+            # Stop any in-flight resize animation and lock x/monotonic height baseline
+            if hasattr(self, "anim") and self.anim and self.anim.state() == QPropertyAnimation.State.Running:
+                self.anim.stop()
+            self._locked_x = self.x()
+            self._stream_max_height = max(MIN_CHAT_HEIGHT, self.height())
             self.status_label.hide()
             bubble = MessageBubble(chunk, is_user=False)
             self.messages_layout.addWidget(bubble)
@@ -440,15 +569,61 @@ class ChatWindow(QWidget):
             self._last_assistant_bubble = bubble
             self._pinned_to_bottom = True
             self._prune_to_latest_exchange()
-            QTimer.singleShot(0, self.recalculate_geometry)
-            QTimer.singleShot(0, self._adjust_scroll_position)
+            self._apply_stream_geometry()
         else:
             bubble = self._streaming_bubbles[gen]
             self._streaming_texts[gen] += str(chunk)
-            bubble.text_label.setText(self._streaming_texts[gen])
-            self.recalculate_geometry()
-            if self._pinned_to_bottom:
-                self._adjust_scroll_position()
+            bubble.set_text(self._streaming_texts[gen])
+            if not self._stream_reflow_timer.isActive():
+                self._stream_reflow_timer.start()
+
+    def _flush_stream_reflow(self):
+        if self._streaming_bubbles:
+            self._apply_stream_geometry()
+
+    def _compute_target_height(self) -> int:
+        if self.messages_layout.count() == 0:
+            self.scroll_area.hide()
+            return MIN_CHAT_HEIGHT
+        self.scroll_area.show()
+        width = self.scroll_area.viewport().width()
+        if width <= 0:
+            width = CHAT_WIDTH - 30
+        self.messages_layout.activate()
+        content_h = self.messages_layout.heightForWidth(width)
+        if content_h <= 0:
+            content_h = self.messages_container.sizeHint().height()
+        bubbles = [
+            self.messages_layout.itemAt(i).widget()
+            for i in range(self.messages_layout.count())
+            if self.messages_layout.itemAt(i).widget()
+        ]
+        if bubbles:
+            bubble_sum = 0
+            for b in bubbles:
+                bh = b.heightForWidth(width) if b.hasHeightForWidth() else -1
+                bubble_sum += max(bh, b.sizeHint().height())
+            bubble_sum += (len(bubbles) - 1) * self.messages_layout.spacing()
+            content_h = max(content_h, bubble_sum)
+        composer_h = max(60, self.composer.sizeHint().height() if hasattr(self, 'composer') else 60)
+        status_h = (self.status_label.sizeHint().height() + 6) if self.status_label.isVisible() else 0
+        target_h = content_h + composer_h + status_h + 35
+        return max(MIN_CHAT_HEIGHT, min(target_h, MAX_CHAT_HEIGHT))
+
+    def _apply_stream_geometry(self):
+        """Apply monotonic, zero-jitter vertical growth during token streaming."""
+        if hasattr(self, "anim") and self.anim and self.anim.state() == QPropertyAnimation.State.Running:
+            self.anim.stop()
+        needed_h = self._compute_target_height()
+        self._stream_max_height = max(self._stream_max_height, self.height(), needed_h)
+        target_h = self._stream_max_height
+        x = self._locked_x if self._locked_x is not None else self.x()
+        if target_h != self.height() or self.x() != x:
+            screen = self.screen().availableGeometry()
+            y = screen.y() + (screen.height() - target_h) // 2
+            self.setGeometry(x, y, CHAT_WIDTH, target_h)
+        if self._pinned_to_bottom:
+            self._adjust_scroll_position()
 
     @Slot(int)
     def reset_stream(self, gen: int):
@@ -456,8 +631,10 @@ class ChatWindow(QWidget):
         if gen is not None and gen != self._conversation_gen:
             return
         if gen in self._streaming_bubbles:
+            self._stream_reflow_timer.stop()
             self._streaming_texts[gen] = ""
-            self._streaming_bubbles[gen].text_label.setText("")
+            self._stream_max_height = max(MIN_CHAT_HEIGHT, self.height())
+            self._streaming_bubbles[gen].set_text("")
             self.status_label.setText("Thinking...")
             self.status_label.show()
             self.recalculate_geometry()
@@ -475,16 +652,20 @@ class ChatWindow(QWidget):
         update_started_at = time.perf_counter()
 
         if gen is not None and gen in self._streaming_bubbles:
+            self._stream_reflow_timer.stop()
             bubble = self._streaming_bubbles.pop(gen)
             self._streaming_texts.pop(gen, None)
             self._streaming_first_chunk_at.pop(gen, None)
-            bubble.text_label.setText(str(text))
+            self._stream_max_height = 0
+            self._locked_x = None
+            bubble.set_text(str(text))
             self._last_assistant_bubble = bubble
             self.recalculate_geometry()
             if self._pinned_to_bottom:
                 self._adjust_scroll_position()
         else:
             self.append_message(text, False)
+        self.record_interaction()
 
         update_ms = (time.perf_counter() - update_started_at) * 1000
         if emitted_at is not None:
@@ -497,28 +678,10 @@ class ChatWindow(QWidget):
 
 
     def recalculate_geometry(self):
-        # Calculate required height based on messages
-        if self.messages_layout.count() == 0:
-            self.scroll_area.hide()
-            target_h = MIN_CHAT_HEIGHT
-        else:
-            self.scroll_area.show()
-            width = self.scroll_area.viewport().width()
-            if width <= 0:
-                width = CHAT_WIDTH - 30 # fallback for initial layout
-            content_h = self.messages_layout.heightForWidth(width)
-            if content_h <= 0:
-                content_h = self.messages_container.sizeHint().height()
-            # Ensure content_h covers all active bubbles' sizeHints
-            bubbles = [self.messages_layout.itemAt(i).widget() for i in range(self.messages_layout.count()) if self.messages_layout.itemAt(i).widget()]
-            if bubbles:
-                bubble_sum = sum(b.sizeHint().height() for b in bubbles) + (len(bubbles) - 1) * self.messages_layout.spacing()
-                content_h = max(content_h, bubble_sum)
-            composer_h = max(60, self.composer.sizeHint().height() if hasattr(self, 'composer') else 60)
-            status_h = (self.status_label.sizeHint().height() + 6) if self.status_label.isVisible() else 0
-            target_h = content_h + composer_h + status_h + 35 # padding
-            target_h = max(MIN_CHAT_HEIGHT, min(target_h, MAX_CHAT_HEIGHT))
-        
+        if self._streaming_bubbles:
+            self._apply_stream_geometry()
+            return
+        target_h = self._compute_target_height()
         if target_h != self.height():
             self.animate_to_height(target_h)
 
@@ -552,6 +715,9 @@ class ChatWindow(QWidget):
         self._streaming_bubbles.clear()
         self._streaming_texts.clear()
         self._streaming_first_chunk_at.clear()
+        self._stream_reflow_timer.stop()
+        self._stream_max_height = 0
+        self._locked_x = None
         self._pinned_to_bottom = True
         self._history_loaded = False
         if self._restart_notice:

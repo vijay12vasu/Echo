@@ -15,7 +15,7 @@ LOCAL_LLM_EXECUTABLE = os.getenv("LOCAL_LLM_EXECUTABLE", r"llama_cpp\llama-serve
 LOCAL_LLM_MODEL = os.getenv("LOCAL_LLM_MODEL", r"models\qwen2.5-3b-instruct\qwen2.5-3b-instruct-q4_k_m.gguf")
 LOCAL_LLM_HOST = os.getenv("LOCAL_LLM_HOST", "127.0.0.1")
 LOCAL_LLM_PORT = int(os.getenv("LOCAL_LLM_PORT", "8085"))
-LOCAL_LLM_CONTEXT_SIZE = int(os.getenv("LOCAL_LLM_CONTEXT_SIZE", "8192"))
+LOCAL_LLM_CONTEXT_SIZE = int(os.getenv("LOCAL_LLM_CONTEXT_SIZE", "2048"))
 LOCAL_LLM_STARTUP_TIMEOUT = int(os.getenv("LOCAL_LLM_STARTUP_TIMEOUT", "120"))
 LOCAL_LLM_REQUEST_TIMEOUT = int(os.getenv("LOCAL_LLM_REQUEST_TIMEOUT", "120"))
 
@@ -62,4 +62,7 @@ PROACTIVE_MAX_PER_HOUR = int(os.getenv("PROACTIVE_MAX_PER_HOUR", "2"))
 
 # Perceived latency / response style settings
 CONCISE_RESPONSES = os.getenv("ECHO_CONCISE_RESPONSES", "true").lower() == "true"
+
+# Chat presentation idle timeout (clears visible bubbles only; stored memory stays intact)
+CHAT_IDLE_CLEAR_MINUTES = float(os.getenv("ECHO_CHAT_IDLE_CLEAR_MINUTES", "30"))
 

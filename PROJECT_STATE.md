@@ -1,6 +1,6 @@
-# Echo — Project State (v1.0 Release Freeze)
+# Echo — Project State (v1.0.1)
 
-_Last updated: 2026-12-02_
+_Last updated: 2026-12-03_
 
 ## What Echo v1.0 Is
 
@@ -40,13 +40,35 @@ Echo is an **offline-first, autonomous personal AI desktop companion for Windows
 
 ---
 
-## Automated Verification Status (v1.0)
+## Automated Verification Status (v1.0.1)
 
 - **Full Suite Command**: `python -m pytest tests/unit tests/integration tests/regression -q --tb=short`
-- **Targeted Privacy & Offline-First Suite**: `python -m pytest tests/unit/test_offline_first.py -v` -> **16 passed, 0 failed**.
-- **Full Suite Run**: **583 passed, 4 skipped, 1 timing-jitter failure** (`test_arithmetic_bypass_speed`: 48ms vs `<10ms` after 14m44s multi-suite background thread accumulation); immediate `python -m pytest tests/regression -v --tb=short` verification passed **19 passed, 0 failed** (including `test_arithmetic_bypass_speed`).
+- **Full Suite Run**: **646 passed, 4 skipped** in `327.92s` (`0:05:27`).
   - The 4 skipped tests correspond to environment-gated features (Windows unprivileged symlink check, optional WinRT OCR package, etc.).
-- **Empty-Key Startup, Offline & Shutdown Smoke Check**: Verified `AIRouter`, `EchoUIController`, `StatusServer` (`127.0.0.1:8765`), `ChromeIPCServer`, `ChatComposer`, and `VoiceInputManager` start cleanly with zero cloud API keys set and shut down with zero lingering non-daemon threads.
+- **Live & Regression Checks**: Verified live Windows 11 ARM64 `set_brightness`, `set_volume`, `set_mute` (restored to original values), and `get_echo_self_status` execution through `ToolExecutor`, alongside offline/online parity and regression tests in `tests/regression/test_offline_v1_live_bugs.py`.
+
+---
+
+## Echo v1.0.1 Changelog
+
+### 1. Offline & Online Deterministic Routing (`brain/ai/router.py`, `brain/brain.py`, `brain/cognition/`, `brain/memory/semantic_cache.py`, `execution/files.py`, `interfaces/qt_chat.py`)
+- **Math & Semantic Cache Guards**: AST-based arithmetic evaluation (`_evaluate_math_prompt`), `SemanticCache.is_cache_safe()` / `_entity_overlap_ok()` / `_numeric_signature()` guards blocking cross-matching across math, hardware, creator/identity, `"my name"`, and `"my favorite"` queries.
+- **Identity & Creator Recall**: Expanded `Brain._is_identity_question()` to handle mixed greeting + identity queries and creator/origin questions (`"who created you"`, `"who made you"`, `"who built you"`, `"who is your creator"`), injecting owner/creator context from `identity.json` / `profile.json` and ignoring stale recent turns.
+- **Conceptual Guard & Word Boundaries**: Added `_is_conceptual_explanation_query()` before deterministic OS/hardware routes (`"Explain how Bluetooth works"`, `"How does RAM work?"`) and whole-word token boundaries (`"programming"` no longer triggers RAM/process tools).
+- **Focused System Output & Natural Folder Paths**: Added `_format_focused_system_result()` for single-metric queries (e.g. battery), natural folder deletion extraction, multi-drive folder creation (`_extract_create_folder_target()`, `"create new folder named sample in d drive"` → `D:\sample`) via `ToolExecutor`, and `is_protected_system_path()` / `validate_writable_target_path()` blocking writes/deletes inside `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, and `C:\ProgramData`.
+- **Natural Word-Order Self-Restart & UI Polish**: Added `_is_self_restart_command()` matching `"restart echo"` / `"echo restart"` / `"reboot echo"` / `"reload echo"` / `"restart yourself"` with strict boundaries, Markdown inline bold/code rendering in `MessageBubble` (`format_bubble_text`), and background state/summarizer calls isolated from online/internet-required gates.
+
+### 2. Real Windows 11 ARM64 Controls & Self-Awareness Tools (`execution/windows_master.py`, `brain/ai/tools.py`, `brain/ai/registry.py`)
+- **Action Controls (routed via `ToolExecutor` via `_try_hardware_control_route`)**: Added `set_brightness` (`WmiMonitorBrightnessMethods.WmiSetBrightness`), `set_volume` and `set_mute` (CoreAudio `IAudioEndpointVolume` via shared `_with_endpoint_volume` handling `RPC_E_CHANGED_MODE`), `set_bluetooth_state`, and `set_wifi_state` (WinRT `Windows.Devices.Radios.Radio` + `netsh` fallback with honest permission/elevation reporting), ensuring action verbs dispatch to setters instead of read-only getters.
+- **Inspection & Echo Self-Status Tools**: Added `get_bluetooth_status`, `get_audio_status`, `get_brightness_status`, `get_storage_overview`, enhanced `get_wifi_info`, and read-only `get_echo_self_status()` reporting Echo's own process RAM/CPU, `llama-server` RAM/CPU, active route/mode, and saved preference/conversation counts without dumping unrelated battery or disk stats.
+
+### 3. Local Inference Stability & Word-by-Word Streaming (`brain/ai/local_llm.py`, `brain/ai/base_model.py`, `brain/ai/gemini.py`, `brain/ai/groq.py`, `brain/ai/grok.py`, `brain/ai/nvidia.py`, `interfaces/qt_chat.py`)
+- **Local Server Lifecycle & ARM64 Tuning**: `LocalInferenceManager` reuses healthy `127.0.0.1:8085` servers without duplicate spawns, cleans up owned subprocesses on `Brain.shutdown()`, and tunes ARM64 `--threads` and `-c 2048` while keeping warm `local_qwen` primary offline so Phi-4-mini is not cold-loaded unnecessarily.
+- **Unified Streaming & UI Reflow**: Added `stream_openai_sse()` and incremental `generate_stream()` across local (`LocalLLMProvider`, `OllamaModel`) and online (`GeminiModel`, `GroqModel`, `GrokModel`, `NvidiaModel`) providers with `<think>` tag filtering; fixed `AIRouter._route_label()` so cloud providers display `Online • <Provider>` (even when Groq serves `qwen/qwen3.8-27b`), added `_recover_online_providers()` on offline→online transitions, and locked horizontal `x` + monotonic vertical height growth during `ChatWindow` streaming.
+
+### 4. Shared Offline/Online Memory Parity, Concise Replies & Idle Chat Reset (`brain/cognition/profile_extractor.py`, `brain/brain.py`, `config/settings.py`, `interfaces/qt_chat.py`)
+- **Preference Persistence & Shared Memory**: Expanded `ProfileExtractor.extract()` for multi-word favorites and `"Remember that my ... is ..."` facts, injected `_format_profile_preferences()` and trust-saved-facts guidance into both `_think_fast_conversation()` and `Brain.think()`, unified offline/online `Memory` persistence, and preserved strict local-only routing for `=== ATTACHMENTS ===`.
+- **Concise Replies & Idle Chat Reset**: Added `clean_conversational_reply()` to trim generic chatbot follow-ups while keeping real questions/confirmations intact, and added `CHAT_IDLE_CLEAR_MINUTES` (default `30` minutes) plus OS reboot detection (`psutil.boot_time()`) to reset only visible `ChatWindow` bubbles on reopen (`clear_chat()`) while preserving 100% of `database/` memory.
 
 ---
 

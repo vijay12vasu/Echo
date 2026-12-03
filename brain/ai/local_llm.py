@@ -7,7 +7,7 @@ import subprocess
 import threading
 import atexit
 
-from brain.ai.base_model import BaseModel
+from brain.ai.base_model import BaseModel, ThinkTagStreamFilter, stream_openai_sse, strip_think_tags
 from config.settings import (
     LOCAL_LLM_EXECUTABLE,
     LOCAL_LLM_MODEL,
@@ -33,7 +33,7 @@ class LocalInferenceManager:
     def _init(self):
         self._process = None
         self._is_starting = False
-        self._start_lock = threading.Lock()
+        self._start_lock = threading.RLock()
         
         # Absolute paths for reliability
         workspace_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -44,19 +44,37 @@ class LocalInferenceManager:
         self.api_url = f"{self.base_url}/v1/chat/completions"
         
         atexit.register(self.stop)
-        
-    def is_ready(self) -> bool:
-        """Pings the health endpoint to see if server is responsive."""
-        if self._process is None or self._process.poll() is not None:
-            return False
-            
+
+    def _is_endpoint_healthy(self) -> bool:
         try:
             req = urllib.request.Request(self.health_url, method="GET")
             with urllib.request.urlopen(req, timeout=1.0) as response:
                 return response.status == 200
         except Exception:
             return False
-            
+
+    def is_ready(self) -> bool:
+        """Pings the health endpoint to see if this or an already-running local server is ready."""
+        if self._process is not None and self._process.poll() is not None:
+            self._process = None
+            return False
+        return self._is_endpoint_healthy()
+
+    def _stop_locked(self):
+        if self._process:
+            try:
+                self._process.terminate()
+                self._process.wait(timeout=2.0)
+            except Exception:
+                pass
+            finally:
+                if self._process.poll() is None:
+                    try:
+                        self._process.kill()
+                    except Exception:
+                        pass
+                self._process = None
+
     def start(self):
         """Lazily starts the server and waits for readiness."""
         with self._start_lock:
@@ -69,14 +87,17 @@ class LocalInferenceManager:
                 raise FileNotFoundError(f"Local LLM model not found: {self.model_path}")
                 
             # If a process exists but is dead or unresponsive, clean it up
-            self.stop()
+            self._stop_locked()
             
+            thread_count = max(2, min(8, os.cpu_count() or 4))
+            ctx_size = min(int(LOCAL_LLM_CONTEXT_SIZE), 2048) if int(LOCAL_LLM_CONTEXT_SIZE) > 0 else 2048
             cmd = [
                 self.executable_path,
                 "-m", self.model_path,
                 "--host", LOCAL_LLM_HOST,
                 "--port", str(LOCAL_LLM_PORT),
-                "-c", str(LOCAL_LLM_CONTEXT_SIZE),
+                "-c", str(ctx_size),
+                "--threads", str(thread_count),
             ]
             
             startupinfo = None
@@ -102,7 +123,8 @@ class LocalInferenceManager:
             ready = False
             while time.time() - start_time < LOCAL_LLM_STARTUP_TIMEOUT:
                 if self._process.poll() is not None:
-                    raise RuntimeError(f"Local LLM server crashed during startup with code {self._process.returncode}")
+                    self._process = None
+                    raise RuntimeError("Local LLM server crashed during startup.")
                     
                 if self.is_ready():
                     ready = True
@@ -110,24 +132,13 @@ class LocalInferenceManager:
                 time.sleep(0.5)
                 
             if not ready:
-                self.stop()
+                self._stop_locked()
                 raise TimeoutError("Local LLM server failed to become ready within timeout.")
                 
     def stop(self):
-        """Gracefully stops the server."""
-        if self._process:
-            try:
-                self._process.terminate()
-                self._process.wait(timeout=2.0)
-            except Exception:
-                pass
-            finally:
-                if self._process.poll() is None:
-                    try:
-                        self._process.kill()
-                    except Exception:
-                        pass
-                self._process = None
+        """Gracefully stops the spawned server subprocess."""
+        with self._start_lock:
+            self._stop_locked()
 
 class LocalLLMProvider(BaseModel):
     """
@@ -191,9 +202,29 @@ class LocalLLMProvider(BaseModel):
         
         result = self._post(payload, timeout=actual_timeout)
         try:
-            return result["choices"][0]["message"]["content"]
+            return strip_think_tags(result["choices"][0]["message"]["content"])
         except (KeyError, IndexError) as e:
             raise ValueError(f"Malformed response from local API: {result}") from e
+
+    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None):
+        """Stream response deltas incrementally from llama-server SSE endpoint."""
+        self._ensure_running()
+
+        actual_timeout = max(timeout, LOCAL_LLM_REQUEST_TIMEOUT) if timeout else LOCAL_LLM_REQUEST_TIMEOUT
+        payload = {
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1,
+            "stream": True,
+        }
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        yield from stream_openai_sse(
+            self.manager.api_url,
+            headers,
+            payload,
+            actual_timeout,
+            on_chunk=on_chunk,
+            error_prefix="Local API",
+        )
             
     def chat_with_tools(self, prompt: str, tools: list, tool_executor, timeout: float = None) -> tuple[str, list[str]]:
         self._ensure_running()

@@ -204,10 +204,347 @@ def get_wifi_info() -> str:
                         break
                 return values
         return []
+    radio_status = parsed("Radio status") or ""
+    radio_disabled = bool(
+        re.search(r"(?:software|hardware)\s+off", wifi_text, re.I)
+        or "no wireless interface" in wifi_text.lower()
+    )
     return _result("get_wifi_info", adapters=adapters, ssid=parsed("SSID"), state=parsed("State"),
                    signal=parsed("Signal"), channel=parsed("Channel"), radio_type=parsed("Radio type"),
+                   radio_enabled=not radio_disabled, radio_status=radio_status or None,
                    gateway=parsed_list("Default Gateway"), dns=parsed_list("DNS Servers"),
                    local_command_error=command_error)
+
+
+def _winrt_radios_prelude() -> str:
+    return (
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null; "
+        "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { "
+        "$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; "
+    )
+
+
+def _set_winrt_radio_state(kind: str, enabled: bool, operation: str) -> str:
+    """Toggle a Windows radio ('Bluetooth' or 'WiFi') via WinRT Radio API."""
+    if os.name != "nt":
+        return _error(operation, "unsupported_os", f"{kind} control is available only on Windows.", recoverable=False)
+    target_state = "On" if bool(enabled) else "Off"
+    script = (
+        _winrt_radios_prelude()
+        + "$req = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]::RequestAccessAsync(); "
+        "$acc = [string]($asTask.MakeGenericMethod([Windows.Devices.Radios.RadioAccessStatus]).Invoke($null, @($req)).GetAwaiter().GetResult()); "
+        "$radOp = [Windows.Devices.Radios.Radio]::GetRadiosAsync(); "
+        "$list = $asTask.MakeGenericMethod([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]).Invoke($null, @($radOp)).GetAwaiter().GetResult(); "
+        + f"$radio = $list | Where-Object {{ $_.Kind -eq '{kind}' }} | Select-Object -First 1; "
+        + "if (-not $radio) { [pscustomobject]@{ Access=$acc; Found=$false; State='Unavailable' } | ConvertTo-Json -Compress; exit 0 }; "
+        + "if ($acc -ne 'Allowed') { [pscustomobject]@{ Access=$acc; Found=$true; State=[string]$radio.State } | ConvertTo-Json -Compress; exit 0 }; "
+        + f"$setOp = $radio.SetStateAsync([Windows.Devices.Radios.RadioState]::{target_state}); "
+        + "$setStatus = [string]($asTask.MakeGenericMethod([Windows.Devices.Radios.RadioAccessStatus]).Invoke($null, @($setOp)).GetAwaiter().GetResult()); "
+        + "[pscustomobject]@{ Access=$acc; Found=$true; SetStatus=$setStatus; State=[string]$radio.State } | ConvertTo-Json -Compress"
+    )
+    try:
+        output = _run_powershell(script, timeout_seconds=8.0)
+        parsed = json.loads(output.strip()) if output.strip() else {}
+        access = str(parsed.get("Access") or "Unknown")
+        found = bool(parsed.get("Found"))
+        if not found:
+            return _error(operation, "radio_not_found", f"No toggleable {kind} radio adapter was found on this device.")
+        if access != "Allowed":
+            return _error(
+                operation,
+                "permission_denied",
+                f"Windows denied permission to toggle {kind} ({access}). Check Windows Privacy / Radio permissions or use Quick Settings.",
+            )
+        set_status = str(parsed.get("SetStatus") or access)
+        final_state = str(parsed.get("State") or "Unknown")
+        if set_status != "Allowed":
+            return _error(
+                operation,
+                "permission_denied",
+                f"Windows blocked toggling {kind} ({set_status}). Current state remains {final_state}.",
+            )
+        return _result(
+            operation,
+            enabled=(final_state.lower() == "on"),
+            requested_enabled=bool(enabled),
+            state=final_state,
+        )
+    except Exception as exc:
+        return _error(operation, "radio_control_failed", str(exc))
+
+
+def get_bluetooth_status() -> str:
+    """Read local Windows Bluetooth radio state and connected Bluetooth devices."""
+    if os.name != "nt":
+        return _error("get_bluetooth_status", "unsupported_os", "Bluetooth inspection is available only on Windows.", recoverable=False)
+    try:
+        output = _run_powershell(
+            _winrt_radios_prelude()
+            + "$radios = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]::GetRadiosAsync(); "
+            "$list = $asTask.MakeGenericMethod([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]).Invoke($null, @($radios)).GetAwaiter().GetResult(); "
+            "$bt = $list | Where-Object { $_.Kind -eq 'Bluetooth' } | Select-Object -First 1; "
+            "$state = if ($bt) { [string]$bt.State } else { 'Unavailable' }; "
+            "$devs = @(); "
+            "if ($state -eq 'On') { "
+            "$devs = @(Get-PnpDevice -Class Bluetooth -Status OK -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.FriendlyName -and $_.InstanceId -like 'BTHENUM\\DEV_*' } | "
+            "Select-Object -ExpandProperty FriendlyName -Unique) }; "
+            "[pscustomobject]@{ State=$state; Devices=$devs } | ConvertTo-Json -Depth 3 -Compress",
+            timeout_seconds=6.0,
+        )
+        parsed = json.loads(output.strip()) if output.strip() else {}
+        state = str(parsed.get("State") or "Unavailable")
+        devices = parsed.get("Devices") or []
+        if isinstance(devices, str):
+            devices = [devices] if devices.strip() else []
+        devices = [str(d).strip() for d in devices if str(d).strip()]
+        return _result("get_bluetooth_status", state=state, enabled=(state.lower() == "on"), connected_devices=devices)
+    except Exception as exc:
+        return _error("get_bluetooth_status", "bluetooth_query_failed", str(exc))
+
+
+def set_bluetooth_state(enabled: bool = True) -> str:
+    """Turn local Windows Bluetooth radio ON or OFF via WinRT Radio API."""
+    if not isinstance(enabled, bool):
+        enabled = str(enabled).strip().lower() in {"1", "true", "on", "yes", "enable"}
+    return _set_winrt_radio_state("Bluetooth", enabled, "set_bluetooth_state")
+
+
+def set_wifi_state(enabled: bool = True) -> str:
+    """Turn local Windows Wi-Fi radio ON or OFF via WinRT Radio API (with honest elevation error reporting)."""
+    if not isinstance(enabled, bool):
+        enabled = str(enabled).strip().lower() in {"1", "true", "on", "yes", "enable"}
+    if os.name != "nt":
+        return _error("set_wifi_state", "unsupported_os", "Wi-Fi control is available only on Windows.", recoverable=False)
+    winrt_raw = _set_winrt_radio_state("WiFi", enabled, "set_wifi_state")
+    try:
+        winrt_data = json.loads(winrt_raw)
+        if winrt_data.get("success"):
+            return winrt_raw
+        # Try netsh fallback if WinRT radio object wasn't exposed; report elevation requirement honestly.
+        if winrt_data.get("error_category") == "radio_not_found":
+            action = "enabled" if enabled else "disabled"
+            proc = subprocess.run(
+                ["netsh", "interface", "set", "interface", "name=Wi-Fi", f"admin={action}"],
+                capture_output=True, text=True, timeout=6.0,
+            )
+            if proc.returncode == 0:
+                return _result("set_wifi_state", enabled=bool(enabled), state=("On" if enabled else "Off"))
+            detail = (proc.stderr or proc.stdout or "").strip()
+            if "elevation" in detail.lower() or "administrator" in detail.lower() or "denied" in detail.lower():
+                return _error("set_wifi_state", "elevation_required", f"Administrator permission is required to toggle Wi-Fi via netsh: {detail}")
+    except Exception:
+        pass
+    return winrt_raw
+
+
+def _with_endpoint_volume(callback):
+    """Acquire CoreAudio IAudioEndpointVolume cleanly (handling COM apartment mode) and run callback."""
+    import uuid
+    from ctypes import POINTER, Structure, c_float, c_int, c_uint32, c_void_p, byref
+    from ctypes.wintypes import BOOL, DWORD, HRESULT
+
+    class _GUID(Structure):
+        _fields_ = [("Data1", c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+        @classmethod
+        def from_str(cls, text):
+            u = uuid.UUID(text)
+            return cls(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8).from_buffer_copy(u.bytes[8:]))
+
+    def _release(ptr):
+        if ptr and getattr(ptr, "value", None):
+            try:
+                vtbl = ctypes.cast(ctypes.cast(ptr, POINTER(c_void_p))[0], POINTER(c_void_p))
+                ctypes.WINFUNCTYPE(ctypes.c_ulong, c_void_p)(vtbl[2])(ptr)
+            except Exception:
+                pass
+
+    enum_ptr = c_void_p()
+    dev_ptr = c_void_p()
+    vol_ptr = c_void_p()
+    should_uninit = False
+    try:
+        ole32_raw = ctypes.windll.ole32
+        ole32 = ctypes.OleDLL("ole32")
+        # S_OK (0) or S_FALSE (1) require CoUninitialize; RPC_E_CHANGED_MODE
+        # (-2147417850) means COM is already initialized on this thread and
+        # CoreAudio CoCreateInstance works as-is.
+        coinit_hr = ctypes.c_long(ole32_raw.CoInitializeEx(None, 2)).value
+        if coinit_hr in (0, 1):
+            should_uninit = True
+        elif coinit_hr != -2147417850:
+            raise OSError(f"CoInitializeEx failed with HRESULT {coinit_hr:#x}")
+        clsid_enum = _GUID.from_str("BCDE0395-E52F-467C-8E3D-C4579291692E")
+        iid_enum = _GUID.from_str("A95664D2-9614-4F35-A746-DE8DB63617E6")
+        iid_vol = _GUID.from_str("5CDF2C82-841E-4546-9722-0CF74078229A")
+        ole32.CoCreateInstance(byref(clsid_enum), None, 1, byref(iid_enum), byref(enum_ptr))
+        enum_vtbl = ctypes.cast(ctypes.cast(enum_ptr, POINTER(c_void_p))[0], POINTER(c_void_p))
+        ctypes.WINFUNCTYPE(HRESULT, c_void_p, c_int, c_int, POINTER(c_void_p))(enum_vtbl[4])(enum_ptr, 0, 1, byref(dev_ptr))
+        dev_vtbl = ctypes.cast(ctypes.cast(dev_ptr, POINTER(c_void_p))[0], POINTER(c_void_p))
+        ctypes.WINFUNCTYPE(HRESULT, c_void_p, POINTER(_GUID), DWORD, c_void_p, POINTER(c_void_p))(dev_vtbl[3])(dev_ptr, byref(iid_vol), 1, None, byref(vol_ptr))
+        vol_vtbl = ctypes.cast(ctypes.cast(vol_ptr, POINTER(c_void_p))[0], POINTER(c_void_p))
+        return callback(vol_ptr, vol_vtbl, c_float, BOOL, HRESULT)
+    finally:
+        _release(vol_ptr)
+        _release(dev_ptr)
+        _release(enum_ptr)
+        if should_uninit:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def get_audio_status() -> str:
+    """Read local Windows default audio output master volume percentage and mute state."""
+    if os.name != "nt":
+        return _error("get_audio_status", "unsupported_os", "Audio inspection is available only on Windows.", recoverable=False)
+    try:
+        from ctypes import c_void_p, byref
+
+        def _read(vol_ptr, vol_vtbl, c_float, BOOL, HRESULT):
+            scalar = c_float()
+            muted = BOOL()
+            ctypes.WINFUNCTYPE(HRESULT, c_void_p, ctypes.POINTER(c_float))(vol_vtbl[9])(vol_ptr, byref(scalar))
+            ctypes.WINFUNCTYPE(HRESULT, c_void_p, ctypes.POINTER(BOOL))(vol_vtbl[15])(vol_ptr, byref(muted))
+            return max(0, min(100, round(scalar.value * 100))), bool(muted.value)
+
+        pct, is_muted = _with_endpoint_volume(_read)
+        return _result("get_audio_status", volume_percent=pct, muted=is_muted)
+    except Exception as exc:
+        return _error("get_audio_status", "audio_query_failed", str(exc))
+
+
+def set_volume(level: int) -> str:
+    """Set local Windows default audio output master volume percentage (0-100)."""
+    if os.name != "nt":
+        return _error("set_volume", "unsupported_os", "Volume control is available only on Windows.", recoverable=False)
+    try:
+        target = max(0, min(100, int(round(float(level)))))
+    except (TypeError, ValueError):
+        return _error("set_volume", "invalid_argument", "Volume level must be a number from 0 to 100.", recoverable=False)
+    try:
+        from ctypes import c_void_p, byref
+
+        def _write(vol_ptr, vol_vtbl, c_float, BOOL, HRESULT):
+            ctypes.WINFUNCTYPE(HRESULT, c_void_p, c_float, c_void_p)(vol_vtbl[7])(vol_ptr, c_float(target / 100.0), None)
+            scalar = c_float()
+            muted = BOOL()
+            ctypes.WINFUNCTYPE(HRESULT, c_void_p, ctypes.POINTER(c_float))(vol_vtbl[9])(vol_ptr, byref(scalar))
+            ctypes.WINFUNCTYPE(HRESULT, c_void_p, ctypes.POINTER(BOOL))(vol_vtbl[15])(vol_ptr, byref(muted))
+            return max(0, min(100, round(scalar.value * 100))), bool(muted.value)
+
+        actual_pct, actual_muted = _with_endpoint_volume(_write)
+        return _result("set_volume", volume_percent=actual_pct, requested_percent=target, muted=actual_muted)
+    except Exception as exc:
+        return _error("set_volume", "volume_control_failed", str(exc))
+
+
+def set_mute(muted: bool = True) -> str:
+    """Mute or unmute local Windows default audio output via CoreAudio."""
+    if os.name != "nt":
+        return _error("set_mute", "unsupported_os", "Mute control is available only on Windows.", recoverable=False)
+    if not isinstance(muted, bool):
+        muted = str(muted).strip().lower() in {"1", "true", "on", "yes", "mute"}
+    try:
+        from ctypes import c_void_p, byref
+
+        def _write(vol_ptr, vol_vtbl, c_float, BOOL, HRESULT):
+            ctypes.WINFUNCTYPE(HRESULT, c_void_p, BOOL, c_void_p)(vol_vtbl[14])(vol_ptr, BOOL(1 if muted else 0), None)
+            scalar = c_float()
+            cur_muted = BOOL()
+            ctypes.WINFUNCTYPE(HRESULT, c_void_p, ctypes.POINTER(c_float))(vol_vtbl[9])(vol_ptr, byref(scalar))
+            ctypes.WINFUNCTYPE(HRESULT, c_void_p, ctypes.POINTER(BOOL))(vol_vtbl[15])(vol_ptr, byref(cur_muted))
+            return max(0, min(100, round(scalar.value * 100))), bool(cur_muted.value)
+
+        actual_pct, actual_muted = _with_endpoint_volume(_write)
+        return _result("set_mute", muted=actual_muted, requested_muted=bool(muted), volume_percent=actual_pct)
+    except Exception as exc:
+        return _error("set_mute", "mute_control_failed", str(exc))
+
+
+def get_brightness_status() -> str:
+    """Read current local display brightness percentage on Windows."""
+    if os.name != "nt":
+        return _error("get_brightness_status", "unsupported_os", "Brightness inspection is available only on Windows.", recoverable=False)
+    try:
+        rows = _powershell_json(
+            "Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1 -Property CurrentBrightness",
+            timeout_seconds=5.0,
+        )
+        if not rows or rows[0].get("CurrentBrightness") is None:
+            return _error("get_brightness_status", "brightness_unavailable", "Screen brightness control was not reported by this display.")
+        return _result("get_brightness_status", brightness_percent=int(rows[0]["CurrentBrightness"]))
+    except Exception as exc:
+        return _error("get_brightness_status", "brightness_query_failed", str(exc))
+
+
+def set_brightness(level: int) -> str:
+    """Set local Windows display brightness percentage (0-100) via WmiMonitorBrightnessMethods."""
+    if os.name != "nt":
+        return _error("set_brightness", "unsupported_os", "Brightness control is available only on Windows.", recoverable=False)
+    try:
+        target = max(0, min(100, int(round(float(level)))))
+    except (TypeError, ValueError):
+        return _error("set_brightness", "invalid_argument", "Brightness level must be a number from 0 to 100.", recoverable=False)
+    try:
+        output = _run_powershell(
+            f"$lvl = [byte]{target}; "
+            "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop | Select-Object -First 1; "
+            "if (-not $m) { throw 'Display brightness methods unavailable' }; "
+            "Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{Timeout=1; Brightness=$lvl} -ErrorAction Stop | Out-Null; "
+            "$cur = (Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1).CurrentBrightness; "
+            "[pscustomobject]@{ CurrentBrightness=$cur } | ConvertTo-Json -Compress",
+            timeout_seconds=6.0,
+        )
+        parsed = json.loads(output.strip()) if output.strip() else {}
+        actual = int(parsed.get("CurrentBrightness") if parsed.get("CurrentBrightness") is not None else target)
+        return _result("set_brightness", brightness_percent=actual, requested_percent=target)
+    except Exception as exc:
+        return _error("set_brightness", "brightness_control_failed", str(exc))
+
+
+def get_storage_overview() -> str:
+    """Read local disk capacity, used bytes, and free bytes across all mounted drives."""
+    drives = []
+    seen = set()
+    try:
+        partitions = psutil.disk_partitions(all=False)
+    except Exception:
+        partitions = []
+    for part in partitions:
+        mount = str(getattr(part, "mountpoint", "") or "")
+        if not mount or mount.upper() in seen:
+            continue
+        if "cdrom" in str(getattr(part, "opts", "")).lower():
+            continue
+        try:
+            usage = psutil.disk_usage(mount)
+        except Exception:
+            continue
+        seen.add(mount.upper())
+        label = mount.rstrip("\\") or mount
+        drives.append({
+            "drive": label,
+            "total_bytes": int(usage.total),
+            "used_bytes": int(usage.used),
+            "free_bytes": int(usage.free),
+            "usage_percent": float(usage.percent),
+        })
+    if not drives:
+        try:
+            usage = psutil.disk_usage("C:\\")
+            drives.append({
+                "drive": "C:",
+                "total_bytes": int(usage.total),
+                "used_bytes": int(usage.used),
+                "free_bytes": int(usage.free),
+                "usage_percent": float(usage.percent),
+            })
+        except Exception as exc:
+            return _error("get_storage_overview", "storage_query_failed", str(exc))
+    return _result("get_storage_overview", drives=drives, count=len(drives))
 
 
 _POWERSHELL_MAX_OUTPUT = 1_000_000
@@ -838,3 +1175,71 @@ def compare_text_files(path_a: str, path_b: str, max_bytes: int = 2_000_000) -> 
                        diff=diff, lines_a=len(lines_a), lines_b=len(lines_b))
     except (OSError, ValueError, TypeError) as exc:
         return _error("compare_text_files", "comparison_failed", exc)
+
+
+def get_echo_self_status() -> str:
+    """Read Echo's own live process RAM/CPU, local llama-server usage, and saved memory counts."""
+    try:
+        proc = psutil.Process(os.getpid())
+        proc.cpu_percent(None)
+        llama_procs = []
+        for p in psutil.process_iter(["pid", "name", "memory_info"]):
+            try:
+                pname = str(p.info.get("name") or "").lower()
+                if "llama-server" in pname:
+                    p.cpu_percent(None)
+                    llama_procs.append(p)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        time.sleep(0.08)
+        echo_ram = int(proc.memory_info().rss)
+        echo_cpu = round(max(0.0, float(proc.cpu_percent(None))), 1)
+        uptime_seconds = round(max(0.0, time.time() - float(proc.create_time())), 1)
+
+        llama_ram = 0
+        llama_cpu = 0.0
+        llama_pids = []
+        for lp in llama_procs:
+            try:
+                llama_ram += int(lp.memory_info().rss)
+                llama_cpu += max(0.0, float(lp.cpu_percent(None)))
+                llama_pids.append(int(lp.pid))
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+
+        saved_preferences = 0
+        saved_conversations = 0
+        try:
+            from config.constants import CONVERSATIONS_FILE, PROFILE_FILE
+            if os.path.isfile(PROFILE_FILE):
+                with open(PROFILE_FILE, "r", encoding="utf-8") as f:
+                    pdata = json.load(f)
+                if isinstance(pdata, dict):
+                    prefs = pdata.get("_echo_preferences_v1", [])
+                    top_facts = [k for k in pdata if k not in ("_meta", "_echo_preferences_v1", "preferences")]
+                    saved_preferences = len(prefs) if isinstance(prefs, list) else 0
+                    saved_preferences += len(top_facts)
+            if os.path.isfile(CONVERSATIONS_FILE):
+                with open(CONVERSATIONS_FILE, "r", encoding="utf-8") as f:
+                    cdata = json.load(f)
+                if isinstance(cdata, list):
+                    saved_conversations = len(cdata)
+        except Exception:
+            pass
+
+        return _result(
+            "get_echo_self_status",
+            echo_pid=int(proc.pid),
+            echo_ram_bytes=echo_ram,
+            echo_cpu_percent=echo_cpu,
+            echo_uptime_seconds=uptime_seconds,
+            llama_running=bool(llama_pids),
+            llama_pids=llama_pids,
+            llama_ram_bytes=llama_ram,
+            llama_cpu_percent=round(llama_cpu, 1),
+            total_ram_bytes=echo_ram + llama_ram,
+            saved_preferences=saved_preferences,
+            saved_conversations=saved_conversations,
+        )
+    except Exception as exc:
+        return _error("get_echo_self_status", "self_status_failed", str(exc))

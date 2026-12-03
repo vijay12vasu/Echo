@@ -10,7 +10,7 @@ import urllib.request
 import urllib.error
 
 from config.settings import GROK_API_KEY
-from brain.ai.base_model import BaseModel
+from brain.ai.base_model import BaseModel, stream_openai_sse
 
 
 class GrokModel(BaseModel):
@@ -88,6 +88,32 @@ class GrokModel(BaseModel):
 
         data = self._post(payload, timeout=timeout)
         return data["choices"][0]["message"]["content"]
+
+    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None):
+        """Stream incremental deltas from xAI Grok's OpenAI-compatible SSE endpoint."""
+        if not self.api_key:
+            raise ValueError("GROK_API_KEY is not set.")
+
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.5,
+            "max_tokens": 1024,
+            "stream": True,
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+            "Accept": "text/event-stream",
+        }
+        yield from stream_openai_sse(
+            self.url,
+            headers,
+            payload,
+            timeout or self.REQUEST_TIMEOUT_SECONDS,
+            on_chunk=on_chunk,
+            error_prefix="Grok API",
+        )
 
     def chat_with_tools(self, prompt: str, tool_schemas: list, executor, timeout: float = None) -> tuple[str, list[str]]:
         if not self.api_key:

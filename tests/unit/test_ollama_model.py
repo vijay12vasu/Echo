@@ -26,11 +26,16 @@ def test_current_model_is_discovered_from_installed_models(monkeypatch):
     FakeOllamaClient.instances = []
     monkeypatch.setattr(ollama_module, "ollama", SimpleNamespace(Client=FakeOllamaClient))
 
-    model = OllamaModel()
+    monkeypatch.setattr(ollama_module.platform, "machine", lambda: "ARM64")
+    arm_model = OllamaModel()
+    assert arm_model.model == "qwen3:4b"
+    assert arm_model.available_models == ("qwen3:4b", "qwen3:8b")
+    assert arm_model.is_offline is False
 
-    assert model.model == "qwen3:8b"
-    assert model.available_models == ("qwen3:4b", "qwen3:8b")
-    assert model.is_offline is False
+    monkeypatch.setattr(ollama_module.platform, "machine", lambda: "AMD64")
+    x64_model = OllamaModel()
+    assert x64_model.model == "qwen3:8b"
+    assert x64_model.is_offline is False
 
 
 def test_explicit_phi_alias_resolves_only_if_installed(monkeypatch):

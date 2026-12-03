@@ -95,8 +95,9 @@ def test_server_startup_failure(mock_exists, mock_popen):
 
     provider = LocalLLMProvider()
 
-    with pytest.raises(RuntimeError, match="crashed during startup"):
-        provider._ensure_running()
+    with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("Refused")):
+        with pytest.raises(RuntimeError, match="crashed during startup"):
+            provider._ensure_running()
 
 @patch("subprocess.Popen")
 @patch("os.path.exists", return_value=True)

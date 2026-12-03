@@ -52,13 +52,41 @@ class ProfileExtractor:
             key = "pc_budget" if "pc" in target else f"{target[:20].replace(' ', '_')}_budget"
             return ("USER_PERSISTENT", key, amount)
 
-        # Check explicit favorite statements
-        fav_match = re.search(r"\b(?:remember\s+that\s+)?(?:my\s+)?favorite\s+([a-z]+)\s+is\s+([a-z0-9\s]+)[.!?]*$", text_lower)
+        # Check explicit multi-word favorite statements (preserve value case)
+        fav_match = re.search(
+            r"\b(?:remember\s+(?:that\s+)?)?(?:my\s+)?favou?rite\s+([a-z][a-z0-9 _-]{0,40}?)\s+is\s+([^.!?]+)[.!?]*$",
+            text,
+            re.IGNORECASE,
+        )
         if fav_match:
-            category = fav_match.group(1).strip()
-            val = fav_match.group(2).strip()
-            if len(val) <= 60:
+            category = re.sub(r"[\s-]+", "_", fav_match.group(1).strip().lower()).strip("_")
+            val = " ".join(fav_match.group(2).strip().split())
+            if category and val and len(val) <= 80:
                 return ("USER_PERSISTENT", f"favorite_{category}", val)
+
+        # General explicit "Remember (that) my <attribute> is <value>" facts
+        remember_attr = re.search(
+            r"^\s*(?:please\s+)?remember\s+(?:that\s+)?my\s+([a-z][a-z0-9 _-]{0,40}?)\s+(?:is|are)\s+([^.!?]+)[.!?]*$",
+            text,
+            re.IGNORECASE,
+        )
+        if remember_attr:
+            attr = re.sub(r"[\s-]+", "_", remember_attr.group(1).strip().lower()).strip("_")
+            val = " ".join(remember_attr.group(2).strip().split())
+            if attr and val and len(val) <= 120:
+                return ("USER_PERSISTENT", attr, val)
+
+        # General explicit "Remember (that) I <statement>" facts
+        remember_self = re.search(
+            r"^\s*(?:please\s+)?remember\s+(?:that\s+)?i\s+([^.!?]{2,120})[.!?]*$",
+            text,
+            re.IGNORECASE,
+        )
+        if remember_self:
+            fact = " ".join(remember_self.group(1).strip().split())
+            if fact:
+                key_slug = re.sub(r"[^a-z0-9]+", "_", fact.lower()).strip("_")[:48]
+                return ("USER_PERSISTENT", f"user_fact_{key_slug or 'note'}", f"User {fact}")
 
         rules = (
             (r"\b(?:keep|make) (?:your |the )?answers?\s+(short|concise|brief|detailed|long)\b", "response_length"),

@@ -69,53 +69,98 @@ class SemanticCache:
 
     def is_cache_safe(self, query):
         """Determine if a query is safe to cache and lookup."""
-        q = query.lower()
-        
+        q = str(query or "").lower()
+
+        # Arithmetic and numeric expressions must be computed freshly, never cached
+        # via fuzzy token similarity (e.g. "What is 485 * 37?" vs "What is ...").
+        if re.search(r"\d", q) and re.search(r"[+\-*/%^=]|\b(?:plus|minus|times|divided|multiplied|calculate|compute|math)\b", q):
+            return False
+
+        # Live hardware / OS / self-identity / personal queries must never serve stale cached answers.
+        dynamic_phrases = (
+            "who are you", "what are you", "who is echo", "who created", "who made",
+            "who built", "your creator", "my name", "who am i", "what is my", "whats my",
+            "my favorite", "laptop spec", "computer spec", "system spec",
+            "right now", "battery left", "most ram", "most memory", "running right now",
+        )
+        if any(phrase in q for phrase in dynamic_phrases):
+            return False
+
         # Unsafe keywords implying dynamic actions or fresh state
-        unsafe_keywords = [
+        unsafe_keywords = {
             "open", "close", "launch", "start", "stop", "kill",
-            "current", "now", "today", "weather", "news", "price",
+            "current", "currently", "now", "today", "weather", "news", "price",
             "time", "date", "status", "screen", "window", "read",
-            "type", "click", "delete", "remove", "update"
-        ]
-        
+            "type", "click", "delete", "remove", "update",
+            "battery", "charging", "ram", "memory", "cpu", "gpu",
+            "spec", "specs", "specification", "specifications",
+            "storage", "disk", "drive", "process", "processes", "apps",
+        }
+
         words = set(tokenize(q))
         if any(w in words for w in unsafe_keywords):
             return False
-            
+
+        return True
+
+    @staticmethod
+    def _numeric_signature(text: str) -> tuple:
+        return tuple(re.findall(r"\d+(?:\.\d+)?", str(text or "")))
+
+    @staticmethod
+    def _entity_overlap_ok(query: str, candidate: str) -> bool:
+        """Prevent short template collisions (e.g. two 'what is X' questions)."""
+        stop = {
+            "what", "whats", "is", "are", "was", "were", "who", "where", "when",
+            "why", "how", "the", "a", "an", "of", "in", "on", "to", "for", "do",
+            "does", "did", "can", "could", "tell", "me", "about", "explain",
+        }
+        q_content = {w for w in tokenize(query) if w not in stop}
+        c_content = {w for w in tokenize(candidate) if w not in stop}
+        if q_content and c_content and not (q_content & c_content):
+            return False
         return True
 
     def lookup(self, query, required_provider=None):
-        if not self.enabled:
+        if not self.enabled or not self.is_cache_safe(query):
+            self.misses += 1
             return None
-            
+
         now = time.time()
-        
+
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            
+
             # Delete expired
             cursor.execute("DELETE FROM cache WHERE expires_at < ?", (now,))
             conn.commit()
-            
+
             # Fetch candidates
             if required_provider:
                 cursor.execute("SELECT * FROM cache WHERE provider = ?", (required_provider,))
             else:
                 cursor.execute("SELECT * FROM cache")
-                
+
             candidates = cursor.fetchall()
-            
+            q_nums = self._numeric_signature(query)
+
             best_match = None
             highest_sim = 0.0
-            
+
             for row in candidates:
-                sim = compute_cosine_similarity(query, row["query"])
+                cand_query = row["query"]
+                if not self.is_cache_safe(cand_query):
+                    continue
+                if q_nums != self._numeric_signature(cand_query):
+                    continue
+                if not self._entity_overlap_ok(query, cand_query):
+                    continue
+                sim = compute_cosine_similarity(query, cand_query)
                 if sim > highest_sim:
                     highest_sim = sim
                     best_match = row
-                    
+
             if best_match and highest_sim >= self.threshold:
                 # Update last_used_at
                 cursor.execute("UPDATE cache SET last_used_at = ? WHERE id = ?", (now, best_match["id"]))

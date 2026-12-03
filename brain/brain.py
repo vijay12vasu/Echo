@@ -33,6 +33,46 @@ def is_detailed_request(text: str) -> bool:
     return any(kw in t for kw in detailed_keywords)
 
 
+_GENERIC_FOLLOWUP_TAIL_RE = re.compile(
+    r"(?:\s+"
+    r"(?:"
+    r"how\s+(?:have|are|do)\s+you\s+(?:been\s+)?(?:using|liking|finding|enjoying|working\s+with)\s+[^.!?]*\?|"
+    r"how(?:'s|\s+is)\s+(?:your\s+day|everything)\s*(?:going)?\s*(?:so\s+far)?\?|"
+    r"(?:is\s+there\s+)?anything\s+else[^.!?]*\?|"
+    r"(?:how|what)\s+(?:else\s+)?(?:can|may)\s+i\s+(?:help|assist)[^.!?]*\?|"
+    r"would\s+you\s+like\s+(?:me\s+to|to\s+(?:know|learn|explore|hear|try|go\s+into))[^.!?]*\?|"
+    r"want\s+(?:to|me\s+to)\s+(?:learn|know|explore|hear|talk|discuss)[^.!?]*\?|"
+    r"do\s+you\s+(?:have\s+any\s+(?:other\s+)?questions|want\s+to\s+(?:know|explore)\s+more)[^.!?]*\?|"
+    r"let\s+me\s+know\s+if\s+you\s+need\s+anything(?:\s+else)?[.!]?"
+    r")"
+    r"(?:\s*[😊🙂😄👍✨]+)*"
+    r")+$",
+    re.IGNORECASE,
+)
+
+
+def clean_conversational_reply(text: str) -> str:
+    """Remove ChatGPT-style trailing follow-up questions/offers after a real answer.
+
+    Never trims standalone single questions, clarifications, or confirmation prompts.
+    """
+    reply = str(text or "").strip()
+    if not reply:
+        return reply
+    lowered = reply.lower()
+    if "confirmation required" in lowered or "nothing has been deleted" in lowered:
+        return reply
+
+    cleaned = _GENERIC_FOLLOWUP_TAIL_RE.sub("", reply).strip()
+    # Keep original if stripping would erase the entire message (standalone question).
+    if not cleaned:
+        return reply
+    # Also drop a bare trailing smiley emoji left right after punctuation if a tail was trimmed.
+    if cleaned != reply:
+        cleaned = re.sub(r"([.!?])\s*[😊🙂😄👍✨]+$", r"\1", cleaned).strip()
+    return cleaned or reply
+
+
 class Brain:
 
     PROACTIVE_COOLDOWN_SECONDS = 600
@@ -170,6 +210,13 @@ class Brain:
         print("[Brain] Shutting down. Persisting identity state...")
         self.running = False
         try:
+            local_qwen = getattr(getattr(self, "ai", None), "local_qwen", None)
+            manager = getattr(local_qwen, "manager", None)
+            if manager is not None:
+                manager.stop()
+        except Exception:
+            pass
+        try:
             self.chrome_ipc.stop()
         except Exception:
             pass
@@ -269,9 +316,7 @@ class Brain:
         if re.search(r"\bforget (?:my |that )?preference\b", str(user_message).lower()):
             return "Which preference would you like me to forget?"
 
-        learned = extractor.extract(user_message)
-        if learned and learned[0] == "USER_PERSISTENT":
-            self.memory.profile.remember_preference(learned[1], learned[2], source="explicit", confidence=1.0)
+        learned = self._learn_user_preference(user_message)
 
         if assessment.intent == Intent.CONFIRMATION_RESPONSE and self._pending_action:
             if getattr(self._pending_action, "get", lambda x: None)("type") == "resume_task":
@@ -357,6 +402,15 @@ class Brain:
             # conversational interpretation; it never becomes authorization.
             return self._think_fast_conversation(user_message, assessment=assessment, on_chunk=on_chunk, on_reset=on_reset)
 
+        proactive_history = self._answer_proactive_history(user_message)
+        if proactive_history is not None:
+            return proactive_history
+
+        if assessment.intent not in {Intent.GREETING, Intent.EMOTIONAL_EXPRESSION}:
+            deterministic_response = self._try_deterministic_route(user_message)
+            if deterministic_response is not None:
+                return deterministic_response
+
         from brain.ai.router import requires_internet
         internet_request = requires_internet(user_message)
         if assessment.intent in {
@@ -377,48 +431,14 @@ class Brain:
             if is_multi_step(user_message):
                 return "I am already executing a multi-step task. You can wait for it to finish, or say 'cancel' to stop it."
 
-        proactive_history = self._answer_proactive_history(user_message)
-        if proactive_history is not None:
-            return proactive_history
-
         # --------------------------------------------------
         # Upfront Smart Request Classification (Fast Path)
         # --------------------------------------------------
-        from brain.ai.router import is_multi_step, requires_internet
+        from brain.ai.router import requires_internet
 
         if requires_internet(user_message) and getattr(self.ai, "online_provider_available", None) is False:
             self.ai._notify("Offline • Internet required")
             return "This request needs an internet connection, but this device is offline. I haven't searched or opened any online service."
-        
-        # 1. Fast Path / Deterministic Routing
-        # Bypasses all expensive screen observation and cognitive pipeline
-        t_fast_start = time.perf_counter()
-        fast_result = self.ai._deterministic_route(user_message)
-        if fast_result:
-            pending = self.tool_executor.take_pending()
-            if pending:
-                # Deterministic tool routes still use the same confirmation
-                # handoff as model-requested tools.
-                self._pending_action = pending
-            response = fast_result[0] if isinstance(fast_result, tuple) else fast_result
-            tools_used = fast_result[1] if isinstance(fast_result, tuple) and len(fast_result) > 1 else []
-            
-            t_fast_end = time.perf_counter()
-            print(f"[Brain Profiling] Fast Path routed in {t_fast_end - t_fast_start:.3f}s")
-            
-            # We don't have full context, so pass None for project
-            session_id, old_session_id = self.memory.conversation.save(
-                user_message, response, project=None, intent="DETERMINISTIC",
-                tool_results=self._get_turn_tool_results()
-            )
-            if old_session_id:
-                self.summarizer.summarize_session_async(old_session_id, None)
-            self.conversation_state.trigger_background_update(user_message, response, None)
-            
-            if tools_used:
-                self.memory.events.add({"type": "tool_used", "tools": tools_used})
-                
-            return response
 
         # 2. Check if we are resuming a task (which shouldn't require observing first)
         lower_msg = user_message.lower().strip()
@@ -614,12 +634,14 @@ class Brain:
 
         prompt_parts.append(f"\n{personality_guidance}")
         
-        prompt_parts.append("\n- Use the profile and context only when actually useful; don't force them into every reply.")
+        prompt_parts.append("\n- Use the profile and context when answering personal preference or recall questions, and trust saved facts in === USER PROFILE === or retrieved memories as real prior user context (never dismiss them as hallucinations).")
         prompt_parts.append("- If a tool's result says it requires confirmation, ask the user to confirm - do NOT say it's already done.")
-        prompt_parts.append("- Never invent information.")
+        prompt_parts.append("- Never invent information; if a fact is not in the supplied profile, memories, or conversation, honestly state that you don't recall.")
         from config.settings import CONCISE_RESPONSES
         if CONCISE_RESPONSES and not is_detailed_request(user_message):
-            prompt_parts.append("- Keep ordinary conversational answers direct, natural, and concise (typically 2-3 sentences unless more detail is required).")
+            prompt_parts.append(
+                "- Answer direct questions crisply in 1-2 short sentences without filler or unsolicited follow-up questions."
+            )
         elif is_detailed_request(user_message):
             prompt_parts.append("- The user requested a detailed explanation. Provide a thorough, comprehensive, step-by-step answer.")
 
@@ -701,6 +723,8 @@ class Brain:
                 on_chunk=on_chunk,
                 on_reset=on_reset,
             )
+            if not tools_used and isinstance(response, str):
+                response = clean_conversational_reply(response)
             t_llm_end = time.perf_counter()
             print(f"[Brain Profiling] LLM Routing & Generation took: {t_llm_end - t_llm_start:.3f}s")
         
@@ -795,6 +819,128 @@ class Brain:
             return f"One active task is running: {active[0]}"
         return f"{len(active)} active tasks are running: " + "; ".join(active[:3])
 
+    @staticmethod
+    def _is_identity_question(user_message: str) -> bool:
+        """Detect direct self-identity and creator questions, even after a greeting vocative."""
+        text = " ".join(str(user_message or "").lower().strip().rstrip(".!?").split())
+        text = re.sub(r"^(?:hey|hi|hello)(?:\s+echo)?(?:\s*[,:-]+\s*|\s+)", "", text)
+        return bool(
+            re.match(
+                r"^(?:who are you|who r u|what are you|who is echo|tell me about yourself|introduce yourself|what can you do|"
+                r"who (?:created|made|built|developed|programmed|designed) (?:you|echo)|"
+                r"who(?:'s|s| is) your (?:creator|maker|developer|author))\b",
+                text,
+            )
+        )
+
+    @staticmethod
+    def _is_live_system_or_math_question(user_message: str) -> bool:
+        """Avoid injecting stale cached chat values for math or live OS queries."""
+        q = str(user_message or "").lower()
+        if re.search(r"\d", q) and re.search(r"[+\-*/%^=]", q):
+            return True
+        return bool(
+            re.search(
+                r"\b(?:battery|ram|memory|cpu|gpu|specs?|specifications?|storage|disk|drive|"
+                r"process(?:es)?|apps?|running right now)\b",
+                q,
+            )
+        )
+
+    def _try_deterministic_route(self, user_message: str):
+        """Execute deterministic local routing, persisting tool/confirmation state."""
+        t_fast_start = time.perf_counter()
+        fast_result = self.ai._deterministic_route(user_message)
+        if not fast_result:
+            return None
+
+        pending = self.tool_executor.take_pending()
+        if pending:
+            # Deterministic tool routes still use the same confirmation
+            # handoff as model-requested tools.
+            self._pending_action = pending
+        response = fast_result[0] if isinstance(fast_result, tuple) else fast_result
+        tools_used = fast_result[1] if isinstance(fast_result, tuple) and len(fast_result) > 1 else []
+
+        if getattr(self.ai, "online_provider_available", None) is False or getattr(self.ai, "force_local_mode", False):
+            prefix = "Offline • " if getattr(self.ai, "online_provider_available", None) is False else ""
+            route_label = f"{prefix}Local • Tools" if tools_used else f"{prefix}Local • Deterministic"
+            notify = getattr(self.ai, "_notify", None)
+            if callable(notify):
+                notify(route_label)
+
+        t_fast_end = time.perf_counter()
+        print(f"[Brain Profiling] Fast Path routed in {t_fast_end - t_fast_start:.3f}s")
+
+        session_id, old_session_id = self.memory.conversation.save(
+            user_message, response, project=None, intent="DETERMINISTIC",
+            tool_results=self._get_turn_tool_results()
+        )
+        if old_session_id:
+            self.summarizer.summarize_session_async(old_session_id, None)
+        self.conversation_state.trigger_background_update(user_message, response, None)
+
+        if tools_used:
+            self.memory.events.add({"type": "tool_used", "tools": tools_used})
+
+        return response
+
+    def _learn_user_preference(self, user_message: str):
+        """Extract and persist explicit user preferences/facts into ProfileMemory."""
+        extractor = getattr(self, "extractor", None) or ProfileExtractor()
+        learned = extractor.extract(user_message)
+        if (
+            isinstance(learned, tuple)
+            and len(learned) >= 3
+            and learned[0] == "USER_PERSISTENT"
+            and learned[1]
+            and learned[2]
+        ):
+            try:
+                self.memory.profile.remember_preference(
+                    learned[1], learned[2], source="explicit", confidence=1.0
+                )
+            except Exception:
+                pass
+        return learned
+
+    def _format_profile_preferences(self) -> str:
+        """Collect saved preferences and durable profile facts for prompt injection."""
+        lines = []
+        seen_keys = set()
+        profile_mem = getattr(getattr(self, "memory", None), "profile", None)
+        if not profile_mem:
+            return ""
+
+        try:
+            prefs = profile_mem.preferences()
+            if isinstance(prefs, list):
+                for item in prefs:
+                    if not isinstance(item, dict):
+                        continue
+                    key = str(item.get("key", "")).strip()
+                    val = item.get("value")
+                    source = item.get("source", "explicit")
+                    if key and val not in (None, "") and source in (None, "explicit", "inferred"):
+                        lines.append(f"- {key}: {val}")
+                        seen_keys.add(key)
+        except Exception:
+            pass
+
+        try:
+            data = profile_mem.load()
+            if isinstance(data, dict):
+                for key, val in data.items():
+                    if key in ("_meta", "preferences") or key in seen_keys:
+                        continue
+                    if isinstance(val, (str, int, float, bool)) and str(val).strip():
+                        lines.append(f"- {key}: {val}")
+                        seen_keys.add(key)
+        except Exception:
+            pass
+
+        return "\n".join(lines)
+
     def _think_fast_conversation(self, user_message: str, assessment=None, on_chunk=None, on_reset=None):
         """Answer chat/question intents without observing or injecting stale task context."""
         from brain.cognition.executive import ExecutiveGate
@@ -809,22 +955,25 @@ class Brain:
         print(f"[Brain Profiling] ExecutiveGate took: {t_executive - t0:.3f}s ({complexity.value})")
         print("[Brain Profiling] Desktop and task context retrieval skipped for independent conversation.")
 
+        self._learn_user_preference(user_message)
+
         from brain.cognition.personality_engine import PersonalityEngine
         personality = getattr(self, "personality", None) or PersonalityEngine(self.memory)
 
-        preferences = []
         recent_chat = []
-        try:
-            preferences = self.memory.profile.preferences()
-        except Exception:
-            pass
 
         normalized_message = " ".join(str(user_message).lower().split())
         is_standalone_greeting = (
             assessment.intent == Intent.GREETING
             and normalized_message in {"hi", "hello", "hey", "yo", "hello echo", "hey echo", "hi echo", "good morning", "good afternoon", "good evening"}
         )
-        if not is_standalone_greeting:
+        is_identity_question = self._is_identity_question(user_message)
+        skip_memory_history = (
+            is_standalone_greeting
+            or is_identity_question
+            or self._is_live_system_or_math_question(user_message)
+        )
+        if not skip_memory_history:
             try:
                 allowed = {"CASUAL_CONVERSATION", "EMOTIONAL_EXPRESSION", "REQUEST_FOR_ADVICE", "GREETING", "FAST_CONVERSATION", "GENERAL_QUESTION", "CLARIFICATION", "DETERMINISTIC"}
                 exchanges = self.memory.conversation.load()
@@ -836,17 +985,17 @@ class Brain:
                             continue
                         if str(item.get("intent", "")) in allowed or not item.get("intent"):
                             session_exchanges.append(item)
-                    recent_chat = session_exchanges[-6:]
+                    recent_chat = session_exchanges[-4:]
             except Exception:
                 recent_chat = []
 
         retrieved_history = []
-        if not is_standalone_greeting:
+        if not skip_memory_history:
             kb = getattr(self.memory, "knowledge", None)
             search_fn = getattr(kb, "search_conversations", None)
             if callable(search_fn):
                 try:
-                    kb_results = search_fn(user_message, limit=3)
+                    kb_results = search_fn(user_message, limit=2)
                     if isinstance(kb_results, list):
                         recent_user_texts = {str(item.get("user", "")).strip().lower() for item in recent_chat}
                         for res in kb_results:
@@ -859,16 +1008,13 @@ class Brain:
                             score = float(res.get("score", 0.0))
                             if conf in ("high", "medium") or score >= 0.35:
                                 if res.get("type") == "summary":
-                                    retrieved_history.append(f"Summary: {res.get('summary_text', '')}")
+                                    retrieved_history.append(f"Summary: {str(res.get('summary_text', ''))[:220]}")
                                 else:
-                                    retrieved_history.append(f"User: {u_msg}\nEcho: {res.get('ai_reply', '')}")
+                                    retrieved_history.append(f"User: {u_msg[:180]}\nEcho: {str(res.get('ai_reply', ''))[:220]}")
                 except Exception:
                     retrieved_history = []
 
-        preference_text = "\n".join(
-            f"- {item['key']}: {item['value']}" for item in preferences
-            if isinstance(item, dict) and item.get("source") == "explicit"
-        )
+        preference_text = self._format_profile_preferences()
 
         recent_greeting_styles = []
         if assessment.intent == Intent.GREETING:
@@ -891,9 +1037,40 @@ class Brain:
         )
         if preference_text:
             prompt += f"\n=== EXPLICIT USER PREFERENCES ===\n{preference_text}"
+        if is_identity_question:
+            owner_name = ""
+            try:
+                id_mem = getattr(getattr(self, "memory", None), "identity", None)
+                id_data = id_mem.load() if id_mem else None
+                if isinstance(id_data, dict):
+                    owner_name = str(id_data.get("creator") or "").strip()
+            except Exception:
+                owner_name = ""
+            if not owner_name:
+                try:
+                    prof_mem = getattr(getattr(self, "memory", None), "profile", None)
+                    prof_data = prof_mem.load() if prof_mem else None
+                    if isinstance(prof_data, dict):
+                        raw_owner = str(prof_data.get("name") or "").strip()
+                        owner_name = raw_owner.title() if raw_owner and raw_owner.islower() else raw_owner
+                except Exception:
+                    owner_name = ""
+            creator_line = (
+                f"You were created by {owner_name} as his personal AI desktop companion. "
+                if owner_name
+                else ""
+            )
+            prompt += (
+                "\n=== ECHO IDENTITY ===\n"
+                "You are Echo, the user's offline-first personal AI desktop companion for Windows 11. "
+                + creator_line
+                + "You run locally, manage local Windows tasks/files/system info with explicit user confirmation before sensitive actions, "
+                "remember preferences and conversations locally, and can optionally use online AI when connected. "
+                "Answer the user's question about who you are or who created you directly and naturally rather than replying with only a greeting."
+            )
         if recent_chat:
             exchanges = "\n".join(
-                f"User: {str(item.get('user', ''))[:300]}\nEcho: {str(item.get('assistant', ''))[:500]}"
+                f"User: {str(item.get('user', ''))[:160]}\nEcho: {str(item.get('assistant', ''))[:200]}"
                 for item in recent_chat
             )
             prompt += f"\n=== RELEVANT RECENT CHAT ===\n{exchanges}"
@@ -901,14 +1078,13 @@ class Brain:
             past_str = "\n".join(retrieved_history)
             prompt += f"\n=== RELEVANT PAST CONVERSATIONS (RETRIEVED) ===\n{past_str}"
         prompt += (
-            "\n- Maintain natural conversational continuity using the supplied recent chat and retrieved memories."
-            "\n- NEVER invent, fabricate, or assume facts about the user or past conversations that are not present in the provided context or chat history. If asked about something previously discussed and it is not in the context, honestly state that you don't recall or haven't discussed it yet."
-            "\n- Do NOT announce or expose internal memory retrieval mechanisms (never say 'According to my database' or 'My memory retrieved')."
+            "\n- Trust any saved facts in === EXPLICIT USER PREFERENCES === or retrieved memories as real prior user context, NEVER claim they were a hallucination or that you have no record when they appear there."
+            "\n- NEVER invent, fabricate, or assume facts not present in the supplied context; if unknown, honestly state that you don't recall."
         )
         from config.settings import CONCISE_RESPONSES
         if CONCISE_RESPONSES and not is_detailed_request(user_message):
             prompt += (
-                "\n- Keep ordinary conversational answers direct, natural, and concise (typically 2-3 sentences unless more detail is required)."
+                "\n- Reply in 1-2 short sentences and stop. Do not add generic follow-up questions (e.g. 'How have you been using it?' or 'Is there anything else?') or unnecessary emojis."
             )
         elif is_detailed_request(user_message):
             prompt += (
@@ -919,6 +1095,8 @@ class Brain:
 
         t_llm_start = time.perf_counter()
         response, tools_used = self.ai.generate_with_tools(prompt, tools=[], on_chunk=on_chunk, on_reset=on_reset)
+        if assessment.intent != Intent.GREETING and not tools_used:
+            response = clean_conversational_reply(response)
         t_llm_end = time.perf_counter()
         print(f"[Brain Profiling] LLM routing and generation took: {t_llm_end - t_llm_start:.3f}s")
 

@@ -3,7 +3,7 @@ import json
 from groq import Groq
 
 from config.settings import GROQ_API_KEY
-from brain.ai.base_model import BaseModel
+from brain.ai.base_model import BaseModel, ThinkTagStreamFilter
 
 
 class GroqModel(BaseModel):
@@ -63,6 +63,36 @@ class GroqModel(BaseModel):
         )
 
         return response.choices[0].message.content
+
+    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None):
+        """Stream incremental token deltas from Groq chat completions."""
+        if not self.client:
+            raise ValueError("GROQ_API_KEY is not set.")
+
+        stream = self.client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "user", "content": prompt}],
+            stream=True,
+            timeout=timeout or self.REQUEST_TIMEOUT_SECONDS,
+        )
+        tag_filter = ThinkTagStreamFilter()
+        for chunk in stream:
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
+            delta_obj = getattr(choices[0], "delta", None)
+            delta = getattr(delta_obj, "content", None) if delta_obj is not None else None
+            if delta:
+                clean = tag_filter.feed(delta)
+                if clean:
+                    if on_chunk:
+                        on_chunk(clean)
+                    yield clean
+        trailing = tag_filter.flush()
+        if trailing:
+            if on_chunk:
+                on_chunk(trailing)
+            yield trailing
 
     def chat_with_tools(self, prompt: str, tool_schemas: list, executor, timeout: float = None) -> tuple[str, list[str]]:
         """Send a prompt with tools available, run any tools the model

@@ -281,18 +281,21 @@ class CapabilityRegistry:
             id="windows_local_inspection",
             name="Windows Local Inspection",
             category=CapabilityCategory.SYSTEM,
-            description="Inspect local drive storage, files, processes, network adapters, and Wi-Fi without internet access.",
-            tools=["get_drive_info", "find_largest_files", "search_files_by_extension",
-                   "get_top_memory_processes", "get_wifi_info", "get_network_info", "get_port_usage",
+            description="Inspect and control local drive storage, files, processes, network adapters, Bluetooth, audio volume, brightness, Wi-Fi, and Echo's own resource usage without internet access.",
+            tools=["get_drive_info", "get_storage_overview", "find_largest_files", "search_files_by_extension",
+                   "get_top_memory_processes", "get_wifi_info", "get_bluetooth_status", "get_audio_status",
+                   "get_brightness_status", "set_brightness", "set_volume", "set_mute",
+                   "set_bluetooth_state", "set_wifi_state", "get_echo_self_status",
+                   "get_network_info", "get_port_usage",
                    "list_directory", "search_files", "create_folder", "delete_folder", "delete_file",
                    "open_file", "open_folder", "open_path_in_explorer"],
             requires_internet=False,
             offline_capable=True,
             resource_cost="low",
-            tags=["drive storage", "disk space", "largest files", "largest file", "downloads",
-                  "desktop", "pdf", "wifi", "wi-fi", "wireless", "processes", "process",
-                  "using the most ram", "ram processes", "network configuration", "file explorer",
-                  "open the first", "open that file", "open that folder", "open downloads"]
+            tags=["drive storage", "disk space", "drives", "largest files", "largest file", "downloads",
+                  "desktop", "pdf", "wifi", "wi-fi", "wireless", "bluetooth", "volume", "muted", "brightness",
+                  "processes", "process", "using the most ram", "ram processes", "network configuration",
+                  "file explorer", "open the first", "open that file", "open that folder", "open downloads"]
         ))
         
         # 12. Browser

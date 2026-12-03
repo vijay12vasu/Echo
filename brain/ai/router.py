@@ -4,6 +4,8 @@ brain/ai/router.py
 Intelligent AI Router with dynamic fallback and health awareness.
 """
 
+import ast
+import operator
 import socket
 import time
 import re
@@ -41,6 +43,13 @@ def is_fast_conversation(prompt: str) -> bool:
 
 def requires_internet(prompt: str) -> bool:
     """Identify live-web intent from the user's request, not injected context."""
+    raw_lower = " ".join(str(prompt or "").lower().split())
+    if (
+        raw_lower.startswith("extract the current conversation state based on these new exchanges")
+        or raw_lower.startswith("summarize the following conversation session")
+    ):
+        return False
+
     user_message = re.search(
         r"===\s*USER MESSAGE\s*===\s*(.*?)(?=\n===\s*[A-Z][A-Z _-]*\s*===|\Z)",
         prompt,
@@ -70,8 +79,20 @@ def requires_internet(prompt: str) -> bool:
         return True
 
     # Current/latest phrasing asks for time-sensitive facts. Ordinary factual
-    # questions have no such marker and stay eligible for local model knowledge.
+    # questions and local OS/hardware queries stay eligible locally.
+    local_system_markers = (
+        r"\b(?:battery|charging|ram|memory|cpu|gpu|npu|disk|drive|storage|"
+        r"process(?:es)?|apps?|programs?|services?|specs?|specifications?|"
+        r"wi-?fi|network\s+adapter|windows|system|laptop|computer|pc|desktop|"
+        r"downloads|documents|pictures|videos|folder|files?|screen|window|echo)\b"
+    )
+    web_topic_markers = (
+        r"\b(?:news|weather|price|score|headlines|traffic|stock|bitcoin|"
+        r"happened|happening|version|release|web|online|internet|google|youtube)\b"
+    )
     if re.search(r"\b(?:latest|current(?:ly)?|most\s+recent|real[ -]time|live)\b", text):
+        if re.search(local_system_markers, text) and not re.search(web_topic_markers, text):
+            return False
         return True
 
     if re.search(r"\b(?:today|today's|todays|right\s+now)\b", text):
@@ -83,6 +104,247 @@ def requires_internet(prompt: str) -> bool:
         )
 
     return False
+
+
+_SELF_RESTART_PATTERN = re.compile(
+    r"^(?:(?:please|can you|could you|would you)\s+)*"
+    r"(?:"
+    r"(?:restart|reboot|reload)\s+(?:echo|yourself|the assistant|the app|the application)"
+    r"|(?:(?:hey|hi|hello)\s+)?echo\s+(?:(?:please|can you|could you)\s+)?(?:restart|reboot|reload)"
+    r")"
+    r"(?:\s+(?:please|now|right now))?$"
+)
+
+
+def _is_self_restart_command(prompt_clean: str) -> bool:
+    """Match direct self-restart commands in either word order without false positives."""
+    normalized = " ".join(str(prompt_clean or "").lower().split())
+    return bool(normalized and _SELF_RESTART_PATTERN.fullmatch(normalized))
+
+
+_CONCEPTUAL_EXPLANATION_PATTERN = re.compile(
+    r"^(?:(?:please|can you|could you|would you)\s+)*"
+    r"(?:"
+    r"explain\b"
+    r"|define\b"
+    r"|compare\b"
+    r"|difference(?:s)?\s+between\b"
+    r"|tell\s+me\s+about\s+(?!my\b)"
+    r"|how\s+(?:does|do)\s+(?!my\b).+"
+    r"|what\s+(?:is|are)\s+an?\s+"
+    r"|what\s+(?:is|are)\s+(?!my\b)(?:bluetooth|wi-?fi|wireless|ram|memory|cpu|gpu|battery|brightness|volume|storage|drives?|ssd|hdd|hardware|specs?)\b"
+    r"(?!.*\b(?:status|level|percent(?:age)?|connected|usage|left|remaining|on\s+or\s+off|on\s+or\s+not)\b)"
+    r")"
+)
+
+
+def _is_conceptual_explanation_query(prompt_clean: str) -> bool:
+    """Detect conceptual/general-knowledge questions so OS/hardware shortcuts do not hijack them."""
+    normalized = " ".join(str(prompt_clean or "").lower().split())
+    return bool(normalized and _CONCEPTUAL_EXPLANATION_PATTERN.match(normalized))
+
+
+def _is_echo_self_resource_query(prompt_clean: str) -> bool:
+    """Detect questions about Echo's own RAM/CPU/memory/model usage rather than overall laptop specs."""
+    normalized = " ".join(str(prompt_clean or "").lower().split())
+    if not normalized:
+        return False
+    return bool(
+        re.search(
+            r"\b(?:how\s+much\s+(?:ram|memory|cpu|processor|resources?).*(?:\bu\b|\byou\b|\byour\b|\becho\b)|"
+            r"(?:your|echo'?s?)\s+(?:ram|memory|cpu|processor|resource)\b|"
+            r"(?:ram|memory|cpu|processor).*\b(?:do\s+(?:you|u)|you|u|echo)\s+use\b|"
+            r"how\s+much.*\b(?:you|u|echo)\b.*\b(?:ram|memory|cpu|processor)\b)",
+            normalized,
+        )
+    )
+
+
+def _extract_create_folder_target(prompt: str) -> Optional[str]:
+    """Parse natural-language folder-creation requests across user folders and local drives."""
+    raw = str(prompt or "").strip().strip(".!?")
+    if not raw:
+        return None
+    match = re.search(
+        r"\b(?:create|make)\s+(?:a\s+)?(?:new\s+)?folder\s+"
+        r"(?:(?:called|named)\s+)?[\"']?([\w .-]+?)[\"']?\s+"
+        r"(?:on|in|inside|under)\s+(?:my\s+|the\s+)?(.+?)\s*$",
+        raw,
+        re.IGNORECASE,
+    )
+    if not match:
+        direct_match = re.search(
+            r"\b(?:create|make)\s+(?:a\s+)?(?:new\s+)?folder\s+(?:at|in)\s+[\"']?([a-zA-Z]:[\\/].+?)[\"']?\s*$",
+            raw,
+            re.IGNORECASE,
+        )
+        if not direct_match:
+            return None
+        candidate = direct_match.group(1).strip().strip('"').strip("'")
+        if not candidate or ".." in re.split(r"[\\/]", candidate):
+            return None
+        return candidate
+
+    folder_name = match.group(1).strip().strip('"').strip("'").rstrip(".")
+    location = match.group(2).strip().strip('"').strip("'").rstrip(".")
+    if (
+        not folder_name
+        or folder_name in (".", "..")
+        or re.search(r'[\\/:*?"<>|]', folder_name)
+    ):
+        return None
+
+    loc_lower = " ".join(location.lower().split())
+    drive_only = re.fullmatch(r"(?:([a-z])(?:\s*:|\s+drive|\s*:\s*drive)|drive\s+([a-z]))", loc_lower)
+    if drive_only:
+        letter = (drive_only.group(1) or drive_only.group(2)).upper()
+        return f"{letter}:\\{folder_name}"
+
+    known_map = {
+        "desktop": "Desktop",
+        "downloads": "Downloads",
+        "download": "Downloads",
+        "documents": "Documents",
+        "document": "Documents",
+        "pictures": "Pictures",
+        "videos": "Videos",
+        "music": "Music",
+        "home": "Home",
+        "home folder": "Home",
+    }
+    if loc_lower in known_map:
+        return f"{known_map[loc_lower]}\\{folder_name}"
+
+    drive_sub = re.match(r"^(?:([a-z])\s+drive|([a-z]):)[\\/](.+)$", location, re.IGNORECASE)
+    if drive_sub:
+        letter = (drive_sub.group(1) or drive_sub.group(2)).upper()
+        sub = drive_sub.group(3).strip().replace("/", "\\").strip("\\")
+        if sub and ".." not in re.split(r"[\\/]", sub):
+            return f"{letter}:\\{sub}\\{folder_name}"
+
+    # Fallback: preserve subdirectory suffix cleanly when location starts with a known alias
+    for alias, canonical in known_map.items():
+        if loc_lower.startswith(alias + "\\") or loc_lower.startswith(alias + "/"):
+            sub = location[len(alias) + 1:].replace("/", "\\").strip("\\")
+            if sub and ".." not in re.split(r"[\\/]", sub):
+                return f"{canonical}\\{sub}\\{folder_name}"
+    return None
+
+
+_SAFE_MATH_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_SAFE_MATH_UNARYOPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def _eval_math_ast(node):
+    if isinstance(node, ast.Expression):
+        return _eval_math_ast(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_MATH_UNARYOPS:
+        return _SAFE_MATH_UNARYOPS[type(node.op)](_eval_math_ast(node.operand))
+    if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_MATH_BINOPS:
+        left = _eval_math_ast(node.left)
+        right = _eval_math_ast(node.right)
+        if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and right == 0:
+            raise ZeroDivisionError("division by zero")
+        if isinstance(node.op, ast.Pow) and (abs(right) > 1000 or abs(left) > 1_000_000):
+            raise ValueError("exponent out of bounds")
+        return _SAFE_MATH_BINOPS[type(node.op)](left, right)
+    raise ValueError("unsupported math expression")
+
+
+def _evaluate_math_prompt(prompt: str) -> Optional[str]:
+    """Safely evaluate raw or natural-language arithmetic expressions via AST."""
+    if not prompt or not isinstance(prompt, str):
+        return None
+    text = " ".join(prompt.strip().split())
+    prefix_match = re.match(
+        r"^(?:(?:please|can you|could you)\s+)?(?:what is|what's|whats|calculate|compute|evaluate|solve|how much is)\s+(.+)$",
+        text,
+        re.IGNORECASE,
+    )
+    expr = prefix_match.group(1) if prefix_match else text
+    expr = expr.strip().rstrip("?!.").strip()
+    expr = expr.replace("×", "*").replace("÷", "/").replace("−", "-")
+    expr = re.sub(r"\bmultiplied\s+by\b", "*", expr, flags=re.IGNORECASE)
+    expr = re.sub(r"\bdivided\s+by\b", "/", expr, flags=re.IGNORECASE)
+    expr = re.sub(r"\btimes\b", "*", expr, flags=re.IGNORECASE)
+    expr = re.sub(r"\bplus\b", "+", expr, flags=re.IGNORECASE)
+    expr = re.sub(r"\bminus\b", "-", expr, flags=re.IGNORECASE)
+    # Require either an explicit operator on a raw/question expression and avoid
+    # treating plain single numbers or dates like "2026-12-02" as arithmetic.
+    if not re.fullmatch(r"[\d\s+\-*/%().]+", expr):
+        return None
+    if re.search(r"\b\d{4}-\d{1,2}-\d{1,2}\b", expr):
+        return None
+    if not any(op in expr for op in ("+", "-", "*", "/", "%")) and not prefix_match:
+        return None
+    if not any(ch.isdigit() for ch in expr):
+        return None
+    try:
+        value = _eval_math_ast(ast.parse(expr, mode="eval"))
+    except Exception:
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _extract_delete_target(prompt: str) -> Optional[str]:
+    """Parse explicit or natural-language deletion targets while preserving exact paths."""
+    delete_match = re.fullmatch(r"\s*(?:please\s+)?delete\s+(.+?)\s*[.!]?\s*", str(prompt or ""), re.I)
+    if not delete_match:
+        return None
+    target = delete_match.group(1).strip().strip('"').strip("'")
+    if not target or target.lower() in {"it", "that", "this", "the file", "the folder"}:
+        return None
+    if target in (".", ".."):
+        return None
+
+    # Natural-language user-folder phrases like "the EchoTest folder on my Desktop"
+    # or "folder EchoTest in Downloads".
+    known_roots = {
+        "desktop": "Desktop",
+        "downloads": "Downloads",
+        "documents": "Documents",
+        "pictures": "Pictures",
+        "videos": "Videos",
+    }
+    nl_loc = re.fullmatch(
+        r"(?:the\s+)?(?:(?:folder|directory|file)\s+)?(.+?)\s*(?:\s+(?:folder|directory|file))?\s+(?:on|in|from)\s+(?:my\s+|the\s+)?(desktop|downloads|documents|pictures|videos)(?:\s+(?:folder|directory))?",
+        target,
+        re.I,
+    )
+    if nl_loc:
+        item = re.sub(r"^(?:the|my)\s+", "", nl_loc.group(1).strip().strip('"'), flags=re.I)
+        item = re.sub(r"\s+(?:folder|directory|file)$", "", item, flags=re.I).strip()
+        root = known_roots[nl_loc.group(2).lower()]
+        if item and item not in (".", "..") and not re.search(r'[\\/:*?"<>|]', item):
+            return f"{root}\\{item}"
+
+    # Explicit drive/relative paths stay exact
+    if re.search(r"[\\/:]", target):
+        return target
+
+    # Strip leading "the folder" / trailing "folder" only for single bare items
+    bare = re.sub(r"^(?:the\s+)?(?:folder|directory)\s+", "", target, flags=re.I).strip()
+    bare = re.sub(r"\s+(?:folder|directory)$", "", bare, flags=re.I).strip()
+    if bare.lower().startswith("the "):
+        bare = bare[4:].strip()
+    if bare and bare not in (".", "..") and not re.search(r'[\\/:*?"<>|]', bare):
+        return "Desktop\\" + bare
+    return target
 
 
 _LOCAL_ONLY_PROVIDERS = frozenset({"ollama", "local_qwen", "phi4_mini"})
@@ -282,6 +544,8 @@ class AIRouter:
         previous = self.online_provider_available
         current = _has_internet()
         self.online_provider_available = current
+        if current and previous is False:
+            self._recover_online_providers()
         if previous is not None and current != previous:
             try:
                 from brain.presence.event_bus import PresenceEventBus, PresenceEvent
@@ -328,6 +592,30 @@ class AIRouter:
             ),
         }
 
+    def _recover_online_providers(self) -> list:
+        """Clear transient offline cooldowns on configured cloud providers when internet returns."""
+        recovered = []
+        providers = getattr(self, "providers", None) or {}
+        health_mgr = getattr(self, "health", None)
+        if not providers or not health_mgr:
+            return recovered
+        for name, provider in providers.items():
+            if name not in ("groq", "grok", "gemini", "nvidia") or provider is None:
+                continue
+            has_client = hasattr(provider, "client") and getattr(provider, "client", None) is not None
+            has_key = bool(getattr(provider, "api_key", None))
+            if not (has_client or has_key):
+                continue
+            health = health_mgr.get_health(name)
+            if not health or health.state == HealthState.HEALTHY:
+                continue
+            if health.state in (HealthState.UNAVAILABLE, HealthState.DEGRADED, HealthState.OFFLINE, HealthState.UNKNOWN):
+                health.state = HealthState.HEALTHY
+                health.cooldown_until = 0.0
+                health.consecutive_failures = 0
+                recovered.append(name)
+        return recovered
+
     def _recovery_loop(self):
         while True:
             time.sleep(10)
@@ -336,10 +624,21 @@ class AIRouter:
                 if not health or health.state == HealthState.HEALTHY:
                     continue
 
-                # Check if cooldown has expired or provider was unconfigured/unavailable
+                is_configured_cloud = (
+                    name in ("groq", "grok", "gemini", "nvidia")
+                    and (
+                        (hasattr(provider, "client") and getattr(provider, "client", None) is not None)
+                        or bool(getattr(provider, "api_key", None))
+                    )
+                )
+                # Check if cooldown has expired or configured cloud provider is ready again
                 should_probe = (
                     (health.cooldown_until > 0 and time.time() >= health.cooldown_until)
-                    or (health.state == HealthState.UNAVAILABLE and getattr(provider, "is_configured", False))
+                    or (
+                        self.online_provider_available is True
+                        and is_configured_cloud
+                        and health.state in (HealthState.UNAVAILABLE, HealthState.DEGRADED, HealthState.OFFLINE)
+                    )
                 )
                 if should_probe:
                     try:
@@ -471,6 +770,8 @@ class AIRouter:
     def _route_label(name: str, provider) -> str:
         raw_model = str(getattr(provider, "model", "") or "")
         model = raw_model.lower()
+        if name in ("groq", "grok", "gemini", "nvidia"):
+            return f"Online • {name.capitalize()}"
         if name == "phi4_mini" or model.startswith("phi4-mini"):
             return "Local • Phi-4-mini"
         if name == "local_qwen" or "qwen" in model:
@@ -563,8 +864,14 @@ class AIRouter:
             r"^(?:what is|what's|define)\s+(?:a |an |the )?[\w-]+",
             compact_prompt,
         )
+        is_personal_recall = bool(re.match(r"^(?:what is|what's|whats)\s+my\b", compact_prompt))
         time_sensitive_terms = ("latest", "current", "recent", "today", "news", "weather", "stock", "price")
-        if fact_match and len(prompt_text.split()) <= 12 and not any(term in prompt_text for term in time_sensitive_terms):
+        if (
+            fact_match
+            and not is_personal_recall
+            and len(prompt_text.split()) <= 12
+            and not any(term in prompt_text for term in time_sensitive_terms)
+        ):
             return "LOCAL_FACT"
 
         cloud_tasks = {"vision", "image", "ocr", "web", "search"}
@@ -783,6 +1090,30 @@ class AIRouter:
             return "I couldn't resolve a unique item from the previous result. Ask for the first, second, or largest item.", []
         return "I couldn't resolve that reference in the previous result.", []
 
+    def _run_wifi_status(self) -> str:
+        """Return a concise one-line Wi-Fi status answer via ToolExecutor."""
+        raw = self.tool_executor.execute("get_wifi_info", {})
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return raw
+        if not isinstance(data, dict):
+            return raw
+        if not data.get("success", False):
+            return data.get("message") or raw
+        if data.get("radio_enabled") is False:
+            return "Wi-Fi is OFF."
+        ssid = data.get("ssid")
+        state = str(data.get("state") or "").lower()
+        adapters = data.get("adapters") or []
+        any_connected = any(item.get("connected") for item in adapters if isinstance(item, dict))
+        if ssid and ("connected" in state or any_connected):
+            signal = data.get("signal")
+            return f"Wi-Fi is ON — connected to {ssid}" + (f" ({signal})." if signal else ".")
+        if state == "disconnected" or not any_connected:
+            return "Wi-Fi is ON (disconnected)."
+        return "Wi-Fi is ON."
+
     def _run_windows_tool(self, name: str, arguments: dict) -> str:
         """Execute through the shared gateway and format structured local results."""
         raw = self.tool_executor.execute(name, arguments)
@@ -867,6 +1198,33 @@ class AIRouter:
             if data.get("local_command_error"):
                 populated.append(f"Some local Wi-Fi details were unavailable: {data['local_command_error']}")
             return "Wi-Fi configuration:\n" + ("\n".join(populated) if populated else "No Wi-Fi adapter details were available.")
+        if name == "get_bluetooth_status":
+            enabled = data.get("enabled")
+            state = str(data.get("state") or "Unknown")
+            devices = data.get("connected_devices") or []
+            if enabled is False or state.lower() == "off":
+                return "Bluetooth is OFF."
+            if enabled:
+                if devices:
+                    return f"Bluetooth is ON (connected: {', '.join(devices)})."
+                return "Bluetooth is ON (no connected devices)."
+            return f"Bluetooth status: {state}."
+        if name == "get_audio_status":
+            vol = data.get("volume_percent")
+            muted = bool(data.get("muted"))
+            return f"Volume: {vol}% ({'Muted' if muted else 'Unmuted'})"
+        if name == "get_brightness_status":
+            pct = data.get("brightness_percent")
+            return f"Screen brightness: {pct}%"
+        if name == "get_storage_overview":
+            drives = data.get("drives") or []
+            if not drives:
+                return "No local storage drives were detected."
+            summary = "; ".join(
+                f"{d['drive']} {size(d['free_bytes'])} free / {size(d['total_bytes'])} total ({d['usage_percent']:.1f}% used)"
+                for d in drives
+            )
+            return f"Storage: {summary}"
         if name in {"open_file", "open_folder", "open_path_in_explorer"}:
             return f"Opened {data.get('path')} in the requested application." if data.get("success") else data.get("message", "The path could not be opened.")
         if name == "get_system_information":
@@ -917,7 +1275,162 @@ class AIRouter:
             return f"{data.get('target')} is {'reachable' if data.get('reachable') else 'not reachable'} ({data.get('dependency')} test)."
         if name == "open_windows_settings":
             return f"Opened Windows Settings: {data.get('page')}." if data.get("success") else data.get("message", raw)
+        if name == "set_brightness":
+            return f"Screen brightness set to {data.get('brightness_percent')}%."
+        if name == "set_volume":
+            return f"Volume set to {data.get('volume_percent')}% ({'Muted' if data.get('muted') else 'Unmuted'})."
+        if name == "set_mute":
+            return f"Audio {'muted' if data.get('muted') else 'unmuted'} (Volume: {data.get('volume_percent')}%)."
+        if name == "set_bluetooth_state":
+            return f"Bluetooth is now {'ON' if data.get('enabled') else 'OFF'}."
+        if name == "set_wifi_state":
+            return f"Wi-Fi is now {'ON' if data.get('enabled') else 'OFF'}."
+        if name == "get_echo_self_status":
+            echo_ram = size(data.get("echo_ram_bytes", 0))
+            echo_cpu = data.get("echo_cpu_percent", 0.0)
+            lines = [f"Echo process (PID {data.get('echo_pid')}): {echo_ram} RAM, {echo_cpu:.1f}% CPU"]
+            if data.get("llama_running"):
+                lines.append(
+                    f"Local AI server (llama-server): {size(data.get('llama_ram_bytes', 0))} RAM, "
+                    f"{float(data.get('llama_cpu_percent', 0.0)):.1f}% CPU"
+                )
+            else:
+                lines.append("Local AI server (llama-server): not running")
+            mode = (
+                self.last_used_status
+                or ("Offline • Local mode" if (self.force_local_mode or getattr(self, "online_provider_available", None) is False) else "Online • Automatic routing")
+            )
+            lines.append(
+                f"Active route: {mode} | Memory: {data.get('saved_preferences', 0)} preferences, "
+                f"{data.get('saved_conversations', 0)} saved exchanges"
+            )
+            return "\n".join(lines)
         return raw
+
+    @staticmethod
+    def _format_focused_system_result(prompt: str, raw: str, tool_name: str) -> str:
+        """Trim multi-metric system outputs down to the metric actually asked for."""
+        text = str(raw or "")
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if len(lines) <= 1:
+            return text
+
+        q = " ".join(str(prompt or "").lower().split())
+        if any(term in q for term in ("laptop spec", "computer spec", "system spec", "pc spec", "hardware spec", "my spec", "system status", "system state")):
+            return text
+
+        wants_battery = bool(re.search(r"\b(?:battery|charging)\b", q))
+        wants_cpu = bool(re.search(r"\b(?:cpu|processor)\b", q))
+        wants_ram = bool(re.search(r"\b(?:ram|memory)\b", q))
+        wants_storage = bool(re.search(r"\b(?:storage|disk|drive|space)\b", q))
+        wants_gpu = bool(re.search(r"\bgpu\b", q))
+        wants_windows = bool(re.search(r"\bwindows\b", q))
+        wants_screen = bool(re.search(r"\b(?:screen|resolution)\b", q))
+
+        flag_count = sum((wants_battery, wants_cpu, wants_ram, wants_storage, wants_gpu, wants_windows, wants_screen))
+        if flag_count != 1:
+            return text
+
+        prefixes = ()
+        if wants_battery:
+            prefixes = ("Battery:",)
+        elif wants_cpu:
+            prefixes = ("CPU Usage:", "CPU:")
+        elif wants_ram:
+            prefixes = ("RAM Usage:", "RAM:")
+        elif wants_storage:
+            prefixes = ("Storage", "C: storage:")
+        elif wants_gpu:
+            prefixes = ("GPU:",)
+        elif wants_windows:
+            prefixes = ("Windows:",)
+        elif wants_screen:
+            prefixes = ("Screen:",)
+
+        matched = [line for line in lines if any(line.startswith(prefix) for prefix in prefixes)]
+        return "\n".join(matched) if matched else text
+
+    def _try_hardware_control_route(self, prompt: str, p: str, p_clean: str):
+        """Route explicit brightness, volume/mute, Bluetooth, and Wi-Fi control commands to tools."""
+        norm = " ".join(p_clean.split())
+
+        # Brightness controls
+        brightness_mention = bool(re.search(r"\b(?:brightness|brighness|briteness)\b", norm)) or bool(
+            re.search(r"\b(?:dim|brighten)\b.*\b(?:screen|display)\b", norm)
+        )
+        brightness_action = bool(
+            re.search(r"\b(?:set|change|adjust|reduce|lower|decrease|dim|increase|raise|brighten|turn\s+up|turn\s+down|make)\b", norm)
+            or re.search(r"\bbrightness\s+(?:up|down|to)\b", norm)
+        )
+        if brightness_mention and brightness_action:
+            to_match = re.search(r"\b(?:to|at)\s+(\d{1,3})\s*(?:percent|pct)?\b", norm) or re.search(r"(\d{1,3})\s*%", p)
+            by_match = re.search(r"\bby\s+(\d{1,3})\s*(?:percent|pct)?\b", norm)
+            is_increase = bool(re.search(r"\b(?:increase|raise|brighten|up|higher)\b", norm))
+            is_decrease = bool(re.search(r"\b(?:reduce|lower|decrease|dim|down)\b", norm))
+            if to_match and not by_match:
+                target = max(0, min(100, int(to_match.group(1))))
+                return self._run_windows_tool("set_brightness", {"level": target}), ["set_brightness"]
+            if by_match or is_increase or is_decrease:
+                step = int(by_match.group(1)) if by_match else 10
+                delta = step if (is_increase and not is_decrease) else -step
+                cur_raw = self.tool_executor.execute("get_brightness_status", {})
+                try:
+                    cur = int(json.loads(cur_raw).get("brightness_percent", 50))
+                except Exception:
+                    cur = 50
+                target = max(0, min(100, cur + delta))
+                return self._run_windows_tool("set_brightness", {"level": target}), ["set_brightness"]
+
+        # Mute / Unmute controls (avoid read-only status questions)
+        is_status_question = bool(re.search(r"\b(?:is|am|are|check|what|status|or not)\b", norm)) and "?" in prompt
+        if not is_status_question and not re.search(r"\b(?:is\s+(?:it|my|the)?\s*muted|muted\s+or\s+not|mute\s+status)\b", norm):
+            if re.match(r"^(?:please\s+)?unmute(?:\s+(?:the\s+)?(?:volume|sound|audio|speakers?|laptop|pc|system))?$", norm) or re.search(r"\bunmute\s+(?:the\s+)?(?:volume|sound|audio|speakers?)\b", norm):
+                return self._run_windows_tool("set_mute", {"muted": False}), ["set_mute"]
+            if re.match(r"^(?:please\s+)?mute(?:\s+(?:the\s+)?(?:volume|sound|audio|speakers?|laptop|pc|system))?$", norm) or re.search(r"\bmute\s+(?:the\s+)?(?:volume|sound|audio|speakers?|laptop|pc|system)\b", norm):
+                return self._run_windows_tool("set_mute", {"muted": True}), ["set_mute"]
+
+        # Volume level controls
+        vol_mention = bool(re.search(r"\b(?:volum[e]?|volmue|sound\s+level|audio\s+level|sound)\b", norm))
+        vol_action = bool(
+            re.search(r"\b(?:set|change|adjust|reduce|lower|decrease|turn\s+down|increase|raise|turn\s+up|make)\b", norm)
+            or re.search(r"\bvolume\s+(?:up|down|to)\b", norm)
+        )
+        if vol_mention and vol_action:
+            to_match = re.search(r"\b(?:to|at)\s+(\d{1,3})\s*(?:percent|pct)?\b", norm) or re.search(r"(\d{1,3})\s*%", p)
+            by_match = re.search(r"\bby\s+(\d{1,3})\s*(?:percent|pct)?\b", norm)
+            is_increase = bool(re.search(r"\b(?:increase|raise|up|higher|louder)\b", norm))
+            is_decrease = bool(re.search(r"\b(?:reduce|lower|decrease|down|quieter|softer)\b", norm))
+            if to_match and not by_match:
+                target = max(0, min(100, int(to_match.group(1))))
+                return self._run_windows_tool("set_volume", {"level": target}), ["set_volume"]
+            if by_match or is_increase or is_decrease:
+                step = int(by_match.group(1)) if by_match else 10
+                delta = step if (is_increase and not is_decrease) else -step
+                cur_raw = self.tool_executor.execute("get_audio_status", {})
+                try:
+                    cur = int(json.loads(cur_raw).get("volume_percent", 50))
+                except Exception:
+                    cur = 50
+                target = max(0, min(100, cur + delta))
+                return self._run_windows_tool("set_volume", {"level": target}), ["set_volume"]
+
+        # Bluetooth radio toggle (requires explicit toggle verb so status checks stay read-only)
+        if re.search(r"\b(?:bluetooth|bluethooth|blutooth|bleutooth|bluetooh)\b", norm) and not re.search(r"\b(?:open|settings)\b", norm):
+            has_toggle_verb = bool(re.search(r"\b(?:turn|switch|power|enable|disable)\b", norm))
+            if has_toggle_verb and re.search(r"\b(?:turn\s+on|enable|switch\s+on|power\s+on)\b|\b(?:turn|switch|power)\s+(?:the\s+)?(?:bluetooth|bluethooth|blutooth|bleutooth|bluetooh)\s+on\b", norm):
+                return self._run_windows_tool("set_bluetooth_state", {"enabled": True}), ["set_bluetooth_state"]
+            if has_toggle_verb and re.search(r"\b(?:turn\s+off|disable|switch\s+off|power\s+off)\b|\b(?:turn|switch|power)\s+(?:the\s+)?(?:bluetooth|bluethooth|blutooth|bleutooth|bluetooh)\s+off\b", norm):
+                return self._run_windows_tool("set_bluetooth_state", {"enabled": False}), ["set_bluetooth_state"]
+
+        # Wi-Fi radio toggle (requires explicit toggle verb)
+        if re.search(r"\b(?:wi-?fi|wifii?|wfi|wireless)\b", p) and not re.search(r"\b(?:open|settings)\b", norm):
+            has_toggle_verb = bool(re.search(r"\b(?:turn|switch|power|enable|disable)\b", norm))
+            if has_toggle_verb and re.search(r"\b(?:turn\s+on|enable|switch\s+on|power\s+on)\b|\b(?:turn|switch|power)\s+(?:the\s+)?(?:wi-?fi|wifi|wireless)\s+on\b", norm):
+                return self._run_windows_tool("set_wifi_state", {"enabled": True}), ["set_wifi_state"]
+            if has_toggle_verb and re.search(r"\b(?:turn\s+off|disable|switch\s+off|power\s+off)\b|\b(?:turn|switch|power)\s+(?:the\s+)?(?:wi-?fi|wifi|wireless)\s+off\b", norm):
+                return self._run_windows_tool("set_wifi_state", {"enabled": False}), ["set_wifi_state"]
+
+        return None
 
     def _deterministic_route(self, prompt: str):
         """Pre-router for instant local-first execution of predictable intents."""
@@ -935,12 +1448,30 @@ class AIRouter:
         if reference_result:
             return reference_result
 
+        # Memory-storage and non-hardware preference recall must never fall
+        # into local OS/hardware tool shortcuts (e.g. "favorite programming language").
+        if re.match(
+            r"^(?:remember\s+that\b|(?:what\s+is|what's|whats|tell\s+me)\s+my\s+favorite\b)",
+            p_clean,
+        ):
+            return None
+
+        if _is_echo_self_resource_query(p_clean):
+            return self._run_windows_tool("get_echo_self_status", {}), ["get_echo_self_status"]
+
+        is_conceptual = _is_conceptual_explanation_query(p_clean)
+
         # Local Windows questions use bounded local inspection tools directly;
         # an LLM never supplies raw PowerShell or executable paths here.
-        if any(term in p for term in ("laptop specifications", "laptop specs", "how much ram do i have",
-                                      "what cpu", "which cpu", "what windows version",
-                                      "battery left", "is my laptop charging", "screen resolution", "what gpu", "which gpu")):
-            return self._run_windows_tool("get_system_information", {}), ["get_system_information"]
+        if not is_conceptual and any(term in p for term in (
+            "laptop specifications", "laptop specs", "computer specifications", "computer specs",
+            "system specifications", "system specs", "pc specifications", "pc specs",
+            "hardware specifications", "hardware specs", "my specifications", "how much ram do i have",
+            "what cpu", "which cpu", "what windows version",
+            "screen resolution", "what gpu", "which gpu",
+        )):
+            formatted = self._format_focused_system_result(prompt, self._run_windows_tool("get_system_information", {}), "get_system_information")
+            return formatted, ["get_system_information"]
 
         if re.search(r"\b(?:ip configuration|ipconfig|ip config)\b", p) and any(
             term in p for term in ("show", "check", "what is", "display")
@@ -985,7 +1516,7 @@ class AIRouter:
         service_status = re.search(r"is\s+(?:my\s+)?(.+?)\s+running", p)
         if service_status:
             return self._run_windows_tool("list_windows_services", {"query": service_status.group(1).strip(), "state": "all", "limit": 30}), ["list_windows_services"]
-        if "service" in p and any(term in p for term in ("show", "list", "running", "is ")):
+        if re.search(r"\bservices?\b", p) and any(term in p for term in ("show", "list", "running", "is ")):
             query_match = re.search(r"(?:related to|named|called)\s+(.+?)(?:\s+service)?[.!?]*$", p)
             query = query_match.group(1).strip() if query_match else ""
             state = "running" if "running" in p else "all"
@@ -994,8 +1525,10 @@ class AIRouter:
         process_stop = re.search(r"\bterminate\s+(?:the\s+)?(.+?)(?:\s+process)?[.!?]*$", p)
         if process_stop and process_stop.group(1) not in {"it", "that"}:
             return self.tool_executor.execute("terminate_process", {"identifier": process_stop.group(1).strip()}), ["terminate_process"]
-        if "process" in p and any(term in p for term in ("most ram", "most memory", "most cpu", "using the most")):
-            sort_by = "cpu" if "cpu" in p else "memory"
+        if re.search(r"\b(?:process(?:es)?|apps?|programs?|applications?)\b", p_clean) and any(
+            term in p_clean for term in ("most ram", "most memory", "most cpu", "using the most", "top ram", "top memory")
+        ):
+            sort_by = "cpu" if re.search(r"\bcpu\b", p_clean) else "memory"
             if sort_by == "memory":
                 return self._run_windows_tool("get_top_memory_processes", {"limit": 10}), ["get_top_memory_processes"]
             return self._run_windows_tool("get_processes", {"sort_by": sort_by, "limit": 10}), ["get_processes"]
@@ -1022,7 +1555,8 @@ class AIRouter:
         if "google" in p and any(term in p for term in ("reachable", "reachability", "ping")):
             return self._run_windows_tool("test_network_reachability", {"target": "google"}), ["test_network_reachability"]
         if "how much storage do i have" in p:
-            return self._run_windows_tool("get_system_information", {}), ["get_system_information"]
+            formatted = self._format_focused_system_result(prompt, self._run_windows_tool("get_system_information", {}), "get_system_information")
+            return formatted, ["get_system_information"]
 
         if "largest folders" in p or "biggest folders" in p or "what is using" in p and "drive" in p or "what is using the most space" in p:
             drive = re.search(r"\b([a-z]):", p)
@@ -1059,23 +1593,46 @@ class AIRouter:
         # Common Windows Master requests use the existing ToolExecutor as
         # the only execution gateway. These routes are local-only and avoid
         # depending on a model to emit a tool call for predictable requests.
-        if any(term in p_clean for term in ("drive storage", "disk space", "storage on my", "storage for my")):
-            drive_match = re.search(r"\b([a-z])\s*(?:drive)?\b", p, re.I)
-            drive = f"{drive_match.group(1).upper()}:" if drive_match else "C:"
-            return self._run_windows_tool("get_drive_info", {"drive": drive}), ["get_drive_info"]
+        if not is_conceptual and any(term in p_clean for term in ("drive storage", "disk space", "storage on my", "storage for my")):
+            drive_match = re.search(r"\b([a-z])\s*(?:drive)\b|\b([a-z]):", p, re.I)
+            if drive_match:
+                letter = (drive_match.group(1) or drive_match.group(2)).upper()
+                return self._run_windows_tool("get_drive_info", {"drive": f"{letter}:"}), ["get_drive_info"]
+            return self._run_windows_tool("get_storage_overview", {}), ["get_storage_overview"]
 
-        if "largest" in p_clean and "file" in p_clean:
-            directory = "Downloads" if "download" in p_clean else None
+        if not is_conceptual and re.search(r"\b(?:all\s+drives|my\s+drives|mounted\s+drives|storage\s+status|storage\s+overview|drives?\s+space)\b", p_clean):
+            return self._run_windows_tool("get_storage_overview", {}), ["get_storage_overview"]
+
+        if "largest" in p_clean and re.search(r"\bfiles?\b", p_clean):
+            directory = "Downloads" if re.search(r"\bdownloads?\b", p_clean) else None
             if directory:
                 return self._run_windows_tool("find_largest_files", {"directory": directory, "limit": 10}), ["find_largest_files"]
 
         if "desktop" in p_clean and any(term in p_clean for term in ("show", "list", "what is in", "files on")):
             return self.tool_executor.execute("list_directory", {"path": "Desktop"}), ["list_directory"]
 
-        if any(term in p_clean for term in ("wifi", "wi fi", "wireless")) and any(term in p_clean for term in ("configuration", "config", "network", "show")):
-            return self._run_windows_tool("get_wifi_info", {}), ["get_wifi_info"]
+        if not is_conceptual:
+            control_result = self._try_hardware_control_route(prompt, p, p_clean)
+            if control_result is not None:
+                return control_result
 
-        if "process" in p_clean and any(term in p_clean for term in ("ram", "memory")):
+        if not is_conceptual and re.search(r"\b(?:bluetooth|bluethooth|blutooth|bleutooth|bluetooh)\b", p_clean) and not re.search(r"\b(?:open|settings)\b", p_clean):
+            return self._run_windows_tool("get_bluetooth_status", {}), ["get_bluetooth_status"]
+
+        if not is_conceptual and re.search(r"\b(?:volum[e]?|volmue|sound\s+level|audio\s+level|muted?)\b", p_clean) and not re.search(r"\b(?:open|settings|play|pause|stop|increase|decrease|set|turn|mute\s+the)\b", p_clean):
+            return self._run_windows_tool("get_audio_status", {}), ["get_audio_status"]
+
+        if not is_conceptual and re.search(r"\b(?:brightnes+|briteness|brighness)\b", p_clean) and not re.search(r"\b(?:open|settings|set|increase|decrease|turn)\b", p_clean):
+            return self._run_windows_tool("get_brightness_status", {}), ["get_brightness_status"]
+
+        if not is_conceptual and re.search(r"\b(?:wi-?fi|wifii?|wfi|wireless)\b", p) and any(
+            term in p_clean for term in ("configuration", "config", "network", "show", "status", "on or not", "connected", "is wifi", "is my wifi", "wifi on")
+        ):
+            if any(term in p_clean for term in ("configuration", "config", "details")):
+                return self._run_windows_tool("get_wifi_info", {}), ["get_wifi_info"]
+            return self._run_wifi_status(), ["get_wifi_info"]
+
+        if not is_conceptual and re.search(r"\b(?:process(?:es)?|apps?|programs?|applications?)\b", p_clean) and re.search(r"\b(?:ram|memory)\b", p_clean):
             return self._run_windows_tool("get_top_memory_processes", {"limit": 10}), ["get_top_memory_processes"]
 
         pdf_match = re.search(r"\b(?:find|search)\b.*?\bpdf\b.*?\bin\s+(.+?)\s*$", prompt, re.I)
@@ -1085,46 +1642,38 @@ class AIRouter:
                 directory = directory[:-1]
             return self._run_windows_tool("search_files_by_extension", {"directory": directory, "extension": ".pdf"}), ["search_files_by_extension"]
 
-        create_match = re.search(r"\bcreate\s+(?:a\s+)?folder\s+(?:called|named)\s+([\w .-]+?)\s+(?:on|in)\s+(?:my\s+)?desktop\b", prompt, re.I)
-        if create_match:
-            folder_name = create_match.group(1).strip().rstrip(".")
-            if folder_name and folder_name not in (".", "..") and not re.search(r"[\\/:*?\"<>|]", folder_name):
-                return self.tool_executor.execute("create_folder", {"path": "Desktop\\" + folder_name}), ["create_folder"]
+        folder_target = _extract_create_folder_target(prompt)
+        if folder_target:
+            return self.tool_executor.execute("create_folder", {"path": folder_target}), ["create_folder"]
 
-        delete_match = re.fullmatch(r"\s*delete\s+(.+?)\s*[.!]?\s*", prompt, re.I)
-        if delete_match:
-            target = delete_match.group(1).strip().strip('"')
-            # A bare name resolves to the Desktop item created by the
-            # corresponding natural-language request; explicit paths remain exact.
-            if not re.search(r"[\\/:]", target) and not re.search(r"[\\/:*?\"<>|]", target) and target not in (".", ".."):
-                target = "Desktop\\" + target
-            return self.tool_executor.execute("delete_folder", {"path": target}), ["delete_folder"]
+        delete_target = _extract_delete_target(prompt)
+        if delete_target:
+            return self.tool_executor.execute("delete_folder", {"path": delete_target}), ["delete_folder"]
 
         # 0.5 Fast Math
-        math_match = re.match(r"^([\d\s\+\-\*\/\(\)\.]+)$", p)
-        if math_match:
-            try:
-                # safe eval
-                expr = math_match.group(1).strip()
-                if expr and any(c.isdigit() for c in expr):
-                    result = str(eval(expr, {"__builtins__": None}, {}))
-                    return result, ["fast_math"]
-            except Exception:
-                pass
+        math_result = _evaluate_math_prompt(prompt)
+        if math_result is not None:
+            return math_result, ["fast_math"]
 
 
         # 1. System state queries
         battery_keywords = ["battery", "how much battery", "is my laptop charging", "is it charging", "what is my battery", "whats my battery"]
-        if p_clean in battery_keywords or "battery" in p_clean:
-            return self.tool_executor.execute("get_live_system_state", {}), ["get_live_system_state"]
+        if not is_conceptual and (p_clean in battery_keywords or re.search(r"\bbattery\b", p_clean)):
+            raw_state = self.tool_executor.execute("get_live_system_state", {})
+            return self._format_focused_system_result(prompt, raw_state, "get_live_system_state"), ["get_live_system_state"]
 
         ram_keywords = ["ram", "how much ram", "memory usage", "how much memory", "what is my ram", "whats my ram"]
-        if p_clean in ram_keywords or "ram" in p_clean.split():
-            return self.tool_executor.execute("get_live_system_state", {}), ["get_live_system_state"]
+        if not is_conceptual and (p_clean in ram_keywords or "ram" in p_clean.split()):
+            raw_state = self.tool_executor.execute("get_live_system_state", {})
+            return self._format_focused_system_result(prompt, raw_state, "get_live_system_state"), ["get_live_system_state"]
 
         cpu_keywords = ["cpu usage", "is my cpu high", "cpu", "whats my cpu", "what is my cpu"]
-        if p_clean in cpu_keywords:
-            return self.tool_executor.execute("get_hardware_profile", {}), ["get_hardware_profile"]
+        if not is_conceptual and p_clean in cpu_keywords:
+            if "usage" in p_clean or "high" in p_clean:
+                raw_state = self.tool_executor.execute("get_live_system_state", {})
+                return self._format_focused_system_result(prompt, raw_state, "get_live_system_state"), ["get_live_system_state"]
+            raw_hw = self.tool_executor.execute("get_hardware_profile", {})
+            return self._format_focused_system_result(prompt, raw_hw, "get_hardware_profile"), ["get_hardware_profile"]
 
         # 2. Local memory queries (must bypass screen context)
         memory_queries = [
@@ -1138,8 +1687,7 @@ class AIRouter:
             return self._get_local_context_summary(), ["local_memory"]
 
         # 3. Restart commands
-        restart_keywords = ["restart echo", "restart yourself", "reboot echo", "restart the assistant", "restart the app", "restart the application"]
-        if p_clean in restart_keywords or p_clean.startswith("restart echo"):
+        if _is_self_restart_command(p_clean):
             accepted_at = datetime.now().isoformat(timespec="milliseconds")
             print(f"[Echo lifecycle] restart request accepted at={accepted_at} pid={os.getpid()}", flush=True)
 
@@ -1298,17 +1846,59 @@ class AIRouter:
 
         return None
 
+    def _available_local_qwen(self):
+        lq = self.providers.get("local_qwen")
+        if lq is None:
+            return None
+        try:
+            if not lq.is_healthy():
+                return None
+        except Exception:
+            return None
+        lq_health = self.health.get_health("local_qwen")
+        if lq_health and not lq_health.is_available():
+            return None
+        return lq
+
+    def _is_cloud_provider_ready(self, name: str, provider) -> bool:
+        """Return True when a cloud provider has credentials/client and healthy circuit state."""
+        if name not in ("groq", "grok", "gemini", "nvidia") or provider is None:
+            return False
+        health = self.health.get_health(name)
+        if health and not health.is_available():
+            return False
+        has_client_attr = hasattr(provider, "client")
+        has_key_attr = hasattr(provider, "api_key")
+        if has_client_attr and getattr(provider, "client", None) is not None:
+            return True
+        if has_key_attr and bool(getattr(provider, "api_key", None)):
+            return True
+        return not has_client_attr and not has_key_attr
+
     def _get_provider_chain(self, classification: str, requires_tools: bool, *, local_only: bool = False) -> list:
         # If user forced a provider, put it first (or only), unless privacy requires local-only.
         if self.override_provider and self.override_provider in self.providers:
             if not local_only or self.override_provider in _LOCAL_ONLY_PROVIDERS:
                 return [(self.override_provider, self.providers[self.override_provider])]
 
-        # Benchmarks show Phi is useful for short conversation, small arithmetic,
-        # and JSON, but not reliable for callable tools. Keep one bounded local
-        # fallback to Echo's existing Ollama model for those fast requests.
-        if classification == "FAST_RESPONSE" and not requires_tools:
+        is_offline = (
+            local_only
+            or classification == "OFFLINE"
+            or self.force_local_mode
+            or getattr(self, "online_provider_available", None) is False
+        )
+        local_qwen = self._available_local_qwen()
+        has_ready_cloud = any(
+            self._is_cloud_provider_ready(n, p) for n, p in self.providers.items()
+        )
+
+        # Keep warm local_qwen primary when offline/local or when no cloud provider
+        # is ready so we never cold-load Phi-4-mini via Ollama mid-conversation on 16 GB ARM64.
+        if classification == "FAST_RESPONSE" and not requires_tools and (is_offline or not has_ready_cloud):
             fast_chain = []
+            prefer_warm_qwen = bool(local_qwen and (is_offline or self.last_used_provider == "local_qwen"))
+            if prefer_warm_qwen:
+                fast_chain.append(("local_qwen", local_qwen))
             phi = getattr(self, "phi4_mini", None)
             phi_health = self.health.get_health("phi4_mini")
             if phi and "phi4_mini" in self.providers and not phi.is_offline and (not phi_health or phi_health.is_available()):
@@ -1317,41 +1907,37 @@ class AIRouter:
             qwen_model = str(getattr(self.ollama, "model", "")).lower().startswith("qwen")
             if qwen_model and "ollama" in self.providers and not self.ollama.is_offline and (not qwen_health or qwen_health.is_available()):
                 fast_chain.append(("ollama", self.ollama))
-            if "local_qwen" in self.providers:
-                lq_health = self.health.get_health("local_qwen")
-                if not lq_health or lq_health.is_available():
-                    fast_chain.append(("local_qwen", self.providers["local_qwen"]))
+            if local_qwen and not prefer_warm_qwen:
+                fast_chain.append(("local_qwen", local_qwen))
             if fast_chain:
                 return self._enforce_local_chain(fast_chain, local_only)
 
-        is_offline = (
-            local_only
-            or classification == "OFFLINE"
-            or self.force_local_mode
-            or getattr(self, "online_provider_available", None) is False
-        )
-
         if is_offline:
             offline_chain = []
-            # Stable, short facts can use Phi first while offline; retain the
-            # existing Qwen provider as the bounded fallback. Complex and
-            # tool-driven work stays on Echo's stronger local providers.
-            if classification == "LOCAL_FACT":
+            # Prefer warm local_qwen first; use Ollama (qwen3:4b preferred on ARM64)
+            # and phi4-mini only as bounded fallbacks when local_qwen is unavailable.
+            if local_qwen:
+                offline_chain.append(("local_qwen", local_qwen))
+            if not local_qwen and classification == "LOCAL_FACT":
                 phi = getattr(self, "phi4_mini", None)
                 phi_health = self.health.get_health("phi4_mini")
                 if phi and not phi.is_offline and (not phi_health or phi_health.is_available()):
                     offline_chain.append(("phi4_mini", phi))
-
-            if "local_qwen" in self.providers and self.providers["local_qwen"].is_healthy():
-                offline_chain.append(("local_qwen", self.providers["local_qwen"]))
             if not self.ollama.is_offline and (not self.health.get_health("ollama") or self.health.get_health("ollama").is_available()):
                 offline_chain.append(("ollama", self.ollama))
+            if local_qwen and classification in ("LOCAL_FACT", "FAST_RESPONSE"):
+                phi = getattr(self, "phi4_mini", None)
+                phi_health = self.health.get_health("phi4_mini")
+                if phi and not phi.is_offline and (not phi_health or phi_health.is_available()):
+                    offline_chain.append(("phi4_mini", phi))
 
             return offline_chain
 
         # Filter available providers
         available = []
         for name, provider in self.providers.items():
+            if name in ("groq", "grok", "gemini", "nvidia") and not self._is_cloud_provider_ready(name, provider):
+                continue
             health = self.health.get_health(name)
             if health and not health.is_available():
                 if health.cooldown_until > 0 and time.time() >= health.cooldown_until:
@@ -1429,13 +2015,6 @@ class AIRouter:
             return provider_score
 
         available.sort(key=get_score, reverse=True)
-        if classification in ("LOCAL_FACT", "REASONING", "CODING", "TOOL_USE"):
-            # Prefer the installed Ollama Qwen for stable facts and stronger
-            # reasoning. For tool work it drafts proposals only; ToolExecutor
-            # remains the sole execution gateway.
-            local_strong = [item for item in available if item[0] in ("ollama", "local_qwen")]
-            if local_strong:
-                return local_strong + [item for item in available if item not in local_strong]
         return available
 
     def generate(
@@ -1446,7 +2025,8 @@ class AIRouter:
         on_reset: Optional[Callable[[], None]] = None,
     ):
         private_attachments = _contains_private_attachments(prompt)
-        if not private_attachments and requires_internet(prompt) and getattr(self, "online_provider_available", None) is False:
+        internal_task = str(task or "").lower() in {"fast_response", "reason", "summarize", "memory", "internal"}
+        if not private_attachments and not internal_task and requires_internet(prompt) and getattr(self, "online_provider_available", None) is False:
             self._notify("Offline • Internet required")
             return "This request needs an internet connection, but this device is offline. I haven't searched or opened any online service."
         classification = self._classify(task, prompt, has_tools=False)

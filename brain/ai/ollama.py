@@ -2,11 +2,12 @@ try:
     import ollama
 except ImportError:  # Keep Echo able to start when the optional local SDK is absent.
     ollama = None
+import platform
 import time
 import re
 
 from config.settings import OLLAMA_TIMEOUT
-from brain.ai.base_model import BaseModel
+from brain.ai.base_model import BaseModel, ThinkTagStreamFilter, strip_think_tags
 
 
 class OllamaModel(BaseModel):
@@ -70,7 +71,9 @@ class OllamaModel(BaseModel):
                 self.model = resolved
                 return
 
-            for preferred in ("qwen3:8b", "qwen3:4b", "llama3"):
+            is_arm64 = platform.machine().lower() in ("arm64", "aarch64")
+            preferred_order = ("qwen3:4b", "qwen3:8b", "llama3") if is_arm64 else ("qwen3:8b", "qwen3:4b", "llama3")
+            for preferred in preferred_order:
                 if preferred in model_names:
                     self.model = preferred
                     break
@@ -157,7 +160,42 @@ class OllamaModel(BaseModel):
             ]
         )
 
-        return response["message"]["content"]
+        return strip_think_tags(response["message"]["content"])
+
+    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None):
+        """Stream response deltas from Ollama while stripping any `<think>` blocks."""
+        if ollama is None:
+            raise RuntimeError("The Ollama Python package is not installed.")
+        actual_timeout = max(timeout, OLLAMA_TIMEOUT) if timeout is not None else OLLAMA_TIMEOUT
+        client = ollama.Client(host=self.HOST, timeout=actual_timeout)
+        kwargs = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
+        }
+        try:
+            stream = client.chat(think=False, **kwargs)
+        except TypeError:
+            stream = client.chat(**kwargs)
+
+        tag_filter = ThinkTagStreamFilter()
+        for chunk in stream:
+            if isinstance(chunk, dict):
+                delta = (chunk.get("message") or {}).get("content", "")
+            else:
+                msg = getattr(chunk, "message", None)
+                delta = getattr(msg, "content", "") if msg is not None else ""
+            if delta:
+                clean = tag_filter.feed(delta)
+                if clean:
+                    if on_chunk:
+                        on_chunk(clean)
+                    yield clean
+        trailing = tag_filter.flush()
+        if trailing:
+            if on_chunk:
+                on_chunk(trailing)
+            yield trailing
 
     def chat_with_tools(self, prompt: str, tools: list, tool_executor, timeout: float = None) -> tuple[str, list[str]]:
         """Same shared-executor pattern as Gemini/Groq, so a

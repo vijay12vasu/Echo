@@ -4,7 +4,7 @@ from google import genai
 from google.genai import types
 
 from config.settings import GEMINI_API_KEY
-from brain.ai.base_model import BaseModel
+from brain.ai.base_model import BaseModel, ThinkTagStreamFilter
 
 
 class GeminiModel(BaseModel):
@@ -131,6 +131,50 @@ class GeminiModel(BaseModel):
 
         return self._extract_text(response)
 
+    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None):
+        """Stream incremental text chunks from Gemini while filtering think tags."""
+        if not self.client:
+            raise ValueError("GEMINI_API_KEY is not set.")
+
+        client = self.client
+        if timeout is not None:
+            client = genai.Client(
+                api_key=GEMINI_API_KEY,
+                http_options=types.HttpOptions(
+                    timeout=int(timeout * 1000),
+                    retry_options=types.HttpRetryOptions(http_status_codes=[]),
+                ),
+            )
+
+        tag_filter = ThinkTagStreamFilter()
+        stream_fn = getattr(client.models, "generate_content_stream", None)
+        if not callable(stream_fn):
+            text = self.generate(prompt, timeout=timeout)
+            if text:
+                if on_chunk:
+                    on_chunk(text)
+                yield text
+            return
+
+        emitted_any = False
+        for chunk in stream_fn(model=self.model, contents=prompt):
+            delta = getattr(chunk, "text", None) or ""
+            if delta:
+                clean = tag_filter.feed(delta)
+                if clean:
+                    emitted_any = True
+                    if on_chunk:
+                        on_chunk(clean)
+                    yield clean
+        trailing = tag_filter.flush()
+        if trailing:
+            emitted_any = True
+            if on_chunk:
+                on_chunk(trailing)
+            yield trailing
+        if not emitted_any:
+            raise ValueError("Gemini stream returned no text")
+
     def describe_image(self, image, prompt: str) -> str:
         """Sends a PIL Image alongside a text prompt and returns
         Gemini's description. Separate from chat_with_tools on purpose
@@ -169,6 +213,50 @@ class GeminiModel(BaseModel):
         )
 
         return self._extract_text(response)
+
+    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None):
+        """Stream incremental text chunks from Gemini while filtering think tags."""
+        if not self.client:
+            raise ValueError("GEMINI_API_KEY is not set.")
+
+        client = self.client
+        if timeout is not None:
+            client = genai.Client(
+                api_key=GEMINI_API_KEY,
+                http_options=types.HttpOptions(
+                    timeout=int(timeout * 1000),
+                    retry_options=types.HttpRetryOptions(http_status_codes=[]),
+                ),
+            )
+
+        tag_filter = ThinkTagStreamFilter()
+        stream_fn = getattr(client.models, "generate_content_stream", None)
+        if not callable(stream_fn):
+            text = self.generate(prompt, timeout=timeout)
+            if text:
+                if on_chunk:
+                    on_chunk(text)
+                yield text
+            return
+
+        emitted_any = False
+        for chunk in stream_fn(model=self.model, contents=prompt):
+            delta = getattr(chunk, "text", None) or ""
+            if delta:
+                clean = tag_filter.feed(delta)
+                if clean:
+                    emitted_any = True
+                    if on_chunk:
+                        on_chunk(clean)
+                    yield clean
+        trailing = tag_filter.flush()
+        if trailing:
+            emitted_any = True
+            if on_chunk:
+                on_chunk(trailing)
+            yield trailing
+        if not emitted_any:
+            raise ValueError("Gemini stream returned no text")
 
     def chat_with_tools(self, prompt: str, tools: list, executor, timeout: float = None) -> tuple[str, list[str]]:
         """Send a prompt with tools available, run any tools the model

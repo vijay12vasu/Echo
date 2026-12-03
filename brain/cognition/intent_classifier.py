@@ -89,41 +89,52 @@ class IntentClassifier:
         if normalized in self._GREETINGS:
             return IntentAssessment(Intent.GREETING, 1.0, emotion)
 
-        if re.search(r"\b(?:i meant conversation, not a task|i wanted a conversation, not a task)\b", normalized):
+        # Strip a leading greeting vocative (e.g. "Hey Echo, who are you?")
+        # so mixed greeting + question/action messages are not treated as greetings.
+        vocative_match = re.match(
+            r"^(?:hey|hi|hello)(?:\s+echo)?(?:\s*[,:-]+\s*|\s+)(.+)$",
+            normalized,
+        )
+        effective = vocative_match.group(1).strip() if vocative_match else normalized
+
+        if re.search(r"\b(?:i meant conversation, not a task|i wanted a conversation, not a task)\b", effective):
             return IntentAssessment(Intent.CLARIFICATION, 0.98, emotion)
-        if re.search(r"\b(?:that's not what i meant|that is not what i meant|i meant something else)\b", normalized):
+        if re.search(r"\b(?:that's not what i meant|that is not what i meant|i meant something else)\b", effective):
             return IntentAssessment(Intent.CLARIFICATION, 0.9, emotion)
 
         if emotion != "neutral":
             return IntentAssessment(Intent.EMOTIONAL_EXPRESSION, 0.92, emotion)
 
-        if normalized in self._ADVICE or re.match(r"^(?:tell me|suggest|recommend)\s+(?:something|a|an)\b", normalized):
+        if effective in self._ADVICE or re.match(r"^(?:tell me|suggest|recommend)\s+(?:something|a|an)\b", effective):
             return IntentAssessment(Intent.REQUEST_FOR_ADVICE, 0.88, emotion)
 
-        if re.match(r"^(?:what is|what's|who is|who's|where is|when is|why is|how does|how do|define|explain)\b", normalized):
-            if normalized.startswith(("where is", "where's")) and re.search(
+        if re.match(r"^(?:what is|what's|who is|who's|who are|what are|where is|when is|why is|how does|how do|define|explain)\b", effective):
+            if effective.startswith(("where is", "where's")) and re.search(
                 r"\b(?:it|that|this|the\s+(?:\w+\s+)?(?:file|folder|document|task))\b",
-                normalized,
+                effective,
             ):
                 return IntentAssessment(Intent.TASK_CONTINUATION, 0.82, emotion)
             return IntentAssessment(Intent.GENERAL_QUESTION, 0.88, emotion)
 
-        if re.match(r"^(?:delete|remove|rename|move|copy)\s+(?:it|that|this|the file|the folder)\b", normalized):
+        if re.match(r"^(?:delete|remove|rename|move|copy)\s+(?:it|that|this|the file|the folder)\b", effective):
             return IntentAssessment(Intent.TASK_CONTINUATION, 0.88, emotion, referent_available=True)
-        if re.match(r"^(?:open|show)\s+(?:it|that|this|the file)\b", normalized):
+        if re.match(r"^(?:open|show)\s+(?:it|that|this|the file)\b", effective):
             if recent_file_count > 1:
                 return IntentAssessment(Intent.CLARIFICATION, 0.93, emotion, reason="ambiguous recent file results")
             if has_recent_file_result:
                 return IntentAssessment(Intent.TASK_CONTINUATION, 0.9, emotion, referent_available=True)
             return IntentAssessment(Intent.CLARIFICATION, 0.75, emotion, reason="no unambiguous recent file result")
-        if any(normalized == phrase or normalized.startswith(phrase + " ") for phrase in self._CONTINUATIONS):
+        if any(effective == phrase or effective.startswith(phrase + " ") for phrase in self._CONTINUATIONS):
             return IntentAssessment(Intent.TASK_CONTINUATION, 0.86, emotion)
-        if active_task_count and re.fullmatch(r"(?:continue|resume|keep going)(?: with it| that task)?", normalized):
+        if active_task_count and re.fullmatch(r"(?:continue|resume|keep going)(?: with it| that task)?", effective):
             return IntentAssessment(Intent.TASK_CONTINUATION, 0.84, emotion)
 
-        first = normalized.split(" ", 1)[0]
-        if first in self._ACTION_VERBS or normalized.startswith(("please ", "could you ", "can you ")) and any(
-            re.search(rf"\b{verb}\b", normalized) for verb in self._ACTION_VERBS
+        if re.match(r"^(?:how much|how many|which)\b", effective):
+            return IntentAssessment(Intent.GENERAL_QUESTION, 0.84, emotion)
+
+        first = effective.split(" ", 1)[0]
+        if first in self._ACTION_VERBS or effective.startswith(("please ", "could you ", "can you ")) and any(
+            re.search(rf"\b{verb}\b", effective) for verb in self._ACTION_VERBS
         ):
             return IntentAssessment(Intent.REQUEST_FOR_ACTION, 0.85, emotion)
 

@@ -15,6 +15,48 @@ from brain.ai.groq import GroqModel
 from brain.ai.gemini import GeminiModel
 
 
+def _protected_windows_roots() -> tuple[str, ...]:
+    """Return normalized protected Windows system roots that Echo may never modify."""
+    candidates = [
+        r"C:\Windows",
+        r"C:\Program Files",
+        r"C:\Program Files (x86)",
+        r"C:\ProgramData",
+        os.environ.get("WINDIR", ""),
+        os.environ.get("SystemRoot", ""),
+        os.environ.get("ProgramFiles", ""),
+        os.environ.get("ProgramFiles(x86)", ""),
+        os.environ.get("ProgramData", ""),
+    ]
+    roots = []
+    seen = set()
+    for item in candidates:
+        if not item:
+            continue
+        norm = os.path.normcase(os.path.abspath(item)).rstrip("\\/")
+        if norm and norm not in seen:
+            seen.add(norm)
+            roots.append(norm)
+    return tuple(roots)
+
+
+def is_protected_system_path(path: str) -> bool:
+    """Return True when a resolved path points to or inside a protected OS directory."""
+    norm = os.path.normcase(os.path.abspath(path)).rstrip("\\/")
+    for root in _protected_windows_roots():
+        if norm == root or norm.startswith(root + os.sep):
+            return True
+    return False
+
+
+def validate_writable_target_path(path: str) -> str:
+    """Resolve a path and block writes/deletions inside protected OS directories."""
+    resolved = resolve_user_path(path)
+    if is_protected_system_path(resolved):
+        raise ValueError(f"Blocked: modifying or creating files inside protected OS directory '{resolved}' is not allowed.")
+    return resolved
+
+
 def resolve_user_path(path: str) -> str:
     """Resolve common Windows user-folder names without guessing paths."""
     if not path:
@@ -36,10 +78,12 @@ def resolve_user_path(path: str) -> str:
             return os.path.abspath(os.path.join(base, suffix))
     drive_path = re.match(r"^([a-z]):(?:[\\/](.*))?$", raw, re.IGNORECASE)
     if drive_path:
-        return drive_path.group(1).upper() + ":\\" + (drive_path.group(2) or "")
-    drive_alias = re.match(r"^([a-z])(?:\s+drive)?(?:\\(.*))?$", raw, re.IGNORECASE)
+        rest = (drive_path.group(2) or "").replace("/", "\\").lstrip("\\")
+        return drive_path.group(1).upper() + ":\\" + rest
+    drive_alias = re.match(r"^([a-z])(?:\s+drive)?(?:[\\/](.*))?$", raw, re.IGNORECASE)
     if drive_alias and ("drive" in raw.lower() or len(raw) == 1):
-        return drive_alias.group(1).upper() + ":\\" + (drive_alias.group(2) or "")
+        rest = (drive_alias.group(2) or "").replace("/", "\\").lstrip("\\")
+        return drive_alias.group(1).upper() + ":\\" + rest
     return os.path.abspath(raw)
 
 
@@ -204,8 +248,8 @@ def write_file(path: str, content: str, overwrite: bool = False) -> str:
 
 
 def _validated_write_path(path: str) -> str:
-    """Resolve a file path and require an existing, writable parent directory."""
-    resolved = resolve_user_path(path)
+    """Resolve a file path and require an existing, non-protected writable parent directory."""
+    resolved = validate_writable_target_path(path)
     if os.path.isdir(resolved):
         raise ValueError("The target path is a directory.")
     parent = os.path.dirname(resolved)
@@ -242,7 +286,7 @@ def create_new_file(path: str, content: str) -> str:
 def append_file(path: str, content: str) -> str:
     """Appends content to the end of a file."""
     try:
-        path = resolve_user_path(path)
+        path = validate_writable_target_path(path)
         old_size = os.path.getsize(path) if os.path.exists(path) else 0
         expected_size = old_size + len(content.encode('utf-8'))
         with open(path, 'a', encoding='utf-8') as f:
@@ -255,9 +299,12 @@ def append_file(path: str, content: str) -> str:
 
 
 def create_folder(path: str) -> str:
-    """Creates a new directory."""
+    """Creates a new directory on a safe local drive/folder while blocking protected OS paths."""
     try:
-        path = resolve_user_path(path)
+        path = validate_writable_target_path(path)
+        drive, _ = os.path.splitdrive(path)
+        if drive and os.name == "nt" and not os.path.isdir(drive + "\\"):
+            return f"Failed to create folder: Drive '{drive}\\' does not exist or is not accessible."
         os.makedirs(path, exist_ok=True)
         if not os.path.isdir(path):
             return f"Failed to verify created folder '{path}'."
@@ -402,7 +449,7 @@ def search_files(directory: str, query: str) -> str:
 def rename_file(old_path: str, new_path: str) -> str:
     """Renames a file or folder."""
     try:
-        old_path, new_path = resolve_user_path(old_path), resolve_user_path(new_path)
+        old_path, new_path = validate_writable_target_path(old_path), validate_writable_target_path(new_path)
         os.rename(old_path, new_path)
         if not os.path.exists(new_path):
             return f"Rename ran but verification failed for '{new_path}'."
@@ -414,7 +461,7 @@ def rename_file(old_path: str, new_path: str) -> str:
 def move_file(source: str, destination: str) -> str:
     """Moves a file or folder to a new location."""
     try:
-        source, destination = resolve_user_path(source), resolve_user_path(destination)
+        source, destination = validate_writable_target_path(source), validate_writable_target_path(destination)
         shutil.move(source, destination)
         if os.path.exists(source) or not os.path.exists(destination):
             return f"Move ran but verification failed for '{destination}'."
@@ -426,7 +473,7 @@ def move_file(source: str, destination: str) -> str:
 def copy_file(source: str, destination: str) -> str:
     """Copies a file to a new location."""
     try:
-        source, destination = resolve_user_path(source), resolve_user_path(destination)
+        source, destination = resolve_user_path(source), validate_writable_target_path(destination)
         if os.path.isdir(source):
             shutil.copytree(source, destination)
             effective_destination = destination
@@ -445,7 +492,7 @@ def copy_file(source: str, destination: str) -> str:
 def delete_file(path: str) -> str:
     """Deletes a file."""
     try:
-        path = resolve_user_path(path)
+        path = validate_writable_target_path(path)
         os.remove(path)
         if os.path.exists(path):
             return f"Delete ran but verification failed for '{path}'."
@@ -457,7 +504,7 @@ def delete_file(path: str) -> str:
 def delete_folder(path: str) -> str:
     """Deletes a folder and all its contents."""
     try:
-        path = resolve_user_path(path)
+        path = validate_writable_target_path(path)
         if not os.path.isdir(path):
             return f"Folder does not exist: '{path}'."
         shutil.rmtree(path)

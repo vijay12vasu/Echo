@@ -134,10 +134,9 @@ class BrainBridge(QObject):
         self._status_context.generation = None
 
     def publish_status(self, text):
-        """Queue worker status to Qt and retain successful provider identity."""
+        """Queue foreground worker status to Qt; ignore detached background threads."""
         generation = getattr(self._status_context, "generation", None)
         if generation is None:
-            self.status_signal.emit(text)
             return
         with self._retained_status_lock:
             self._retained_status_generation = generation
