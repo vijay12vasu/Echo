@@ -12,8 +12,8 @@ class VSCodeObserver:
 
         project = None
 
-        if "echoAI" in window.lower():
-            project = "EchoAI"
+        if "Echo" in window.lower():
+            project = "Echo"
 
         return {
             "editor": "VS Code",

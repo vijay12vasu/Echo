@@ -27,9 +27,9 @@ class GoalDetector:
 
         text = ""
 
-        text += context.get("current_window", "")
+        text += context.get("current_window", "") or ""
 
-        browser = context.get("browser", {})
+        browser = context.get("browser") or {}
 
         text += " "
 

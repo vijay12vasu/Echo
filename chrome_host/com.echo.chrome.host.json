@@ -1,0 +1,9 @@
+{
+  "name": "com.echo.chrome.host",
+  "description": "Echo Chrome Native Messaging Host",
+  "path": "D:\\PROJECTS###\\echo_structure\\echo\\chrome_host\\host.bat",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://angppalmaijbefalhikbcinoniplhome/"
+  ]
+}
