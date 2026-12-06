@@ -3,7 +3,7 @@ import io
 from google import genai
 from google.genai import types
 
-from config.settings import GEMINI_API_KEY
+from config.settings import GEMINI_API_KEY, GEMINI_MODEL
 from brain.ai.base_model import BaseModel, ThinkTagStreamFilter
 
 
@@ -43,8 +43,8 @@ class GeminiModel(BaseModel):
         "vision": True
     }
 
-    def __init__(self, model="gemini-2.5-flash"):
-        self.model = model
+    def __init__(self, model=None):
+        self.model = model or GEMINI_MODEL or "gemini-3.5-flash-lite"
         self.client = None
         if GEMINI_API_KEY:
             self.client = genai.Client(
@@ -110,19 +110,23 @@ class GeminiModel(BaseModel):
 
         raise ValueError(f"Gemini returned no text (finish_reason: {reason})")
 
+    def _client_for_timeout(self, timeout: float = None):
+        if timeout is None:
+            return self.client
+        timeout_ms = max(10_000, int(float(timeout) * 1000))
+        return genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options=types.HttpOptions(
+                timeout=timeout_ms,
+                retry_options=types.HttpRetryOptions(http_status_codes=[]),
+            ),
+        )
+
     def generate(self, prompt: str, timeout: float = None) -> str:
         if not self.client:
             raise ValueError("GEMINI_API_KEY is not set.")
 
-        client = self.client
-        if timeout is not None:
-            client = genai.Client(
-                api_key=GEMINI_API_KEY,
-                http_options=types.HttpOptions(
-                    timeout=int(timeout * 1000),
-                    retry_options=types.HttpRetryOptions(http_status_codes=[])
-                )
-            )
+        client = self._client_for_timeout(timeout)
 
         response = client.models.generate_content(
             model=self.model,
@@ -130,50 +134,6 @@ class GeminiModel(BaseModel):
         )
 
         return self._extract_text(response)
-
-    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None):
-        """Stream incremental text chunks from Gemini while filtering think tags."""
-        if not self.client:
-            raise ValueError("GEMINI_API_KEY is not set.")
-
-        client = self.client
-        if timeout is not None:
-            client = genai.Client(
-                api_key=GEMINI_API_KEY,
-                http_options=types.HttpOptions(
-                    timeout=int(timeout * 1000),
-                    retry_options=types.HttpRetryOptions(http_status_codes=[]),
-                ),
-            )
-
-        tag_filter = ThinkTagStreamFilter()
-        stream_fn = getattr(client.models, "generate_content_stream", None)
-        if not callable(stream_fn):
-            text = self.generate(prompt, timeout=timeout)
-            if text:
-                if on_chunk:
-                    on_chunk(text)
-                yield text
-            return
-
-        emitted_any = False
-        for chunk in stream_fn(model=self.model, contents=prompt):
-            delta = getattr(chunk, "text", None) or ""
-            if delta:
-                clean = tag_filter.feed(delta)
-                if clean:
-                    emitted_any = True
-                    if on_chunk:
-                        on_chunk(clean)
-                    yield clean
-        trailing = tag_filter.flush()
-        if trailing:
-            emitted_any = True
-            if on_chunk:
-                on_chunk(trailing)
-            yield trailing
-        if not emitted_any:
-            raise ValueError("Gemini stream returned no text")
 
     def describe_image(self, image, prompt: str) -> str:
         """Sends a PIL Image alongside a text prompt and returns
@@ -219,15 +179,7 @@ class GeminiModel(BaseModel):
         if not self.client:
             raise ValueError("GEMINI_API_KEY is not set.")
 
-        client = self.client
-        if timeout is not None:
-            client = genai.Client(
-                api_key=GEMINI_API_KEY,
-                http_options=types.HttpOptions(
-                    timeout=int(timeout * 1000),
-                    retry_options=types.HttpRetryOptions(http_status_codes=[]),
-                ),
-            )
+        client = self._client_for_timeout(timeout)
 
         tag_filter = ThinkTagStreamFilter()
         stream_fn = getattr(client.models, "generate_content_stream", None)
@@ -290,15 +242,7 @@ class GeminiModel(BaseModel):
             types.Content(role="user", parts=[types.Part(text=prompt)])
         ]
 
-        client = self.client
-        if timeout is not None:
-            client = genai.Client(
-                api_key=GEMINI_API_KEY,
-                http_options=types.HttpOptions(
-                    timeout=int(timeout * 1000),
-                    retry_options=types.HttpRetryOptions(http_status_codes=[])
-                )
-            )
+        client = self._client_for_timeout(timeout)
 
         response = client.models.generate_content(
             model=self.model,

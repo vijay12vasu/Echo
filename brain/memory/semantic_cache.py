@@ -86,6 +86,13 @@ class SemanticCache:
         if any(phrase in q for phrase in dynamic_phrases):
             return False
 
+        # Pronoun/elliptical follow-ups and temporal recall depend on conversation thread context.
+        if re.search(
+            r"\b(?:it|that|this|they|them|those|these|earlier|yesterday|last\s+time|previously|talking\s+about|discussing|discussed)\b",
+            q,
+        ) or re.match(r"^(?:what\s+about|how\s+about|why|tell\s+me\s+more|continue)\b", q.strip()):
+            return False
+
         # Unsafe keywords implying dynamic actions or fresh state
         unsafe_keywords = {
             "open", "close", "launch", "start", "stop", "kill",

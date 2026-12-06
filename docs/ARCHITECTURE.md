@@ -23,14 +23,14 @@ echo/
 │   │   ├── base_model.py       # Shared OpenAI SSE streamer & <think> tag filter
 │   │   ├── local_llm.py        # Local llama-server.exe lifecycle manager & ARM64 tuning
 │   │   ├── ollama.py           # Local Ollama client wrapper
-│   │   └── groq/gemini/grok/nvidia.py  # Optional cloud provider adapters
+│   │   └── groq/cerebras/gemini.py    # Optional cloud provider adapters
 │   ├── agent/                  # Bounded multi-step task orchestrator & failure forensics
 │   ├── cognition/              # IntentClassifier, ExecutiveGate, ContextAnalyzer, ProfileExtractor, PersonalityEngine
 │   ├── memory/                 # ProfileMemory, ConversationMemory, KnowledgeBase (FTS5), SemanticCache, Task/Event/Identity stores
 │   ├── presence/               # PresenceEventBus, proactive policy, UI specs
 │   └── chrome/                 # Named Pipe IPC server & native browser action bridge
 ├── execution/                  # Windows hardware/OS controls, file ops, terminal, documents, lifecycle
-├── interfaces/                 # PySide6 ChatWindow, ChatComposer, tray/hotkey controller, SAPI voice, toasts
+├── interfaces/                 # PySide6 ChatWindow, ChatComposer, tray/hotkey controller, toasts
 ├── chrome_host/                # Chrome Native Messaging host executable manifest & bridge
 └── tests/                      # Unit, integration, and regression test suites
 ```
@@ -57,7 +57,7 @@ echo/
 - **Network Sampling & Recovery**: A daemon monitor (`_network_monitor_loop`) samples connectivity without blocking the Qt thread. On `offline -> online` transitions, `_recover_online_providers()` clears transient `UNAVAILABLE` / `DEGRADED` / `OFFLINE` cooldowns on configured cloud providers (preserving `AUTH_ERROR` and `RATE_LIMITED` holds).
 - **Provider Selection (`AIRouter._get_provider_chain`)**:
   - **Local-only / Offline** (`force_local_mode=True`, `online_provider_available=False`, or `=== ATTACHMENTS ===` present): Routes strictly within `_LOCAL_ONLY_PROVIDERS` (`local_qwen`, `ollama`, `phi4_mini`), preferring warm `local_qwen`.
-  - **Online**: Prefers ready configured cloud providers (`groq` > `grok` > `gemini` > `nvidia`) for speed and reasoning, falling back seamlessly to `local_qwen` / `ollama`.
+  - **Online**: Prefers ready configured cloud providers (`groq` > `cerebras` > `gemini` for fast chat; `gemini` > `cerebras` > `groq` for reasoning/coding), falling back seamlessly to `local_qwen` / `ollama`.
 - **Streaming**: Local and cloud providers expose `generate_stream(..., on_chunk=...)` guarded by `ThinkTagStreamFilter`; `ChatWindow.receive_chunk` updates bubbles incrementally with monotonic height growth and locked horizontal alignment.
 
 ---

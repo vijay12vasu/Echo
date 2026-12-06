@@ -4,6 +4,19 @@ All notable changes to Echo are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-06
+
+### Added
+- **Human-Brain Memory Engine (`brain/memory/knowledge_base.py`, `brain/memory/profile_memory.py`, `brain/memory/conversation_memory.py`)**: Added additive `memory_metadata` SQLite table in `database/knowledge.db`, automatic `compute_memory_importance()` scoring, `compute_memory_strength()` Ebbinghaus retention decay (`stability_days` + retrieval reinforcement increments), `recent_summaries()`, `recent_substantive_exchanges()`, safe `prune_faded_memories()` (pruning only old unpinned, unreinforced low-importance chatter), and `ProfileMemory.touch_preferences()` reinforcement.
+- **Chat Continuity & Topic Tracking (`brain/brain.py`, `brain/cognition/conversation_state.py`)**: Added synchronous substantive topic extraction protected against ephemeral deterministic math/volume turns, pronoun/follow-up search expansion (`_expand_memory_search_query()`), active conversation thread injection, temporal recall surfacing recent summaries and substantive exchanges, adaptive offline/online history windows, 24-hour cross-session carryover, and session rollover summarization (`summarizer.summarize_session_async()`).
+- **Cerebras Provider (`brain/ai/cerebras.py`) & Regression Suite (`tests/regression/test_v1_1_human_memory.py`)**: Added stdlib `CerebrasModel` supporting chat, SSE streaming (`ThinkTagStreamFilter`), tool calling, and `reasoning_effort` tuning alongside comprehensive `v1.1.0` regression tests.
+
+### Changed & Fixed
+- **Groq / Cerebras / Gemini Cloud Stack & Startup Recovery (`config/settings.py`, `brain/ai/router.py`, `brain/ai/groq.py`, `brain/ai/gemini.py`, `brain/ai/health.py`, `brain/ai/local_llm.py`, `.env.example`)**: Tailored active online routing to **Groq** (`openai/gpt-oss-120b`), **Cerebras** (`gpt-oss-120b`), and **Gemini** (`gemini-3.5-flash-lite`), added first-turn startup network detection (`_ensure_network_sampled()`), moved HTTP `402` (`payment_required`) / `404` (`model_not_found`) into 15-minute `AUTH_ERROR` cooldowns, clamped Gemini deadlines (`>= 10_000ms`), added `LocalInferenceManager` startup retry on port-release races, and preserved strict local-only `=== ATTACHMENTS ===` isolation.
+- **100% Silent Text-Only UI & Max-2-Bubble Rule (`interfaces/qt_chat.py`, `interfaces/qt_composer.py`, `interfaces/notifications.py`)**: Removed all microphone UI and SAPI speech modules (`interfaces/voice_input.py`), silenced Windows toast notifications (`ToastAudio(silent=True)`), enforced immediate pruning on user submit (max `1` bubble while thinking, `2` with reply), and added a 60s open-window idle reset timer.
+- **v1.0.1 Audit Fixes (`main.py`, `brain/memory/conversation_memory.py`, `execution/documents.py`)**: Replaced hardcoded startup log path with root-relative `_ROOT_DIR`, preserved 50-turn history in `annotate_latest_selection()`, and allowed safe non-system data-drive (`D:\`) reads while blocking UNC, traversal, protected OS directories, and `.env`/credential paths.
+- **Automated Test Verification**: Verified full suite at **664 passed, 4 skipped** (`tests/unit`, `tests/integration`, `tests/regression`).
+
 ## [1.0.1] - 2026-12-03
 
 ### Added

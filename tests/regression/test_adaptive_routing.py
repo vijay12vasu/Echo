@@ -102,7 +102,7 @@ def test_local_mode_excludes_cloud():
     names = [n for n, _ in chain]
 
     assert "groq" not in names
-    assert "nvidia" not in names
+    assert "cerebras" not in names
     assert "gemini" not in names
 
 
@@ -113,7 +113,7 @@ def test_offline_mode_excludes_cloud():
     names = [n for n, _ in chain]
 
     assert "groq" not in names
-    assert "nvidia" not in names
+    assert "cerebras" not in names
     assert "gemini" not in names
 
 
@@ -124,6 +124,10 @@ def test_offline_mode_excludes_cloud():
 def test_normal_mode_prefers_cloud():
     router = AIRouter(MagicMock())
     router.force_local_mode = False
+    router.online_provider_available = True
+    router.providers["groq"].client = MagicMock()
+    router.providers["gemini"].client = MagicMock()
+    router.providers["cerebras"].api_key = "test-cerebras-key"
 
     # Ensure all providers are healthy
     for name in router.health.providers:
@@ -132,8 +136,9 @@ def test_normal_mode_prefers_cloud():
     chain = router._get_provider_chain("SIMPLE_CHAT", requires_tools=False)
     names = [n for n, _ in chain]
 
-    cloud = [n for n in names if n in ("groq", "nvidia", "gemini")]
+    cloud = [n for n in names if n in ("groq", "cerebras", "gemini")]
     local = [n for n in names if n in ("local_qwen", "ollama")]
+    assert names[:3] == ["groq", "cerebras", "gemini"]
 
     if cloud and local:
         last_cloud_idx = max(names.index(n) for n in cloud)
@@ -144,6 +149,10 @@ def test_normal_mode_prefers_cloud():
 def test_reasoning_prefers_cloud_even_more():
     router = AIRouter(MagicMock())
     router.force_local_mode = False
+    router.online_provider_available = True
+    router.providers["groq"].client = MagicMock()
+    router.providers["gemini"].client = MagicMock()
+    router.providers["cerebras"].api_key = "test-cerebras-key"
 
     for name in router.health.providers:
         router.health.get_health(name).state = HealthState.HEALTHY
@@ -151,13 +160,12 @@ def test_reasoning_prefers_cloud_even_more():
     chain = router._get_provider_chain("REASONING", requires_tools=False)
     names = [n for n, _ in chain]
 
-    # For REASONING, strong local models lead offline-first with cloud fallbacks ahead of phi4_mini
     if names:
-        assert names[0] in ("local_qwen", "ollama", "groq", "grok", "nvidia", "gemini"), (
+        assert names[0] in ("local_qwen", "ollama", "groq", "cerebras", "gemini"), (
             f"REASONING should start with strong local or cloud: {names}"
         )
-        cloud_fallbacks = [n for n in names if n in ("groq", "grok", "nvidia", "gemini")]
-        assert cloud_fallbacks, f"Expected healthy cloud fallbacks in REASONING chain: {names}"
+        cloud_fallbacks = [n for n in names if n in ("groq", "cerebras", "gemini")]
+        assert cloud_fallbacks == ["gemini", "cerebras", "groq"]
 
 
 # ============================================================

@@ -98,6 +98,8 @@ class ProfileMemory:
                 "confidence": max(confidence, float(old.get("confidence", 0)) if old and old.get("source") == source else 0),
                 "updated_at": now.isoformat(),
                 "expires_at": (now + timedelta(days=self.PREFERENCE_TTL_DAYS)).isoformat(),
+                "reinforcement_count": (int(old.get("reinforcement_count", 0) or 0) + 1) if old else 0,
+                "last_accessed_at": now.isoformat(),
             }
             entries = [item for item in entries if item.get("key") != key]
             entries.append(updated)
@@ -120,6 +122,39 @@ class ProfileMemory:
     def preferences(self):
         with self._lock:
             return list(self._current_preferences(self._load_raw()))
+
+    def touch_preferences(self, keys):
+        """Reinforce accessed preferences, incrementing reinforcement_count and extending TTL."""
+        if isinstance(keys, str):
+            key_list = [keys]
+        else:
+            key_list = list(keys or [])
+        targets = {" ".join(str(k or "").strip().lower().split()) for k in key_list if str(k or "").strip()}
+        if not targets:
+            return 0
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        new_expiry = (now + timedelta(days=self.PREFERENCE_TTL_DAYS)).isoformat()
+        touched = 0
+        with self._lock:
+            data = self._load_raw()
+            entries = data.get(self._RESERVED, [])
+            if not isinstance(entries, list):
+                return 0
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                norm_key = " ".join(str(item.get("key") or "").strip().lower().split())
+                if norm_key in targets:
+                    item["reinforcement_count"] = int(item.get("reinforcement_count", 0) or 0) + 1
+                    item["last_accessed_at"] = now_iso
+                    item["expires_at"] = new_expiry
+                    touched += 1
+            if touched:
+                data[self._RESERVED] = entries[-self.MAX_PREFERENCES:]
+                with open(self.file, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=4)
+        return touched
 
     @classmethod
     def _current_preferences(cls, data):

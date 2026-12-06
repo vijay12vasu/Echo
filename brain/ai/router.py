@@ -19,12 +19,23 @@ from typing import Optional, Callable
 from brain.ai.ollama import OllamaModel
 from brain.ai.gemini import GeminiModel
 from brain.ai.groq import GroqModel
-from brain.ai.nvidia import NvidiaModel
-from brain.ai.grok import GrokModel
+from brain.ai.cerebras import CerebrasModel
 from brain.ai.local_llm import LocalLLMProvider
 from brain.ai.tools import CANONICAL_TOOL_SCHEMAS
 from brain.ai.health import ProviderHealthManager, HealthState
 from config.constants import AI_TIMING_LOG_FILE
+
+_CLOUD_PROVIDERS = ("groq", "cerebras", "gemini")
+_CLOUD_PROVIDER_SET = frozenset(_CLOUD_PROVIDERS)
+
+
+def _redact_api_keys(text: str) -> str:
+    from config.settings import GROQ_API_KEY, CEREBRAS_API_KEY, GEMINI_API_KEY
+    out = str(text or "")
+    for secret in (GROQ_API_KEY, CEREBRAS_API_KEY, GEMINI_API_KEY):
+        if secret:
+            out = out.replace(secret, "***")
+    return out
 
 _FAST_CONVERSATION_MESSAGES = frozenset({
     "hi", "hello", "hey", "yo", "hello echo", "hey echo", "hi echo",
@@ -465,15 +476,13 @@ class AIRouter:
         self.ollama = OllamaModel()
         self.gemini = GeminiModel()
         self.groq = GroqModel()
-        self.nvidia = NvidiaModel()
-        self.grok = GrokModel()
+        self.cerebras = CerebrasModel()
         self.local_qwen = LocalLLMProvider()
 
         self.providers = {
             "gemini": self.gemini,
-            "grok": self.grok,
             "groq": self.groq,
-            "nvidia": self.nvidia,
+            "cerebras": self.cerebras,
             "local_qwen": self.local_qwen,
         }
 
@@ -499,15 +508,13 @@ class AIRouter:
             self.health.register_provider(name, provider.CAPABILITIES)
 
         # Optional: check if API keys are set. We can mock this for now or check imported keys.
-        from config.settings import GROQ_API_KEY, NVIDIA_API_KEY, GEMINI_API_KEY, GROK_API_KEY, FORCE_LOCAL_MODE
+        from config.settings import GROQ_API_KEY, CEREBRAS_API_KEY, GEMINI_API_KEY, FORCE_LOCAL_MODE
         if not GROQ_API_KEY:
             self.health.get_health("groq").state = HealthState.UNAVAILABLE
-        if not NVIDIA_API_KEY:
-            self.health.get_health("nvidia").state = HealthState.UNAVAILABLE
+        if not CEREBRAS_API_KEY:
+            self.health.get_health("cerebras").state = HealthState.UNAVAILABLE
         if not GEMINI_API_KEY:
             self.health.get_health("gemini").state = HealthState.UNAVAILABLE
-        if not GROK_API_KEY:
-            self.health.get_health("grok").state = HealthState.UNAVAILABLE
 
         self.tool_executor = tool_executor
         self.orchestrator = None # Injected by Brain
@@ -524,6 +531,7 @@ class AIRouter:
         # optimistically until the first sample completes; local routes never
         # depend on this state.
         self.online_provider_available = None
+        self._network_probe_done = threading.Event()
 
         self._network_thread = threading.Thread(target=self._network_monitor_loop, daemon=True)
         self._network_thread.start()
@@ -531,6 +539,7 @@ class AIRouter:
         self._recovery_thread.start()
 
     def _network_monitor_loop(self):
+        probe_done = getattr(self, "_network_probe_done", None)
         while True:
             try:
                 self._sample_network_availability()
@@ -538,13 +547,49 @@ class AIRouter:
                 # A failed probe leaves the last known state intact; it never
                 # interrupts local inference or kills the monitor thread.
                 print(f"[Router] Network availability sample failed: {type(exc).__name__}")
+            finally:
+                if probe_done is not None:
+                    probe_done.set()
             time.sleep(3.0)
+
+    def _has_configured_cloud_providers(self) -> bool:
+        providers = getattr(self, "providers", None) or {}
+        for name, provider in providers.items():
+            if name not in _CLOUD_PROVIDER_SET or provider is None:
+                continue
+            has_creds = (
+                (hasattr(provider, "client") and getattr(provider, "client", None) is not None)
+                or bool(getattr(provider, "api_key", None))
+                or (not hasattr(provider, "client") and not hasattr(provider, "api_key"))
+            )
+            if has_creds:
+                return True
+        return False
+
+    def _ensure_network_sampled(self, wait_timeout: float = 0.4):
+        """Ensure initial connectivity state is resolved before the first turn routes."""
+        if "online_provider_available" not in getattr(self, "__dict__", {}):
+            return None
+        current = getattr(self, "online_provider_available", None)
+        if current is not None or getattr(self, "force_local_mode", False):
+            return current
+        if not self._has_configured_cloud_providers():
+            return None
+        probe_done = getattr(self, "_network_probe_done", None)
+        if probe_done is not None and not probe_done.is_set():
+            probe_done.wait(timeout=wait_timeout)
+        if getattr(self, "online_provider_available", None) is None:
+            try:
+                return self._sample_network_availability()
+            except Exception:
+                return getattr(self, "online_provider_available", None)
+        return getattr(self, "online_provider_available", None)
 
     def _sample_network_availability(self):
         previous = self.online_provider_available
         current = _has_internet()
         self.online_provider_available = current
-        if current and previous is False:
+        if current and previous is not True:
             self._recover_online_providers()
         if previous is not None and current != previous:
             try:
@@ -600,7 +645,7 @@ class AIRouter:
         if not providers or not health_mgr:
             return recovered
         for name, provider in providers.items():
-            if name not in ("groq", "grok", "gemini", "nvidia") or provider is None:
+            if name not in _CLOUD_PROVIDER_SET or provider is None:
                 continue
             has_client = hasattr(provider, "client") and getattr(provider, "client", None) is not None
             has_key = bool(getattr(provider, "api_key", None))
@@ -625,7 +670,7 @@ class AIRouter:
                     continue
 
                 is_configured_cloud = (
-                    name in ("groq", "grok", "gemini", "nvidia")
+                    name in _CLOUD_PROVIDER_SET
                     and (
                         (hasattr(provider, "client") and getattr(provider, "client", None) is not None)
                         or bool(getattr(provider, "api_key", None))
@@ -770,7 +815,7 @@ class AIRouter:
     def _route_label(name: str, provider) -> str:
         raw_model = str(getattr(provider, "model", "") or "")
         model = raw_model.lower()
-        if name in ("groq", "grok", "gemini", "nvidia"):
+        if name in _CLOUD_PROVIDER_SET:
             return f"Online • {name.capitalize()}"
         if name == "phi4_mini" or model.startswith("phi4-mini"):
             return "Local • Phi-4-mini"
@@ -1823,7 +1868,7 @@ class AIRouter:
             self.force_local_mode = False
             return "Switched back to automatic routing.", []
 
-        provider_match = re.match(r"^(?:use|switch to|try)\s+(groq|nvidia|gemini|grok|ollama|local_qwen|auto|local model|local ai)$", p_clean)
+        provider_match = re.match(r"^(?:use|switch to|try)\s+(groq|cerebras|gemini|ollama|local_qwen|auto|local model|local ai)$", p_clean)
         if provider_match:
             provider = provider_match.group(1).strip()
             if provider in ["local model", "local ai"]:
@@ -1862,7 +1907,7 @@ class AIRouter:
 
     def _is_cloud_provider_ready(self, name: str, provider) -> bool:
         """Return True when a cloud provider has credentials/client and healthy circuit state."""
-        if name not in ("groq", "grok", "gemini", "nvidia") or provider is None:
+        if name not in _CLOUD_PROVIDER_SET or provider is None:
             return False
         health = self.health.get_health(name)
         if health and not health.is_available():
@@ -1881,6 +1926,9 @@ class AIRouter:
             if not local_only or self.override_provider in _LOCAL_ONLY_PROVIDERS:
                 return [(self.override_provider, self.providers[self.override_provider])]
 
+        if not local_only and classification != "OFFLINE" and not self.force_local_mode:
+            self._ensure_network_sampled()
+
         is_offline = (
             local_only
             or classification == "OFFLINE"
@@ -1888,6 +1936,27 @@ class AIRouter:
             or getattr(self, "online_provider_available", None) is False
         )
         local_qwen = self._available_local_qwen()
+        if not is_offline:
+            now_ts = time.time()
+            for cname, cprovider in self.providers.items():
+                if cname not in _CLOUD_PROVIDER_SET or cprovider is None:
+                    continue
+                has_creds = (
+                    (hasattr(cprovider, "client") and getattr(cprovider, "client", None) is not None)
+                    or bool(getattr(cprovider, "api_key", None))
+                    or (not hasattr(cprovider, "client") and not hasattr(cprovider, "api_key"))
+                )
+                if not has_creds:
+                    continue
+                chealth = self.health.get_health(cname)
+                if chealth and not chealth.is_available() and chealth.cooldown_until > 0 and now_ts >= chealth.cooldown_until:
+                    try:
+                        if cprovider.is_healthy():
+                            chealth.state = HealthState.HEALTHY
+                            chealth.cooldown_until = 0.0
+                            chealth.consecutive_failures = 0
+                    except Exception:
+                        pass
         has_ready_cloud = any(
             self._is_cloud_provider_ready(n, p) for n, p in self.providers.items()
         )
@@ -1936,7 +2005,7 @@ class AIRouter:
         # Filter available providers
         available = []
         for name, provider in self.providers.items():
-            if name in ("groq", "grok", "gemini", "nvidia") and not self._is_cloud_provider_ready(name, provider):
+            if name in _CLOUD_PROVIDER_SET and not self._is_cloud_provider_ready(name, provider):
                 continue
             health = self.health.get_health(name)
             if health and not health.is_available():
@@ -1970,37 +2039,34 @@ class AIRouter:
             # In normal online mode, prefer the healthiest/fastest cloud provider.
             # Local providers are available as fallbacks but not prioritized.
 
-            # Base capability scores
+            # Base capability scores (Fast/Chat default: groq -> cerebras -> gemini -> local)
             if name == "groq":
-                capability_score += 200.0  # Fastest cloud provider
-            elif name == "grok":
-                capability_score += 190.0  # Grok API
+                capability_score += 210.0  # Fastest cloud provider
+            elif name == "cerebras":
+                capability_score += 200.0  # Cerebras ultra-fast inference
             elif name == "gemini":
-                capability_score += 180.0  # Strong all-around
-            elif name == "nvidia":
-                capability_score += 160.0  # Good cloud option
+                capability_score += 190.0  # Strong all-around
             elif name == "local_qwen":
                 capability_score += 80.0   # Local fallback
             elif name == "ollama":
                 capability_score += 70.0   # Local fallback
 
-            # Task-specific bonuses for complex tasks (cloud excels)
-            if classification in ("RESEARCH",):
+            # Complex/Reasoning/Coding/Research order: gemini -> cerebras -> groq -> local
+            if classification in ("RESEARCH", "REASONING", "CODING"):
                 if name == "gemini":
-                    capability_score += 300.0  # Gemini is best for research
-                elif name in ("groq", "nvidia", "grok"):
-                    capability_score += 200.0
-
-            if classification in ("REASONING", "CODING"):
-                if name in ("groq", "nvidia", "gemini", "grok"):
-                    capability_score += 250.0  # Cloud is much better at complex reasoning
+                    capability_score += 300.0
+                elif name == "cerebras":
+                    capability_score += 270.0
+                elif name == "groq":
+                    capability_score += 250.0
 
             if classification in ("SIMPLE_CHAT", "FAST_RESPONSE"):
-                # For simple tasks, speed is king
-                if name == "groq": capability_score += 50.0
-                elif name == "grok": capability_score += 45.0
-                elif name == "nvidia": capability_score += 30.0
-                elif name == "gemini": capability_score += 20.0
+                if name == "groq":
+                    capability_score += 50.0
+                elif name == "cerebras":
+                    capability_score += 40.0
+                elif name == "gemini":
+                    capability_score += 20.0
 
             # Historical reliability and latency
             if classification in health.stats:
@@ -2025,6 +2091,8 @@ class AIRouter:
         on_reset: Optional[Callable[[], None]] = None,
     ):
         private_attachments = _contains_private_attachments(prompt)
+        if not private_attachments and not self.force_local_mode:
+            self._ensure_network_sampled()
         internal_task = str(task or "").lower() in {"fast_response", "reason", "summarize", "memory", "internal"}
         if not private_attachments and not internal_task and requires_internet(prompt) and getattr(self, "online_provider_available", None) is False:
             self._notify("Offline • Internet required")
@@ -2063,8 +2131,6 @@ class AIRouter:
             if name in ("ollama", "phi4_mini"):
                 from config.settings import OLLAMA_TIMEOUT
                 effective_timeout = max(dynamic_timeout, OLLAMA_TIMEOUT)
-            elif name == "grok":
-                effective_timeout = max(dynamic_timeout, 10.0)
             print(f"[Router] Selected: {identity} | Health: {health.state.name} | Timeout: {effective_timeout:.1f}s")
             start = time.perf_counter()
             chunks_emitted = 0
@@ -2107,12 +2173,7 @@ class AIRouter:
                         on_reset()
                     except Exception:
                         pass
-                err_str = _provider_error_summary(name, e)
-                from config.settings import NVIDIA_API_KEY, GROK_API_KEY
-                if NVIDIA_API_KEY:
-                    err_str = err_str.replace(NVIDIA_API_KEY, "***")
-                if GROK_API_KEY:
-                    err_str = err_str.replace(GROK_API_KEY, "***")
+                err_str = _redact_api_keys(_provider_error_summary(name, e))
 
                 print(f"[Router] {name.upper()} failed: {err_str}")
                 self.health.record_failure(name, classification, err_str)
@@ -2154,6 +2215,8 @@ class AIRouter:
         on_reset: Optional[Callable[[], None]] = None,
     ):
         private_attachments = _contains_private_attachments(prompt)
+        if not private_attachments and not self.force_local_mode:
+            self._ensure_network_sampled()
         if not private_attachments and requires_internet(prompt) and getattr(self, "online_provider_available", None) is False:
             self._notify("Offline • Internet required")
             return "This request needs an internet connection, but this device is offline. I haven't searched or opened any online service.", []
@@ -2196,8 +2259,6 @@ class AIRouter:
             if name in ("ollama", "phi4_mini"):
                 from config.settings import OLLAMA_TIMEOUT
                 effective_timeout = max(dynamic_timeout, OLLAMA_TIMEOUT)
-            elif name == "grok":
-                effective_timeout = max(dynamic_timeout, 10.0)
             print(f"[Router] Selected: {identity} | Health: {health.state.name} | Timeout: {effective_timeout:.1f}s")
             start = time.perf_counter()
             chunks_emitted = 0
@@ -2209,7 +2270,7 @@ class AIRouter:
                     on_chunk(c)
 
             try:
-                if name in ("groq", "nvidia", "grok"):
+                if name in ("groq", "cerebras"):
                     # Only include schemas for tools that are present in the requested `tools` list
                     requested_names = {t.__name__ for t in tools}
                     current_tools = [s for s in CANONICAL_TOOL_SCHEMAS if s["function"]["name"] in requested_names]
@@ -2254,12 +2315,7 @@ class AIRouter:
                         on_reset()
                     except Exception:
                         pass
-                err_str = _provider_error_summary(name, e)
-                from config.settings import NVIDIA_API_KEY, GROK_API_KEY
-                if NVIDIA_API_KEY:
-                    err_str = err_str.replace(NVIDIA_API_KEY, "***")
-                if GROK_API_KEY:
-                    err_str = err_str.replace(GROK_API_KEY, "***")
+                err_str = _redact_api_keys(_provider_error_summary(name, e))
 
                 print(f"[Router] {name.upper()} failed: {err_str}")
                 self.health.record_failure(name, classification, err_str)

@@ -102,9 +102,17 @@ class ProviderHealth:
         multiplier = 2 ** (self.consecutive_failures - 1)
         scaled_cooldown = min(cooldown_seconds * multiplier, 900.0) # max 15 minutes
         
-        if "auth" in failure_type.lower() or "401" in failure_type or "403" in failure_type:
+        failure_lower = failure_type.lower()
+        if (
+            "auth" in failure_lower
+            or "401" in failure_type
+            or "403" in failure_type
+            or "402" in failure_type
+            or "payment_required" in failure_lower
+            or "model_not_found" in failure_lower
+        ):
             self.state = HealthState.AUTH_ERROR
-            self.cooldown_until = time.time() + 900 # Hard 15 min for auth
+            self.cooldown_until = time.time() + 900 # Hard 15 min hold for auth/billing/invalid-model errors
         elif "rate" in failure_type.lower() or "429" in failure_type:
             self.state = HealthState.RATE_LIMITED
             self.cooldown_until = time.time() + scaled_cooldown
@@ -147,7 +155,15 @@ class ProviderHealthManager:
             if "rate" in err_str or "429" in err_str:
                 failure_type = "rate_limit"
                 cooldown = 60.0 
-            elif "auth" in err_str or "key" in err_str or "401" in err_str or "403" in err_str:
+            elif (
+                "auth" in err_str
+                or "key" in err_str
+                or "401" in err_str
+                or "403" in err_str
+                or "402" in err_str
+                or "payment_required" in err_str
+                or "model_not_found" in err_str
+            ):
                 failure_type = "authentication_failure"
             elif "timeout" in err_str:
                 failure_type = "timeout"

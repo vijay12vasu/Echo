@@ -2,7 +2,7 @@ import os
 import threading
 import pygetwindow as gw
 from PIL import Image
-from windows_toasts import WindowsToaster, Toast, ToastDisplayImage, ToastImagePosition
+from windows_toasts import WindowsToaster, Toast, ToastAudio, ToastDisplayImage, ToastImagePosition
 import config.settings
 
 class NotificationManager:
@@ -50,6 +50,7 @@ class NotificationManager:
 
         try:
             toast = Toast()
+            toast.audio = ToastAudio(silent=True)
             
             # Simple native composition: title + message
             title = "✓ Echo"
@@ -72,6 +73,7 @@ class NotificationManager:
             return
         try:
             toast = Toast()
+            toast.audio = ToastAudio(silent=True)
             toast.text_fields = ["Echo", message[:180]]
             activation_payload = self._activation_payload(event_id, task_id, notification_type)
             # This callback stays in the already-running Echo process. Do not

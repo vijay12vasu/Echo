@@ -153,15 +153,26 @@ def test_echo_shutdown_terminates():
     mock_process.wait.assert_called_once()
 
 def test_existing_cloud_providers_still_work():
+    from brain.ai.health import HealthState
+
     router = AIRouter(None)
     assert "gemini" in router.providers
     assert "groq" in router.providers
-    assert "nvidia" in router.providers
+    assert "cerebras" in router.providers
     assert "local_qwen" in router.providers
 
+    router.force_local_mode = False
+    router.online_provider_available = True
+    router.providers["gemini"].client = MagicMock()
+    router.providers["groq"].client = MagicMock()
+    router.providers["cerebras"].api_key = "test-cerebras-key"
+    for cloud_name in ("gemini", "groq", "cerebras"):
+        router.health.get_health(cloud_name).state = HealthState.HEALTHY
+
     chain = router._get_provider_chain("SIMPLE_CHAT", requires_tools=False)
-    # The chain should include gemini, groq, nvidia, local_qwen
+    # The chain should include gemini, groq, cerebras, local_qwen
     provider_names = [p[0] for p in chain]
     assert "gemini" in provider_names
     assert "groq" in provider_names
+    assert "cerebras" in provider_names
     assert "local_qwen" in provider_names

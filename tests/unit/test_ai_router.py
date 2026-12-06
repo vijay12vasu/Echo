@@ -12,7 +12,7 @@ def mock_tool_executor():
 def router(mock_tool_executor):
     with patch("brain.ai.router.GeminiModel") as gemini_mock, \
          patch("brain.ai.router.GroqModel") as groq_mock, \
-         patch("brain.ai.router.NvidiaModel") as nvidia_mock, \
+         patch("brain.ai.router.CerebrasModel") as cerebras_mock, \
          patch("brain.ai.router.LocalLLMProvider") as local_mock, \
          patch("brain.ai.router.OllamaModel") as ollama_mock:
 
@@ -20,7 +20,7 @@ def router(mock_tool_executor):
         ollama_mock.return_value.is_offline = False
         gemini_mock.return_value.CAPABILITIES = {}
         groq_mock.return_value.CAPABILITIES = {}
-        nvidia_mock.return_value.CAPABILITIES = {}
+        cerebras_mock.return_value.CAPABILITIES = {}
         local_mock.return_value.CAPABILITIES = {}
         ollama_mock.return_value.CAPABILITIES = {}
 
@@ -28,7 +28,7 @@ def router(mock_tool_executor):
         with patch("brain.ai.router._has_internet", return_value=True):
             with patch("config.settings.GEMINI_API_KEY", "mock_key"):
                 with patch("config.settings.GROQ_API_KEY", "mock_key"):
-                    with patch("config.settings.NVIDIA_API_KEY", "mock_key"):
+                    with patch("config.settings.CEREBRAS_API_KEY", "mock_key"):
                         r = AIRouter(mock_tool_executor)
                         # Remove the recovery thread so it doesn't cause issues
                         r._recovery_thread = None

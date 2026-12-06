@@ -719,10 +719,9 @@ def test_online_providers_generate_stream_emits_chunks_and_filters_think_tags():
     from types import SimpleNamespace
     from unittest.mock import patch
 
+    from brain.ai.cerebras import CerebrasModel
     from brain.ai.gemini import GeminiModel
-    from brain.ai.grok import GrokModel
     from brain.ai.groq import GroqModel
-    from brain.ai.nvidia import NvidiaModel
 
     class FakeHttpResponse:
         def __init__(self, lines):
@@ -766,22 +765,21 @@ def test_online_providers_generate_stream_emits_chunks_and_filters_think_tags():
     assert groq_chunks == ["Fast ", "Groq"]
     assert groq_result == "Fast Groq"
 
-    # 3. Grok & NVIDIA OpenAI-compatible SSE streaming
+    # 3. Cerebras OpenAI-compatible SSE streaming
     sse_lines = [
         f"data: {json.dumps({'choices': [{'delta': {'content': '<think>plan</think>Hi '}}]})}\n".encode("utf-8"),
         f"data: {json.dumps({'choices': [{'delta': {'content': 'there'}}]})}\n".encode("utf-8"),
         b"data: [DONE]\n",
     ]
-    for cls, key in ((GrokModel, "xai-test"), (NvidiaModel, "nvapi-test")):
-        provider = cls.__new__(cls)
-        provider.model = "test-model"
-        provider.api_key = key
-        provider.url = "https://example.invalid/v1/chat/completions"
-        chunks = []
-        with patch("urllib.request.urlopen", return_value=FakeHttpResponse(sse_lines)):
-            res = "".join(provider.generate_stream("hi", on_chunk=chunks.append, timeout=5.0))
-        assert chunks == ["Hi ", "there"]
-        assert res == "Hi there"
+    provider = CerebrasModel.__new__(CerebrasModel)
+    provider.model = "qwen-3.8-27b"
+    provider.api_key = "csk-test"
+    provider.url = "https://example.invalid/v1/chat/completions"
+    chunks = []
+    with patch("urllib.request.urlopen", return_value=FakeHttpResponse(sse_lines)):
+        res = "".join(provider.generate_stream("hi", on_chunk=chunks.append, timeout=5.0))
+    assert chunks == ["Hi ", "there"]
+    assert res == "Hi there"
 
 
 def test_online_routing_prefers_ready_cloud_streams_and_falls_back_local():
@@ -813,8 +811,8 @@ def test_online_routing_prefers_ready_cloud_streams_and_falls_back_local():
     groq.generate_stream.side_effect = _groq_stream
     gemini = MagicMock(client=object(), model="gemini-2.5", CAPABILITIES={"chat": True, "tools": True, "offline": False})
     del gemini.generate_stream
-    unconfigured_grok = MagicMock(api_key="", CAPABILITIES={"chat": True, "tools": True, "offline": False})
-    del unconfigured_grok.client
+    unconfigured_cerebras = MagicMock(api_key="", CAPABILITIES={"chat": True, "tools": True, "offline": False})
+    del unconfigured_cerebras.client
     local_qwen = MagicMock(is_offline=False, model="qwen-local", CAPABILITIES={"chat": True, "tools": True, "offline": True})
     del local_qwen.generate_stream
     local_qwen.is_healthy.return_value = True
@@ -822,7 +820,7 @@ def test_online_routing_prefers_ready_cloud_streams_and_falls_back_local():
 
     router.providers = {
         "groq": groq,
-        "grok": unconfigured_grok,
+        "cerebras": unconfigured_cerebras,
         "gemini": gemini,
         "local_qwen": local_qwen,
         "ollama": router.ollama,
@@ -834,8 +832,8 @@ def test_online_routing_prefers_ready_cloud_streams_and_falls_back_local():
     # Online mode prefers ready cloud providers over local even for FAST_RESPONSE, LOCAL_FACT, REASONING, CODING
     for classification in ("FAST_RESPONSE", "SIMPLE_CHAT", "LOCAL_FACT", "REASONING", "CODING"):
         chain_names = [n for n, _ in router._get_provider_chain(classification, requires_tools=False)]
-        assert chain_names[0] == "groq", f"{classification} chose {chain_names}"
-        assert "grok" not in chain_names  # unconfigured cloud provider skipped
+        assert chain_names[0] in ("groq", "gemini"), f"{classification} chose {chain_names}"
+        assert "cerebras" not in chain_names  # unconfigured cloud provider skipped
         assert "local_qwen" in chain_names  # local fallback still in chain
 
     # Streaming via AIRouter.generate uses online provider stream incrementally
@@ -1017,18 +1015,15 @@ def test_online_provider_recovery_and_groq_qwen_model_label():
     router.phi4_mini = None
 
     groq = MagicMock(client=object(), model="qwen/qwen3.8-27b", CAPABILITIES={"chat": True, "tools": True, "offline": False})
-    gemini = MagicMock(client=object(), model="gemini-2.5-flash", CAPABILITIES={"chat": True, "tools": True, "offline": False})
-    nvidia = MagicMock(api_key="nv-test", model="nvidia/llama", CAPABILITIES={"chat": True, "tools": True, "offline": False})
-    unconfigured_grok = MagicMock(api_key="", CAPABILITIES={"chat": True, "tools": True, "offline": False})
-    del unconfigured_grok.client
+    cerebras = MagicMock(api_key="csk-test", model="qwen-3.8-27b", CAPABILITIES={"chat": True, "tools": True, "offline": False})
+    unconfigured_gemini = MagicMock(client=None, api_key="", model="gemini-2.5-flash", CAPABILITIES={"chat": True, "tools": True, "offline": False})
     local_qwen = MagicMock(is_offline=False, model="qwen3", CAPABILITIES={"chat": True, "tools": True, "offline": True})
     local_qwen.is_healthy.return_value = True
 
     router.providers = {
         "groq": groq,
-        "gemini": gemini,
-        "nvidia": nvidia,
-        "grok": unconfigured_grok,
+        "cerebras": cerebras,
+        "gemini": unconfigured_gemini,
         "local_qwen": local_qwen,
         "ollama": router.ollama,
     }
@@ -1037,14 +1032,13 @@ def test_online_provider_recovery_and_groq_qwen_model_label():
 
     # Cloud model names containing 'qwen' must still label as Online • <Provider>, not Local • Qwen
     assert router._used_route_label("groq", groq) == "Online • Groq"
+    assert router._used_route_label("cerebras", cerebras) == "Online • Cerebras"
 
     # Simulate prior offline connection/timeout cooldowns + an unconfigured provider + a real AUTH_ERROR
     router.health.get_health("groq").state = HealthState.UNAVAILABLE
     router.health.get_health("groq").cooldown_until = 9999999999.0
-    router.health.get_health("gemini").state = HealthState.DEGRADED
-    router.health.get_health("gemini").cooldown_until = 9999999999.0
-    router.health.get_health("nvidia").state = HealthState.AUTH_ERROR
-    router.health.get_health("grok").state = HealthState.UNAVAILABLE
+    router.health.get_health("cerebras").state = HealthState.AUTH_ERROR
+    router.health.get_health("gemini").state = HealthState.UNAVAILABLE
 
     # Transition offline -> online
     with patch("brain.ai.router._has_internet", return_value=True):
@@ -1052,14 +1046,12 @@ def test_online_provider_recovery_and_groq_qwen_model_label():
 
     assert router.health.get_health("groq").state == HealthState.HEALTHY
     assert router.health.get_health("groq").cooldown_until == 0.0
-    assert router.health.get_health("gemini").state == HealthState.HEALTHY
     # AUTH_ERROR and unconfigured providers are NOT auto-cleared
-    assert router.health.get_health("nvidia").state == HealthState.AUTH_ERROR
-    assert router.health.get_health("grok").state == HealthState.UNAVAILABLE
+    assert router.health.get_health("cerebras").state == HealthState.AUTH_ERROR
+    assert router.health.get_health("gemini").state == HealthState.UNAVAILABLE
 
     chain = [name for name, _ in router._get_provider_chain("SIMPLE_CHAT", requires_tools=False)]
     assert chain[0] == "groq"
-    assert chain[1] == "gemini"
     assert "local_qwen" in chain
 
 

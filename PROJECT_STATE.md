@@ -1,8 +1,8 @@
-# Echo — Project State (v1.0.1)
+# Echo — Project State (v1.1.0)
 
-_Last updated: 2026-12-03_
+_Last updated: 2026-12-06_
 
-## What Echo v1.0 Is
+## What Echo v1.1 Is
 
 Echo is an **offline-first, autonomous personal AI desktop companion for Windows 11** (targeted at Qualcomm Snapdragon X ARM64, 16 GB RAM, no discrete GPU). Local AI inference, local persistent memory, and local Windows tooling operate independently of internet connectivity; cloud AI providers act strictly as optional accelerators and fallbacks.
 
@@ -20,8 +20,8 @@ Echo is an **offline-first, autonomous personal AI desktop companion for Windows
 - **Local Foundation**:
   - `LocalLLMProvider` (`brain/ai/local_llm.py`): Local `llama_cpp/llama-server.exe` serving `models/qwen2.5-3b-instruct/qwen2.5-3b-instruct-q4_k_m.gguf` on `127.0.0.1:8085`.
   - `OllamaModel` (`brain/ai/ollama.py`): Local daemon on `127.0.0.1:11434` (`qwen3:8b`, `qwen3:4b`, `phi4-mini:latest`).
-- **Optional Cloud Providers**: `GroqModel` (`brain/ai/groq.py`), `GrokModel` (`brain/ai/grok.py`), `GeminiModel` (`brain/ai/gemini.py`), and `NvidiaModel` (`brain/ai/nvidia.py`).
-- **Missing-Key, Attachment Privacy & Offline Safety**: Missing cloud API keys degrade cleanly at startup without exceptions; `AIRouter` filters out cloud providers when offline (`_has_internet` background monitor) or in `force_local_mode`, enforces strict local-only routing for private `ChatComposer` attachments/screenshots (`_contains_private_attachments`), and blocks live-web queries offline without failing core local functionality.
+- **Optional Cloud Providers**: `GroqModel` (`brain/ai/groq.py`, `openai/gpt-oss-120b`), `CerebrasModel` (`brain/ai/cerebras.py`, `gpt-oss-120b`), and `GeminiModel` (`brain/ai/gemini.py`, `gemini-3.5-flash-lite`).
+- **Missing-Key, Attachment Privacy & Offline Safety**: Missing cloud API keys degrade cleanly at startup without exceptions; `AIRouter` probes connectivity cleanly on the first post-restart turn (`_ensure_network_sampled()`), enforces `AUTH_ERROR` cooldowns on billing/invalid-model (`402`/`404`) errors, filters out cloud providers when offline or in `force_local_mode`, keeps `=== ATTACHMENTS ===` strictly local-only, and blocks live-web queries offline without failing core local functionality.
 - **Retired Components**: Removed `colab.py`, `cloudflare.py`, `cerebras.py`, and their legacy tests/config constants from active routing and codebase.
 
 ### 3. Authoritative Tool Security & Windows Integration (`brain/ai/tool_executor.py`, `execution/`)
@@ -33,19 +33,27 @@ Echo is an **offline-first, autonomous personal AI desktop companion for Windows
 - **Unified `Memory` Facade (`brain/memory/memory.py`)**: Anchored to `DATABASE_DIR` via `config/constants.py`. Includes `ConversationMemory` (50-turn rolling history with secret redaction), `ProfileMemory` (bounded preferences with TTL), `EventMemory`, `ProjectMemory`, `TaskMemory`, `IdentityMemory`, SQLite FTS5 `KnowledgeBase` (`database/knowledge.db`), and `SemanticCache` (`database/semantic_cache.db`).
 - **Selective Context (`ContextAnalyzer`, `IntentClassifier`)**: Skips unrelated history/tasks on standalone greetings and independent general queries while preserving deep-retrieval expansion (`_needs_deep_retrieval`) and referent resolution for continuations.
 
-### 5. Desktop UI, Composer & Voice (`interfaces/`)
-- **PySide6 Controller (`interfaces/qt_app.py`)**: `EchoUIController`, queued `BrainBridge`, tray icon, `Ctrl+Shift+Space` global hotkey (`interfaces/hotkeys.py`), `StatusServer` (`127.0.0.1:8765`), `ITaskbarList3` progress bridge, and `PresenceEngine`.
-- **Chat & Floating Composer (`interfaces/qt_chat.py`, `interfaces/qt_composer.py`)**: Rounded dark composer (`"Talk to Echo..."`), expandable `+` menu (`Upload File...`, `Add Image...`, `Capture Screenshot`), removable `AttachmentChip` tray, drag-and-drop validation, and local text extraction (`.txt`, `.py`, `.md`, `.csv`, `.json`, `.docx`, `.pdf`).
-- **Offline Voice Dictation (`interfaces/voice_input.py`)**: Native Windows SAPI COM dictation (`VoiceInputManager`) in a background worker thread populating the composer for review prior to sending, with graceful device checks.
+### 5. Desktop UI & Silent Text-Only Composer (`interfaces/`)
+- **PySide6 Controller (`interfaces/qt_app.py`, `interfaces/notifications.py`)**: `EchoUIController`, queued `BrainBridge`, tray icon, `Ctrl+Shift+Space` global hotkey (`interfaces/hotkeys.py`), `StatusServer` (`127.0.0.1:8765`), `ITaskbarList3` progress bridge, `PresenceEngine`, and silent Windows toast notifications (`ToastAudio(silent=True)`).
+- **Silent Text-Only Chat & Floating Composer (`interfaces/qt_chat.py`, `interfaces/qt_composer.py`)**: Rounded dark composer (`"Talk to Echo..."`) with `+` attachment/screenshot menu (`Upload File...`, `Add Image...`, `Capture Screenshot`), removable `AttachmentChip` tray, drag-and-drop local extraction, max-2-bubble pruning (`1` while thinking, `2` with reply), 60s open-window idle reset timer, and zero mic/SAPI/TTS audio output.
 
 ---
 
-## Automated Verification Status (v1.0.1)
+## Automated Verification Status (v1.1.0)
 
 - **Full Suite Command**: `python -m pytest tests/unit tests/integration tests/regression -q --tb=short`
-- **Full Suite Run**: **646 passed, 4 skipped** in `327.92s` (`0:05:27`).
+- **Full Suite Run**: **664 passed, 4 skipped** (latest full pass across `tests/unit`, `tests/integration`, `tests/regression`).
   - The 4 skipped tests correspond to environment-gated features (Windows unprivileged symlink check, optional WinRT OCR package, etc.).
-- **Live & Regression Checks**: Verified live Windows 11 ARM64 `set_brightness`, `set_volume`, `set_mute` (restored to original values), and `get_echo_self_status` execution through `ToolExecutor`, alongside offline/online parity and regression tests in `tests/regression/test_offline_v1_live_bugs.py`.
+- **Live & Regression Checks**: Verified live Turn-1 online routing (`Online • Groq`), Ebbinghaus human-brain decay/reinforcement, chat continuity/pronoun expansion, silent text-only UI/notifications, local `llama-server.exe` cold-start recovery, and regression coverage in `tests/regression/test_v1_1_human_memory.py`.
+
+---
+
+## Echo v1.1.0 Highlights
+
+- **Human-Brain Memory Engine (`brain/memory/knowledge_base.py`, `brain/memory/profile_memory.py`)**: Added additive `memory_metadata` SQLite table with importance scoring, Ebbinghaus decay + recall reinforcement, `recent_summaries()`, `recent_substantive_exchanges()`, `prune_faded_memories()`, and `ProfileMemory.touch_preferences()`.
+- **ChatGPT-Style Continuity (`brain/brain.py`, `brain/cognition/conversation_state.py`)**: Added deterministic topic extraction guarded against trivial math/volume turns, pronoun/follow-up query expansion, substantive temporal recall, adaptive offline/online history windows, 24h cross-session carryover, and session rollover summarization.
+- **Groq / Cerebras / Gemini Routing & Cold-Start Resilience (`brain/ai/`)**: Registered `groq`, `cerebras`, `gemini`, added first-turn network sampling, `402`/`404` `AUTH_ERROR` cooldowns, Gemini `>= 10_000ms` deadline clamping, and `LocalInferenceManager` restart retry.
+- **Silent Text-Only Composer & v1.0.1 Audit Fixes (`interfaces/`, `main.py`, `execution/documents.py`)**: Removed `interfaces/voice_input.py` and mic UI, silenced notifications, enforced max 2 chat bubbles, fixed portable startup logging, preserved 50-turn history in `annotate_latest_selection()`, and permitted safe `D:\` document reads.
 
 ---
 
@@ -72,9 +80,7 @@ Echo is an **offline-first, autonomous personal AI desktop companion for Windows
 
 ---
 
-## Deferred v2 Roadmap (Out of Scope for v1.0)
+## Deferred v2 Roadmap
 
 - Forwarding pixel/image payloads from `ChatComposer` attachments directly to vision models (`GeminiModel.describe_image` or local vision models).
-- Voice output (TTS) and full-duplex voice conversation loops.
 - Extended browser DOM automation workflows and automatic periodic screen-observation triggers.
-- Confirming Windows autostart shortcut across a full cold shutdown/power-on cycle (Fast Startup check).

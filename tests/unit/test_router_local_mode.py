@@ -22,8 +22,8 @@ def test_force_local_mode_isolates_cloud():
     # Ensure cloud providers are healthy
     if "groq" in router.health.providers:
         router.health.get_health("groq").state = HealthState.HEALTHY
-    if "nvidia" in router.health.providers:
-        router.health.get_health("nvidia").state = HealthState.HEALTHY
+    if "cerebras" in router.health.providers:
+        router.health.get_health("cerebras").state = HealthState.HEALTHY
     if "gemini" in router.health.providers:
         router.health.get_health("gemini").state = HealthState.HEALTHY
 
@@ -31,7 +31,7 @@ def test_force_local_mode_isolates_cloud():
 
     names = [name for name, _ in chain]
     assert "groq" not in names
-    assert "nvidia" not in names
+    assert "cerebras" not in names
     assert "gemini" not in names
 
     # Only local models should be in the chain
@@ -72,14 +72,16 @@ def test_local_mode_total_failure():
 def test_normal_mode_preserves_routing():
     router = setup_router()
     router.force_local_mode = False
+    router.online_provider_available = True
 
-    if "nvidia" in router.health.providers:
-        router.health.get_health("nvidia").state = HealthState.HEALTHY
+    if "cerebras" in router.health.providers:
+        router.providers["cerebras"].api_key = "test-cerebras-key"
+        router.health.get_health("cerebras").state = HealthState.HEALTHY
 
     chain = router._get_provider_chain("SIMPLE_CHAT", False)
 
     names = [name for name, _ in chain]
-    assert "nvidia" in names # Cloud is available
+    assert "cerebras" in names  # Cloud is available
 
 def test_conversational_toggles():
     router = setup_router()
@@ -104,7 +106,7 @@ def test_health_penalties_in_normal_mode():
     names = [name for name, p in chain]
 
     # Cloud providers should be before local providers in NORMAL mode
-    cloud_providers = [n for n in names if n in ("groq", "nvidia", "gemini")]
+    cloud_providers = [n for n in names if n in ("groq", "cerebras", "gemini")]
     local_providers = [n for n in names if n in ("local_qwen", "ollama")]
 
     if cloud_providers and local_providers:

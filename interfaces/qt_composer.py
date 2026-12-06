@@ -10,8 +10,7 @@ Features:
 - Plus (+) interaction button with minimal expandable action menu
 - Attachment tray with compact removable chips (files, images, screenshots)
 - Safe local file validation and context extraction (zero silent cloud leaks)
-- Voice interaction button with real-time speech-to-text dictation and listening states
-- Responsive sizing and smooth state transitions
+- Text-only composer with send button state and responsive sizing
 """
 
 import os
@@ -25,8 +24,6 @@ from PySide6.QtWidgets import (
     QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QMenu, QFileDialog, QSizePolicy
 )
-
-from interfaces.voice_input import VoiceInputManager
 
 
 MAX_ATTACHMENT_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB
@@ -283,7 +280,6 @@ class ChatComposer(QFrame):
     - Plus (+) button with expandable interactions menu
     - Attachment tray with chips
     - Input text line
-    - Voice dictation button with genuine SAPI speech-to-text
     - Dynamic send button
     """
 
@@ -293,12 +289,6 @@ class ChatComposer(QFrame):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-
-        self.voice_manager = VoiceInputManager(self)
-        self.voice_manager.text_recognized.connect(self._on_voice_text)
-        self.voice_manager.state_changed.connect(self._on_voice_state)
-        self.voice_manager.error_occurred.connect(self._on_voice_error)
-
         self._init_ui()
 
     def _init_ui(self):
@@ -314,7 +304,7 @@ class ChatComposer(QFrame):
         self.tray.attachments_changed.connect(self._on_attachments_updated)
         main_layout.addWidget(self.tray)
 
-        # 2. Bottom Row: Plus Button, Text Input, Voice Button, Send Button
+        # 2. Bottom Row: Plus Button, Text Input, Send Button
         input_row = QHBoxLayout()
         input_row.setContentsMargins(0, 0, 0, 0)
         input_row.setSpacing(6)
@@ -363,15 +353,6 @@ class ChatComposer(QFrame):
         self.input_field.textChanged.connect(self._on_text_changed)
         self.input_field.returnPressed.connect(self.submit)
         input_row.addWidget(self.input_field)
-
-        # Voice Button (Speech-to-Text)
-        self.voice_btn = QPushButton("🎙")
-        self.voice_btn.setFixedSize(30, 30)
-        self.voice_btn.setCursor(Qt.PointingHandCursor)
-        self.voice_btn.setToolTip("Voice input (Speech-to-text)")
-        self._set_voice_button_idle()
-        self.voice_btn.clicked.connect(self._toggle_voice)
-        input_row.addWidget(self.voice_btn)
 
         # Send Button
         self.send_btn = QPushButton("↑")
@@ -438,42 +419,6 @@ class ChatComposer(QFrame):
                     color: #a1a1aa;
                 }
             """)
-
-    def _set_voice_button_idle(self):
-        self.voice_btn.setStyleSheet("""
-            QPushButton {
-                background: transparent;
-                color: #a1a1aa;
-                border: none;
-                border-radius: 15px;
-                font-size: 14px;
-            }
-            QPushButton:hover {
-                background-color: rgba(255, 255, 255, 0.09);
-                color: #ffffff;
-            }
-            QPushButton:pressed {
-                background-color: rgba(123, 92, 255, 0.25);
-                color: #c4b5fd;
-            }
-        """)
-        self.voice_btn.setToolTip("Voice input (Speech-to-text)")
-
-    def _set_voice_button_listening(self):
-        self.voice_btn.setStyleSheet("""
-            QPushButton {
-                background-color: rgba(239, 68, 68, 0.25);
-                color: #f87171;
-                border: 1px solid rgba(239, 68, 68, 0.5);
-                border-radius: 15px;
-                font-size: 14px;
-            }
-            QPushButton:hover {
-                background-color: rgba(239, 68, 68, 0.35);
-                color: #ffffff;
-            }
-        """)
-        self.voice_btn.setToolTip("Listening... Click to stop")
 
     def _on_text_changed(self, text: str):
         has_content = bool(text.strip()) or self.tray.has_attachments()
@@ -586,34 +531,6 @@ class ChatComposer(QFrame):
         except Exception as exc:
             self._notify_error(f"Screenshot capture failed: {exc}")
 
-    def _toggle_voice(self):
-        """Starts or stops offline speech recognition."""
-        self.voice_manager.toggle()
-
-    def _on_voice_state(self, is_listening: bool):
-        if is_listening:
-            self._set_voice_button_listening()
-            self.input_field.setPlaceholderText("Listening... (Speak now)")
-        else:
-            self._set_voice_button_idle()
-            self.input_field.setPlaceholderText("Talk to Echo...")
-
-    def _on_voice_text(self, text: str):
-        """Appends recognized speech into the input field for user review."""
-        current = self.input_field.text().strip()
-        if current:
-            new_text = f"{current} {text}"
-        else:
-            new_text = text
-        self.input_field.setText(new_text)
-        self.input_field.setFocus()
-        self._set_send_button_state(True)
-
-    def _on_voice_error(self, message: str):
-        self._set_voice_button_idle()
-        self.input_field.setPlaceholderText("Talk to Echo...")
-        self._notify_error(message)
-
     def _notify_error(self, message: str):
         original_placeholder = self.input_field.placeholderText()
         self.input_field.setPlaceholderText(f"Notice: {message}")
@@ -625,10 +542,6 @@ class ChatComposer(QFrame):
 
         if not text and not attachments:
             return
-
-        # If voice recording was in progress, stop it cleanly
-        if self.voice_manager.is_listening:
-            self.voice_manager.stop_listening()
 
         # Emit the message
         self.message_submitted.emit(text, attachments)

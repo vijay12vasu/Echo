@@ -109,6 +109,74 @@ class ConversationState:
     # Deterministic updates — main thread, <1ms
     # ------------------------------------------------------------------
 
+    _FOLLOWUP_PRONOUN_RE = re.compile(
+        r"\b(?:it|that|this|they|them|those|these|one)\b",
+        re.IGNORECASE,
+    )
+    _NON_TOPIC_RE = re.compile(
+        r"^(?:hi|hello|hey|thanks|thank\s+you|ok|okay|cool|great|nice|yes|no|sure|why|how|continue|go\s+on|tell\s+me\s+more)[!.? ]*$",
+        re.IGNORECASE,
+    )
+    _EPHEMERAL_OR_SYSTEM_TOPIC_RE = re.compile(
+        r"\b(?:volume|mute|unmute|brightness|battery|bluetooth|wi-?fi|ram|memory|cpu|gpu|"
+        r"storage|disk|drive|specs?|specifications?|process(?:es)?|time|date|weather|"
+        r"earlier|yesterday|last\s+time|previously|talking\s+about|discussing|discussed|"
+        r"who\s+created\s+you|who\s+are\s+you|my\s+(?:name|favorite))\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _extract_topic_phrase(cls, user_msg: str) -> str | None:
+        """Deterministically extract a substantive topic without overwriting on pronoun follow-ups."""
+        msg = " ".join(str(user_msg or "").strip().split())
+        if not msg or cls._NON_TOPIC_RE.match(msg):
+            return None
+
+        lower = msg.lower()
+        if re.search(r"\d", msg) and re.search(r"[+\-*/%^=]|\b(?:plus|minus|times|divided|multiplied)\b", lower):
+            return None
+        if cls._EPHEMERAL_OR_SYSTEM_TOPIC_RE.search(lower):
+            return None
+        if re.match(r"^(?:what\s+about|how\s+about|and\s+what\s+about|tell\s+me\s+more|why\b|can\s+you\s+elaborate)\b", lower):
+            return None
+        if len(msg.split()) <= 8 and cls._FOLLOWUP_PRONOUN_RE.search(lower):
+            return None
+
+        work_patterns = [
+            r"(?:i'?m|we'?re)\s+(?:working on|building|making|creating|fixing|debugging)\s+(?:a |the |an )?(.+?)(?:\.|,|\?|$)",
+            r"(?:working on|building|fixing)\s+(?:a |the |an )?(.+?)(?:\.|,|\?|$)",
+        ]
+        for pattern in work_patterns:
+            match = re.search(pattern, msg, re.IGNORECASE)
+            if match:
+                cand = match.group(1).strip(" ?!.,\"'")[:50]
+                if cand and cand.lower() not in {"it", "that", "this", "them"}:
+                    return cand
+
+        substantive_patterns = [
+            r"^(?:please\s+)?(?:explain|describe|summarize|discuss)\s+(?:how\s+)?(?:a\s+|an\s+|the\s+)?(.+?)(?:\s+works?|\s+in\s+\d+\s+.*|\?|\.|,|$)",
+            r"^(?:what\s+(?:is|are)|tell\s+me\s+about)\s+(?:a\s+|an\s+|the\s+)?(.+?)(?:\?|\.|,|$)",
+            r"^how\s+(?:does|do)\s+(?:a\s+|an\s+|the\s+)?(.+?)\s+work(?:\?|\.|,|$)",
+            r"^how\s+(?:do\s+i|to)\s+(?:use|install|configure|setup|set\s+up|run|deploy)\s+(?:a\s+|an\s+|the\s+)?(.+?)(?:\?|\.|,|$)",
+        ]
+        for pattern in substantive_patterns:
+            match = re.search(pattern, msg, re.IGNORECASE)
+            if match:
+                cand = re.sub(
+                    r"\s+(?:please|briefly|simply|in\s+detail|works?)$",
+                    "",
+                    match.group(1).strip(" ?!.,\"'"),
+                    flags=re.IGNORECASE,
+                ).strip()
+                if (
+                    cand
+                    and len(cand) >= 2
+                    and cand.lower() not in {"it", "that", "this", "they", "them", "something", "anything", "everything", "you", "echo"}
+                    and not cls._FOLLOWUP_PRONOUN_RE.search(cand)
+                ):
+                    return cand[:50]
+        return None
+
     def _apply_deterministic_updates(self, user_msg: str, echo_reply: str, active_project: str, timestamp: float):
         """Cheap, immediate, deterministic state updates to avoid LLM calls if possible."""
         self.state["last_interaction_time"] = timestamp
@@ -172,21 +240,13 @@ class ConversationState:
                         self.stats["deterministic_updates"] += 1
                 break
                 
-        # ── Topic detection ("I'm working on X") ─────────────────
-        topic_patterns = [
-            r"(?:i'?m|we'?re)\s+(?:working on|building|making|creating|fixing|debugging)\s+(?:a |the |an )?(.+?)(?:\.|,|$)",
-            r"(?:working on|building|fixing)\s+(?:a |the |an )?(.+?)(?:\.|,|$)",
-        ]
-        for pattern in topic_patterns:
-            match = re.search(pattern, msg_lower)
-            if match:
-                new_topic = match.group(1).strip()[:50]
-                if new_topic and new_topic != (self.state.get("current_topic") or "").lower():
-                    if self.state["current_topic"]:
-                        self.state["previous_topic"] = self.state["current_topic"]
-                    self.state["current_topic"] = new_topic
-                    self.stats["deterministic_updates"] += 1
-                break
+        # -- Topic detection (work phrases + substantive topics) --
+        new_topic = self._extract_topic_phrase(user_msg)
+        if new_topic and new_topic.lower() != (self.state.get("current_topic") or "").lower():
+            if self.state["current_topic"]:
+                self.state["previous_topic"] = self.state["current_topic"]
+            self.state["current_topic"] = new_topic
+            self.stats["deterministic_updates"] += 1
 
         # ── Task detection ("I need to fix X" / "trying to X") ────
         task_patterns = [
