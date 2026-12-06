@@ -16,7 +16,7 @@ def _router_with_local_models():
         mock_local_qwen.return_value.CAPABILITIES = {"chat": True, "tools": True, "offline": True}
         router = AIRouter(MagicMock())
     router.providers.pop("local_qwen", None)
-    for cloud_name in ("groq", "grok", "gemini", "nvidia"):
+    for cloud_name in ("groq", "cerebras", "gemini"):
         router.providers.pop(cloud_name, None)
 
     phi = MagicMock()

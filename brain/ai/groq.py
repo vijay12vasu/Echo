@@ -2,7 +2,7 @@ import json
 
 from groq import Groq
 
-from config.settings import GROQ_API_KEY
+from config.settings import GROQ_API_KEY, GROQ_MODEL
 from brain.ai.base_model import BaseModel, ThinkTagStreamFilter
 
 
@@ -34,8 +34,8 @@ class GroqModel(BaseModel):
     # the other.
     REQUEST_TIMEOUT_SECONDS = 5
 
-    def __init__(self, model="qwen/qwen3.8-27b"):
-        self.model = model
+    def __init__(self, model=None):
+        self.model = model or GROQ_MODEL or "llama-3.3-70b-versatile"
         self.client = Groq(api_key=GROQ_API_KEY, timeout=self.REQUEST_TIMEOUT_SECONDS) if GROQ_API_KEY else None
 
     def is_healthy(self) -> bool:

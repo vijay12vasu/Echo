@@ -5,7 +5,7 @@ Comprehensive test suite verifying the Offline-First Transformation of Echo:
 1. Offline startup and graceful degradation
 2. Local AI priority in offline mode
 3. Retired providers (Colab & Cloudflare) absent from active routing
-4. Grok provider integration and switching
+4. Cerebras provider integration and switching
 5. Online provider fallback to local inference
 6. Graceful internet disconnect and reconnect handling
 7. Tool authorization through ToolExecutor
@@ -19,7 +19,7 @@ from unittest.mock import Mock, MagicMock, patch
 
 from brain.ai.router import AIRouter
 from brain.ai.health import HealthState
-from brain.ai.grok import GrokModel
+from brain.ai.cerebras import CerebrasModel
 from brain.ai.base_model import BaseModel
 
 
@@ -38,8 +38,7 @@ def offline_router(mock_executor):
          patch("brain.ai.router.LocalLLMProvider") as mock_local_cls, \
          patch("brain.ai.router.GeminiModel") as mock_gemini_cls, \
          patch("brain.ai.router.GroqModel") as mock_groq_cls, \
-         patch("brain.ai.router.NvidiaModel") as mock_nvidia_cls, \
-         patch("brain.ai.router.GrokModel") as mock_grok_cls:
+         patch("brain.ai.router.CerebrasModel") as mock_cerebras_cls:
 
         mock_ollama = Mock(spec=BaseModel)
         mock_ollama.is_offline = False
@@ -62,18 +61,13 @@ def offline_router(mock_executor):
         mock_groq.CAPABILITIES = {"chat": True, "tools": True, "cloud": True}
         mock_groq_cls.return_value = mock_groq
 
-        mock_nvidia = Mock(spec=BaseModel)
-        mock_nvidia.CAPABILITIES = {"chat": True, "tools": True, "cloud": True}
-        mock_nvidia_cls.return_value = mock_nvidia
-
-        mock_grok = Mock(spec=BaseModel)
-        mock_grok.CAPABILITIES = {"chat": True, "tools": True, "cloud": True}
-        mock_grok_cls.return_value = mock_grok
+        mock_cerebras = Mock(spec=BaseModel)
+        mock_cerebras.CAPABILITIES = {"chat": True, "tools": True, "cloud": True}
+        mock_cerebras_cls.return_value = mock_cerebras
 
         with patch("config.settings.GROQ_API_KEY", "mock_key"), \
              patch("config.settings.GEMINI_API_KEY", "mock_key"), \
-             patch("config.settings.NVIDIA_API_KEY", "mock_key"), \
-             patch("config.settings.GROK_API_KEY", "mock_key"):
+             patch("config.settings.CEREBRAS_API_KEY", "mock_key"):
 
             router = AIRouter(mock_executor)
             router._recovery_thread = None
@@ -96,31 +90,31 @@ class TestRetiredProviders:
         assert "cloudflare" not in provider_names
 
 
-class TestGrokIntegration:
-    """Verify Grok API provider integration."""
+class TestCerebrasIntegration:
+    """Verify Cerebras API provider integration."""
 
-    def test_grok_in_providers(self, offline_router):
-        assert "grok" in offline_router.providers
-        assert isinstance(offline_router.providers["grok"], (GrokModel, Mock))
+    def test_cerebras_in_providers(self, offline_router):
+        assert "cerebras" in offline_router.providers
+        assert isinstance(offline_router.providers["cerebras"], (CerebrasModel, Mock))
 
-    def test_deterministic_switch_to_grok(self, offline_router):
-        result, _ = offline_router._deterministic_route("switch to grok")
-        assert "Grok" in result
-        assert offline_router.override_provider == "grok"
+    def test_deterministic_switch_to_cerebras(self, offline_router):
+        result, _ = offline_router._deterministic_route("switch to cerebras")
+        assert "Cerebras" in result
+        assert offline_router.override_provider == "cerebras"
 
-    def test_grok_model_chat_mock(self, mock_executor):
-        model = GrokModel()
+    def test_cerebras_model_chat_mock(self, mock_executor):
+        model = CerebrasModel()
         model.api_key = "test_key"
 
         mock_resp = {
             "choices": [{
-                "message": {"content": "Hello from Grok!"},
+                "message": {"content": "Hello from Cerebras!"},
                 "finish_reason": "stop"
             }]
         }
         with patch.object(model, "_post", return_value=mock_resp):
             reply = model.generate("Hello")
-            assert reply == "Hello from Grok!"
+            assert reply == "Hello from Cerebras!"
 
 
 class TestOfflineFirstBehavior:
@@ -241,10 +235,10 @@ class TestAttachmentPrivacyGuard:
     def _configure_online_router(router):
         router.online_provider_available = True
         router.force_local_mode = False
-        for name in ("groq", "grok", "gemini", "nvidia", "local_qwen", "ollama"):
+        for name in ("groq", "cerebras", "gemini", "local_qwen", "ollama"):
             if name in router.health.providers:
                 router.health.get_health(name).state = HealthState.HEALTHY
-        for cloud in ("groq", "grok", "gemini", "nvidia"):
+        for cloud in ("groq", "cerebras", "gemini"):
             router.providers[cloud].generate.side_effect = AssertionError(f"Cloud provider {cloud} must NOT be called")
             router.providers[cloud].chat_with_tools.side_effect = AssertionError(f"Cloud provider {cloud} must NOT be called")
         router.providers["local_qwen"].chat_with_tools = Mock(return_value=("Local summary", []))
@@ -279,7 +273,7 @@ class TestAttachmentPrivacyGuard:
         assert res3 == "Local summary"
         assert chunks == ["Local summary"]
 
-        for cloud in ("groq", "grok", "gemini", "nvidia"):
+        for cloud in ("groq", "cerebras", "gemini"):
             router.providers[cloud].generate.assert_not_called()
             router.providers[cloud].chat_with_tools.assert_not_called()
 
@@ -312,6 +306,6 @@ class TestAttachmentPrivacyGuard:
         empty_chain_reply, _ = router.generate_with_tools(screenshot_prompt, [])
         assert "local-only" in empty_chain_reply.lower()
 
-        for cloud in ("groq", "grok", "gemini", "nvidia"):
+        for cloud in ("groq", "cerebras", "gemini"):
             router.providers[cloud].generate.assert_not_called()
             router.providers[cloud].chat_with_tools.assert_not_called()

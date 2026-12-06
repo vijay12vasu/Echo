@@ -1,8 +1,11 @@
 import os
+import re
+import math
 import sqlite3
 import hashlib
 import time
 import threading
+from datetime import datetime
 from typing import List, Dict, Any
 
 import config.settings
@@ -11,6 +14,98 @@ from brain.memory.semantic_cache import compute_cosine_similarity
 
 IGNORED_DIRS = {".git", "__pycache__", "node_modules", "venv", ".venv", "database", "tests", ".pytest_cache"}
 IGNORED_EXTS = {".pyc", ".db", ".sqlite", ".db3", ".sqlite3", ".pyd", ".dll", ".so", ".exe", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+_HIGH_IMPORTANCE_RE = re.compile(
+    r"\b(?:remember\s+that|my\s+name\s+is|call\s+me|my\s+favorite|i\s+prefer|"
+    r"i\s+always|never\s+forget|don'?t\s+forget|actually,\s+|correction:?|important:?)\b",
+    re.IGNORECASE,
+)
+_MEDIUM_IMPORTANCE_RE = re.compile(
+    r"\b(?:decided|decision|plan(?:ning)?\s+to|working\s+on|building|fixing|"
+    r"debugging|bug|error|install(?:ing)?|configured?|issue|problem|because)\b",
+    re.IGNORECASE,
+)
+_TRIVIAL_MSG_RE = re.compile(
+    r"^(?:hi|hello|hey|yo|sup|thanks|thank\s+you|thx|ok|okay|k|cool|nice|great|bye|goodbye)[!.? ]*$",
+    re.IGNORECASE,
+)
+
+
+def _to_naive_local_dt(value) -> datetime | None:
+    """Convert an ISO string, epoch timestamp, or datetime to naive local datetime."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(float(value))
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt
+
+
+def compute_memory_importance(
+    user_msg: str = "",
+    ai_reply: str = "",
+    *,
+    intent: str | None = None,
+    memory_type: str = "history",
+    explicit_importance: float | None = None,
+) -> float:
+    """Score memory importance in [0.15, 1.0] from intent, content, and type."""
+    if explicit_importance is not None:
+        return round(max(0.15, min(1.0, float(explicit_importance))), 4)
+    if memory_type == "summary":
+        return 0.72
+
+    user_text = str(user_msg or "").strip()
+    intent_upper = str(intent or "").strip().upper()
+
+    if intent_upper in {"PREFERENCE", "REMEMBER", "CORRECTION"}:
+        score = 0.85
+    elif intent_upper in {"TASK", "EXECUTION", "GOAL", "DEBUG"}:
+        score = 0.65
+    elif intent_upper in {"GREETING"}:
+        score = 0.20
+    elif intent_upper in {"DETERMINISTIC"}:
+        score = 0.22
+    else:
+        score = 0.45
+
+    if _HIGH_IMPORTANCE_RE.search(user_text):
+        score = max(score, 0.85)
+    elif _MEDIUM_IMPORTANCE_RE.search(user_text):
+        score = max(score, 0.65)
+    elif _TRIVIAL_MSG_RE.match(user_text) and len(user_text) <= 25:
+        score = min(score, 0.20)
+
+    return round(max(0.15, min(1.0, score)), 4)
+
+
+def compute_memory_strength(
+    importance: float,
+    reinforcement_count: int,
+    days_since_access: float,
+    *,
+    pinned: bool = False,
+) -> float:
+    """Compute Ebbinghaus retention strength in [0.0, 1.0] with reinforcement."""
+    if pinned:
+        return 1.0
+    imp = max(0.15, min(1.0, float(importance if importance is not None else 0.45)))
+    reinf = max(0, int(reinforcement_count or 0))
+    days = max(0.0, float(days_since_access or 0.0))
+    stability_days = max(1.0, (2.0 + 10.0 * imp) * (1.0 + 0.65 * math.log1p(reinf)))
+    retention = math.exp(-days / stability_days)
+    return round(max(0.0, min(1.0, retention)), 6)
 
 class KnowledgeBase:
     def __init__(self, start_background=True):
@@ -86,6 +181,19 @@ class KnowledgeBase:
                     created_at REAL,
                     last_used_at REAL,
                     use_count INTEGER
+                )
+            ''')
+
+            # v1.1: Additive human-brain memory decay & reinforcement metadata
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS memory_metadata (
+                    ref_key TEXT PRIMARY KEY,
+                    memory_type TEXT NOT NULL,
+                    importance REAL NOT NULL DEFAULT 0.45,
+                    reinforcement_count INTEGER NOT NULL DEFAULT 0,
+                    last_accessed_at TEXT,
+                    created_at TEXT,
+                    pinned INTEGER NOT NULL DEFAULT 0
                 )
             ''')
             
@@ -248,48 +356,198 @@ class KnowledgeBase:
 
     # --- Phase A: Memory Foundation Methods ---
     
-    def add_conversation_exchange(self, session_id: str, project: str, user_msg: str, ai_reply: str, timestamp: str):
+    def _upsert_memory_metadata(
+        self,
+        cursor: sqlite3.Cursor,
+        ref_key: str,
+        memory_type: str,
+        importance: float,
+        timestamp: str,
+        pinned: bool = False,
+    ) -> None:
+        """Insert additive metadata row without disturbing existing records."""
+        cursor.execute(
+            '''
+            INSERT OR IGNORE INTO memory_metadata
+                (ref_key, memory_type, importance, reinforcement_count, last_accessed_at, created_at, pinned)
+            VALUES (?, ?, ?, 0, ?, ?, ?)
+            ''',
+            (ref_key, memory_type, float(importance), timestamp, timestamp, 1 if pinned else 0),
+        )
+
+    def add_conversation_exchange(
+        self,
+        session_id: str,
+        project: str,
+        user_msg: str,
+        ai_reply: str,
+        timestamp: str,
+        intent: str = None,
+        importance: float = None,
+        pinned: bool = None,
+    ):
         if not self.enabled:
             return
+        imp = compute_memory_importance(
+            user_msg,
+            ai_reply,
+            intent=intent,
+            memory_type="history",
+            explicit_importance=importance,
+        )
+        is_pinned = bool(pinned)
         try:
             with sqlite3.connect(self.db_path) as conn:
-                conn.execute('''
+                cursor = conn.cursor()
+                cursor.execute('''
                     INSERT INTO conversation_history (session_id, project, user_msg, ai_reply, timestamp)
                     VALUES (?, ?, ?, ?, ?)
                 ''', (session_id, project, user_msg, ai_reply, timestamp))
+                if cursor.lastrowid:
+                    self._upsert_memory_metadata(
+                        cursor,
+                        f"history:{cursor.lastrowid}",
+                        "history",
+                        imp,
+                        timestamp,
+                        pinned=is_pinned,
+                    )
                 conn.commit()
         except Exception:
             pass
 
-    def add_conversation_summary(self, session_id: str, project: str, summary_text: str, timestamp: str):
+    def add_conversation_summary(
+        self,
+        session_id: str,
+        project: str,
+        summary_text: str,
+        timestamp: str,
+        importance: float = None,
+        pinned: bool = None,
+    ):
         if not self.enabled:
             return
+        imp = compute_memory_importance(
+            "",
+            summary_text,
+            memory_type="summary",
+            explicit_importance=importance,
+        )
+        is_pinned = bool(pinned)
         try:
             with sqlite3.connect(self.db_path) as conn:
-                conn.execute('''
+                cursor = conn.cursor()
+                cursor.execute('''
                     INSERT INTO conversation_summaries (session_id, project, summary_text, timestamp)
                     VALUES (?, ?, ?, ?)
                 ''', (session_id, project, summary_text, timestamp))
+                if cursor.lastrowid:
+                    self._upsert_memory_metadata(
+                        cursor,
+                        f"summary:{cursor.lastrowid}",
+                        "summary",
+                        imp,
+                        timestamp,
+                        pinned=is_pinned,
+                    )
                 conn.commit()
         except Exception:
             pass
-            
-    def search_conversations(self, query: str, limit: int = 5, active_project: str = None) -> List[Dict[str, Any]]:
-        """
-        Retrieves relevant conversation exchanges and summaries using BM25 and cosine re-ranking.
-        """
-        if not self.enabled:
+
+    def recent_summaries(self, limit: int = 3) -> List[Dict[str, Any]]:
+        """Return recent compressed session summaries for temporal recall."""
+        if not self.enabled or limit <= 0:
             return []
-            
         try:
             with sqlite3.connect(self.db_path) as conn:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
-                
+                cursor.execute(
+                    '''
+                    SELECT rowid, session_id, project, summary_text, timestamp
+                    FROM conversation_summaries
+                    ORDER BY timestamp DESC, rowid DESC
+                    LIMIT ?
+                    ''',
+                    (int(limit),),
+                )
+                return [dict(r) for r in cursor.fetchall()]
+        except Exception:
+            return []
+
+    def recent_substantive_exchanges(
+        self,
+        limit: int = 3,
+        min_importance: float = 0.45,
+    ) -> List[Dict[str, Any]]:
+        """Return newest substantive conversation exchanges above min_importance."""
+        if not self.enabled or limit <= 0:
+            return []
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+                candidate_limit = max(20, int(limit) * 8)
+                cursor.execute(
+                    '''
+                    SELECT rowid, session_id, project, user_msg, ai_reply, timestamp
+                    FROM conversation_history
+                    ORDER BY timestamp DESC, rowid DESC
+                    LIMIT ?
+                    ''',
+                    (candidate_limit,),
+                )
+                candidates = [dict(r) for r in cursor.fetchall()]
+                if not candidates:
+                    return []
+                ref_keys = [f"history:{r['rowid']}" for r in candidates]
+                placeholders = ",".join("?" for _ in ref_keys)
+                cursor.execute(
+                    f"SELECT ref_key, importance FROM memory_metadata WHERE ref_key IN ({placeholders})",
+                    ref_keys,
+                )
+                imp_map = {row["ref_key"]: float(row["importance"]) for row in cursor.fetchall()}
+
+                results = []
+                for row in candidates:
+                    ref_key = f"history:{row['rowid']}"
+                    imp = imp_map.get(ref_key)
+                    if imp is None:
+                        imp = compute_memory_importance(row.get("user_msg", ""), row.get("ai_reply", ""), memory_type="history")
+                    if imp >= float(min_importance):
+                        row["importance"] = imp
+                        results.append(row)
+                        if len(results) >= limit:
+                            break
+                return results
+        except Exception:
+            return []
+
+    def search_conversations(
+        self,
+        query: str,
+        limit: int = 5,
+        active_project: str = None,
+        reinforce: bool = True,
+        min_strength: float = 0.12,
+        now_ts: Any = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Retrieves relevant conversation exchanges and summaries using BM25, cosine,
+        and Ebbinghaus human-brain retention decay with retrieval reinforcement.
+        """
+        if not self.enabled:
+            return []
+
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+
                 all_words = [w for w in query.replace('"', '').split() if w.isalnum()]
                 if not all_words:
                     return []
-                
+
                 stop_words = {
                     "what", "is", "are", "was", "were", "a", "an", "the", "my", "your", "our", "i", "you",
                     "he", "she", "it", "they", "we", "me", "do", "did", "does", "have", "has", "had",
@@ -300,41 +558,75 @@ class KnowledgeBase:
                 search_words = content_words if content_words else all_words
                 fts_query = " OR ".join(search_words)
                 candidate_limit = max(25, limit * 5)
-                # Search history
+
                 cursor.execute('''
-                    SELECT session_id, project, user_msg, ai_reply, timestamp, 'history' as type, rank 
-                    FROM conversation_history 
-                    WHERE conversation_history MATCH ? 
-                    ORDER BY rank 
+                    SELECT rowid, session_id, project, user_msg, ai_reply, timestamp, 'history' as type, rank
+                    FROM conversation_history
+                    WHERE conversation_history MATCH ?
+                    ORDER BY rank
                     LIMIT ?
                 ''', (fts_query, candidate_limit))
                 history_candidates = [dict(r) for r in cursor.fetchall()]
-                
-                # Search summaries
+
                 cursor.execute('''
-                    SELECT session_id, project, summary_text, timestamp, 'summary' as type, rank 
-                    FROM conversation_summaries 
-                    WHERE conversation_summaries MATCH ? 
-                    ORDER BY rank 
+                    SELECT rowid, session_id, project, summary_text, timestamp, 'summary' as type, rank
+                    FROM conversation_summaries
+                    WHERE conversation_summaries MATCH ?
+                    ORDER BY rank
                     LIMIT ?
                 ''', (fts_query, candidate_limit))
                 summary_candidates = [dict(r) for r in cursor.fetchall()]
-                
-                # Combine and re-rank via cosine similarity with recency & project boosting
+
                 all_candidates = history_candidates + summary_candidates
+                if not all_candidates:
+                    return []
+
+                ref_keys = [f"{r['type']}:{r['rowid']}" for r in all_candidates]
+                placeholders = ",".join("?" for _ in ref_keys)
+                cursor.execute(
+                    f"SELECT * FROM memory_metadata WHERE ref_key IN ({placeholders})",
+                    ref_keys,
+                )
+                meta_map = {dict(m)["ref_key"]: dict(m) for m in cursor.fetchall()}
+
+                now_dt = _to_naive_local_dt(now_ts) or datetime.now()
+                now_iso = now_dt.isoformat()
                 scored_results = []
-                
-                from datetime import datetime
-                now = datetime.now()
-                
+
                 for row in all_candidates:
+                    ref_key = f"{row['type']}:{row['rowid']}"
+                    meta = meta_map.get(ref_key)
+                    if meta:
+                        imp = float(meta.get("importance", 0.45))
+                        reinf = int(meta.get("reinforcement_count", 0))
+                        last_acc = meta.get("last_accessed_at") or row.get("timestamp", "")
+                        pinned = bool(meta.get("pinned", 0))
+                    else:
+                        imp = compute_memory_importance(
+                            row.get("user_msg", ""),
+                            row.get("ai_reply", "") or row.get("summary_text", ""),
+                            memory_type=row["type"],
+                        )
+                        reinf = 0
+                        last_acc = row.get("timestamp", "")
+                        pinned = False
+
+                    ref_dt = _to_naive_local_dt(last_acc) or _to_naive_local_dt(row.get("timestamp", ""))
+                    if ref_dt is not None:
+                        days_since = max(0.0, (now_dt - ref_dt).total_seconds() / 86400.0)
+                    else:
+                        days_since = 0.0
+
+                    strength = compute_memory_strength(imp, reinf, days_since, pinned=pinned)
+                    if (not pinned) and (imp <= 0.25) and days_since >= 1.0 and strength < min_strength:
+                        continue
+
                     content_to_score = row.get("summary_text", "")
                     if row["type"] == "history":
                         content_to_score = f"{row.get('user_msg', '')} {row.get('ai_reply', '')}"
-                        
+
                     sim = compute_cosine_similarity(query, content_to_score)
-                    
-                    # Content word overlap boost
+
                     if content_words:
                         lower_content = content_to_score.lower()
                         matched_words = sum(1 for w in content_words if w.lower() in lower_content)
@@ -343,41 +635,116 @@ class KnowledgeBase:
                         elif matched_words > 0:
                             sim += 0.10 * (matched_words / len(content_words))
 
-                    # 1. Project match boost
                     if active_project and row.get("project") == active_project:
                         sim += 0.20
                     elif row.get("project") and row.get("project").lower() in query.lower():
                         sim += 0.15
-                        
-                    # 2. Recency decay
-                    try:
-                        mem_time = datetime.fromisoformat(row.get("timestamp", ""))
-                        days_old = (now - mem_time).total_seconds() / 86400.0
-                        if days_old < 0: days_old = 0
-                        # Slight decay: -0.01 per day, max -0.1
-                        decay = min(0.1, days_old * 0.01)
-                        sim -= decay
-                    except:
-                        pass
-                        
+
+                    sim += 0.08 * (imp - 0.45) - 0.25 * (1.0 - strength)
+
+                    row["ref_key"] = ref_key
+                    row["importance"] = imp
+                    row["reinforcement_count"] = reinf
+                    row["last_accessed_at"] = last_acc
+                    row["pinned"] = pinned
+                    row["memory_strength"] = strength
                     row["score"] = sim
-                    
-                    # Assign Confidence
+
                     if sim > 0.7:
                         row["confidence"] = "high"
                     elif sim >= 0.4:
                         row["confidence"] = "medium"
                     else:
                         row["confidence"] = "low"
-                        
+
                     scored_results.append(row)
-                    
+
                 scored_results.sort(key=lambda x: x["score"], reverse=True)
-                return scored_results[:limit]
-                
+                top_results = scored_results[:limit]
+
+                if reinforce and top_results:
+                    for item in top_results:
+                        self._upsert_memory_metadata(
+                            cursor,
+                            item["ref_key"],
+                            item["type"],
+                            item["importance"],
+                            item.get("timestamp", "") or now_iso,
+                            pinned=item["pinned"],
+                        )
+                        cursor.execute(
+                            '''
+                            UPDATE memory_metadata
+                            SET reinforcement_count = reinforcement_count + 1,
+                                last_accessed_at = ?
+                            WHERE ref_key = ?
+                            ''',
+                            (now_iso, item["ref_key"]),
+                        )
+                        item["reinforcement_count"] += 1
+                        item["last_accessed_at"] = now_iso
+                    conn.commit()
+
+                return top_results
+
         except Exception as e:
             print(f"[KnowledgeBase] Search failed: {e}")
             return []
+
+    def prune_faded_memories(
+        self,
+        min_age_days: float = 30.0,
+        strength_threshold: float = 0.08,
+        now_ts: Any = None,
+    ) -> int:
+        """Remove old unpinned, low-importance, unreinforced memories whose retention decayed."""
+        if not self.enabled:
+            return 0
+        try:
+            now_dt = _to_naive_local_dt(now_ts) or datetime.now()
+            to_prune: list[tuple[str, int]] = []
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+                cursor.execute(
+                    '''
+                    SELECT ref_key, importance, reinforcement_count, last_accessed_at, created_at
+                    FROM memory_metadata
+                    WHERE memory_type = 'history'
+                      AND pinned = 0
+                      AND importance < 0.5
+                      AND reinforcement_count = 0
+                    '''
+                )
+                for row in cursor.fetchall():
+                    ref_key = row["ref_key"]
+                    ref_dt = _to_naive_local_dt(row["last_accessed_at"] or row["created_at"])
+                    if ref_dt is None:
+                        continue
+                    days_since = (now_dt - ref_dt).total_seconds() / 86400.0
+                    if days_since < min_age_days:
+                        continue
+                    strength = compute_memory_strength(
+                        float(row["importance"]),
+                        int(row["reinforcement_count"]),
+                        days_since,
+                        pinned=False,
+                    )
+                    if strength < strength_threshold:
+                        try:
+                            rowid = int(ref_key.split(":", 1)[1])
+                        except (IndexError, ValueError):
+                            continue
+                        to_prune.append((ref_key, rowid))
+
+                if to_prune:
+                    for ref_key, rowid in to_prune:
+                        cursor.execute("DELETE FROM conversation_history WHERE rowid = ?", (rowid,))
+                        cursor.execute("DELETE FROM memory_metadata WHERE ref_key = ?", (ref_key,))
+                    conn.commit()
+            return len(to_prune)
+        except Exception:
+            return 0
 
     def delete_conversations_containing(self, keyword: str) -> int:
         if not self.enabled or not keyword:
@@ -385,6 +752,16 @@ class KnowledgeBase:
         try:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT rowid FROM conversation_history WHERE user_msg LIKE ? OR ai_reply LIKE ?",
+                    (f"%{keyword}%", f"%{keyword}%")
+                )
+                hist_ids = [f"history:{r[0]}" for r in cursor.fetchall()]
+                cursor.execute(
+                    "SELECT rowid FROM conversation_summaries WHERE summary_text LIKE ?",
+                    (f"%{keyword}%",)
+                )
+                sum_ids = [f"summary:{r[0]}" for r in cursor.fetchall()]
                 cursor.execute(
                     "DELETE FROM conversation_history WHERE user_msg LIKE ? OR ai_reply LIKE ?",
                     (f"%{keyword}%", f"%{keyword}%")
@@ -394,6 +771,8 @@ class KnowledgeBase:
                     "DELETE FROM conversation_summaries WHERE summary_text LIKE ?",
                     (f"%{keyword}%",)
                 )
+                for ref_key in hist_ids + sum_ids:
+                    cursor.execute("DELETE FROM memory_metadata WHERE ref_key = ?", (ref_key,))
                 conn.commit()
                 return deleted
         except Exception:

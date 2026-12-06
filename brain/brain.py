@@ -878,7 +878,6 @@ class Brain:
         )
         if old_session_id:
             self.summarizer.summarize_session_async(old_session_id, None)
-        self.conversation_state.trigger_background_update(user_message, response, None)
 
         if tools_used:
             self.memory.events.add({"type": "tool_used", "tools": tools_used})
@@ -904,13 +903,96 @@ class Brain:
                 pass
         return learned
 
-    def _format_profile_preferences(self) -> str:
+    _TEMPORAL_RECALL_RE = re.compile(
+        r"\b(?:yesterday|earlier(?:\s+today)?|last\s+time|previously|"
+        r"what\s+were\s+we\s+talking\s+about|what\s+did\s+we\s+(?:discuss|talk\s+about)|"
+        r"where\s+did\s+we\s+leave\s+off|remind\s+me\s+what\s+we)\b",
+        re.IGNORECASE,
+    )
+    _FOLLOWUP_EXPANSION_RE = re.compile(
+        r"\b(?:it|that|this|they|them|those|these|more|why|continue|what\s+about|how\s+about)\b",
+        re.IGNORECASE,
+    )
+
+    def _is_confirmed_online(self) -> bool:
+        ai = getattr(self, "ai", None)
+        if (
+            getattr(ai, "force_local_mode", False) is False
+            and getattr(ai, "online_provider_available", "UNSET") is None
+        ):
+            ensure_fn = getattr(ai, "_ensure_network_sampled", None)
+            if callable(ensure_fn):
+                ensure_fn()
+        return (
+            getattr(ai, "force_local_mode", False) is False
+            and getattr(ai, "online_provider_available", None) is True
+        )
+
+    @classmethod
+    def _is_temporal_recall_query(cls, user_message: str) -> bool:
+        return bool(cls._TEMPORAL_RECALL_RE.search(str(user_message or "")))
+
+    def _expand_memory_search_query(self, user_message: str, recent_chat: list) -> str:
+        """Expand short/pronoun follow-ups with active topic or previous exchange context."""
+        msg = str(user_message or "").strip()
+        if not msg:
+            return msg
+        words = msg.split()
+        needs_expansion = len(words) <= 7 or bool(self._FOLLOWUP_EXPANSION_RE.search(msg))
+        if not needs_expansion:
+            return msg
+
+        extras = []
+        cs = getattr(self, "conversation_state", None)
+        state = getattr(cs, "state", None) if cs else None
+        if isinstance(state, dict):
+            for key in ("current_topic", "previous_topic"):
+                val = str(state.get(key) or "").strip()
+                if val and val.lower() not in msg.lower():
+                    extras.append(val)
+                    break
+
+        if not extras and isinstance(recent_chat, list) and recent_chat:
+            last_user = str(recent_chat[-1].get("user", "") or "").strip()
+            if last_user and last_user.lower() != msg.lower():
+                extras.append(last_user[:120])
+
+        return f"{msg} {' '.join(extras)}".strip() if extras else msg
+
+    def _format_active_conversation_state(self) -> str:
+        """Compact active topic/thread anchor for continuity across elliptical follow-ups."""
+        cs = getattr(self, "conversation_state", None)
+        state = getattr(cs, "state", None) if cs else None
+        if not isinstance(state, dict):
+            return ""
+        lines = []
+        current_topic = str(state.get("current_topic") or "").strip()
+        previous_topic = str(state.get("previous_topic") or "").strip()
+        decisions = [str(x).strip() for x in (state.get("recent_decisions") or []) if str(x).strip()]
+        issues = [str(x).strip() for x in (state.get("unresolved_issues") or []) if str(x).strip()]
+        if current_topic:
+            lines.append(f"Current topic: {current_topic}")
+        if previous_topic and previous_topic.lower() != current_topic.lower():
+            lines.append(f"Previous topic: {previous_topic}")
+        if decisions:
+            lines.append(f"Recent decisions: {'; '.join(decisions[-2:])}")
+        if issues:
+            lines.append(f"Unresolved issues: {'; '.join(issues[-2:])}")
+        return "\n".join(lines)
+
+    def _format_profile_preferences(self, query: str = "") -> str:
         """Collect saved preferences and durable profile facts for prompt injection."""
         lines = []
         seen_keys = set()
         profile_mem = getattr(getattr(self, "memory", None), "profile", None)
         if not profile_mem:
             return ""
+
+        query_tokens = {
+            tok for tok in re.findall(r"[a-z0-9_]+", str(query or "").lower())
+            if len(tok) >= 3 and tok not in {"what", "are", "was", "the", "for", "and", "you", "your", "have", "about"}
+        }
+        matched_pref_keys = []
 
         try:
             prefs = profile_mem.preferences()
@@ -924,8 +1006,23 @@ class Brain:
                     if key and val not in (None, "") and source in (None, "explicit", "inferred"):
                         lines.append(f"- {key}: {val}")
                         seen_keys.add(key)
+                        if query_tokens:
+                            key_tokens = {
+                                tok for tok in re.findall(r"[a-z0-9]+", key.lower())
+                                if len(tok) >= 3 and tok not in {"favorite", "user"}
+                            } or {tok for tok in re.findall(r"[a-z0-9]+", key.lower()) if len(tok) >= 3}
+                            if key_tokens & query_tokens:
+                                matched_pref_keys.append(key)
         except Exception:
             pass
+
+        if matched_pref_keys:
+            touch_fn = getattr(profile_mem, "touch_preferences", None)
+            if callable(touch_fn):
+                try:
+                    touch_fn(matched_pref_keys)
+                except Exception:
+                    pass
 
         try:
             data = profile_mem.load()
@@ -968,6 +1065,11 @@ class Brain:
             and normalized_message in {"hi", "hello", "hey", "yo", "hello echo", "hey echo", "hi echo", "good morning", "good afternoon", "good evening"}
         )
         is_identity_question = self._is_identity_question(user_message)
+        is_temporal_recall = self._is_temporal_recall_query(user_message)
+        is_online = self._is_confirmed_online()
+        max_recent = 8 if is_online else 4
+        u_cap, a_cap = (400, 650) if is_online else (160, 200)
+
         skip_memory_history = (
             is_standalone_greeting
             or is_identity_question
@@ -975,7 +1077,9 @@ class Brain:
         )
         if not skip_memory_history:
             try:
-                allowed = {"CASUAL_CONVERSATION", "EMOTIONAL_EXPRESSION", "REQUEST_FOR_ADVICE", "GREETING", "FAST_CONVERSATION", "GENERAL_QUESTION", "CLARIFICATION", "DETERMINISTIC"}
+                allowed = {"CASUAL_CONVERSATION", "EMOTIONAL_EXPRESSION", "REQUEST_FOR_ADVICE", "GREETING", "FAST_CONVERSATION", "GENERAL_QUESTION", "CLARIFICATION"}
+                if not (is_temporal_recall or self._FOLLOWUP_EXPANSION_RE.search(user_message)):
+                    allowed.add("DETERMINISTIC")
                 exchanges = self.memory.conversation.load()
                 if isinstance(exchanges, list) and exchanges:
                     current_session = exchanges[-1].get("session_id")
@@ -985,7 +1089,30 @@ class Brain:
                             continue
                         if str(item.get("intent", "")) in allowed or not item.get("intent"):
                             session_exchanges.append(item)
-                    recent_chat = session_exchanges[-4:]
+
+                    if current_session and len(session_exchanges) < 2:
+                        from datetime import datetime
+                        now_dt = datetime.now()
+                        prior_recent = []
+                        for item in exchanges[-30:]:
+                            if item.get("session_id") == current_session:
+                                continue
+                            if not (str(item.get("intent", "")) in allowed or not item.get("intent")):
+                                continue
+                            ts_raw = str(item.get("time") or "").strip()
+                            if not ts_raw:
+                                continue
+                            try:
+                                item_dt = datetime.fromisoformat(ts_raw)
+                                if item_dt.tzinfo is not None:
+                                    item_dt = item_dt.astimezone().replace(tzinfo=None)
+                                if 0 <= (now_dt - item_dt).total_seconds() <= 24 * 3600:
+                                    prior_recent.append(item)
+                            except ValueError:
+                                continue
+                        recent_chat = (prior_recent[-2:] + session_exchanges)[-max_recent:]
+                    else:
+                        recent_chat = session_exchanges[-max_recent:]
             except Exception:
                 recent_chat = []
 
@@ -993,9 +1120,10 @@ class Brain:
         if not skip_memory_history:
             kb = getattr(self.memory, "knowledge", None)
             search_fn = getattr(kb, "search_conversations", None)
+            search_query = self._expand_memory_search_query(user_message, recent_chat)
             if callable(search_fn):
                 try:
-                    kb_results = search_fn(user_message, limit=2)
+                    kb_results = search_fn(search_query, limit=3 if is_online else 2)
                     if isinstance(kb_results, list):
                         recent_user_texts = {str(item.get("user", "")).strip().lower() for item in recent_chat}
                         for res in kb_results:
@@ -1014,7 +1142,39 @@ class Brain:
                 except Exception:
                     retrieved_history = []
 
-        preference_text = self._format_profile_preferences()
+            if is_temporal_recall and callable(getattr(kb, "recent_summaries", None)):
+                try:
+                    existing_lower = "\n".join(retrieved_history).lower()
+                    summaries = kb.recent_summaries(limit=3)
+                    if isinstance(summaries, list):
+                        for item in summaries:
+                            if not isinstance(item, dict):
+                                continue
+                            stext = str(item.get("summary_text", "")).strip()
+                            if stext and stext[:80].lower() not in existing_lower:
+                                ts_label = str(item.get("timestamp", "") or "")[:10]
+                                prefix = f"Summary ({ts_label}): " if ts_label else "Summary: "
+                                retrieved_history.append(f"{prefix}{stext[:220]}")
+                except Exception:
+                    pass
+
+            if is_temporal_recall and callable(getattr(kb, "recent_substantive_exchanges", None)):
+                try:
+                    recent_user_texts = {str(item.get("user", "")).strip().lower() for item in recent_chat}
+                    existing_lower = "\n".join(retrieved_history).lower()
+                    sub_rows = kb.recent_substantive_exchanges(limit=3, min_importance=0.45)
+                    if isinstance(sub_rows, list):
+                        for item in sub_rows:
+                            if not isinstance(item, dict):
+                                continue
+                            u_msg = str(item.get("user_msg", "")).strip()
+                            if not u_msg or u_msg.lower() in recent_user_texts or u_msg[:60].lower() in existing_lower:
+                                continue
+                            retrieved_history.append(f"User: {u_msg[:180]}\nEcho: {str(item.get('ai_reply', ''))[:220]}")
+                except Exception:
+                    pass
+
+        preference_text = self._format_profile_preferences(user_message)
 
         recent_greeting_styles = []
         if assessment.intent == Intent.GREETING:
@@ -1028,13 +1188,7 @@ class Brain:
         )
 
         t_prompt_start = time.perf_counter()
-        prompt = (
-            f"=== ECHO PERSONALITY ===\n{guidance}\n"
-            "=== USER MESSAGE ===\n"
-            f"{user_message}\n"
-            f"=== INTENT ===\n{assessment.intent.value}\n"
-            "=== RESPONSE GUIDANCE ===\nFollow the active Echo personality above while answering the current message."
-        )
+        prompt = f"=== ECHO PERSONALITY ===\n{guidance}"
         if preference_text:
             prompt += f"\n=== EXPLICIT USER PREFERENCES ===\n{preference_text}"
         if is_identity_question:
@@ -1068,15 +1222,24 @@ class Brain:
                 "remember preferences and conversations locally, and can optionally use online AI when connected. "
                 "Answer the user's question about who you are or who created you directly and naturally rather than replying with only a greeting."
             )
+        thread_text = "" if skip_memory_history else self._format_active_conversation_state()
+        if thread_text:
+            prompt += f"\n=== ACTIVE CONVERSATION THREAD ===\n{thread_text}"
         if recent_chat:
             exchanges = "\n".join(
-                f"User: {str(item.get('user', ''))[:160]}\nEcho: {str(item.get('assistant', ''))[:200]}"
+                f"User: {str(item.get('user', ''))[:u_cap]}\nEcho: {str(item.get('assistant', ''))[:a_cap]}"
                 for item in recent_chat
             )
             prompt += f"\n=== RELEVANT RECENT CHAT ===\n{exchanges}"
         if retrieved_history:
             past_str = "\n".join(retrieved_history)
             prompt += f"\n=== RELEVANT PAST CONVERSATIONS (RETRIEVED) ===\n{past_str}"
+        prompt += (
+            "\n=== USER MESSAGE ===\n"
+            f"{user_message}\n"
+            f"=== INTENT ===\n{assessment.intent.value}\n"
+            "=== RESPONSE GUIDANCE ===\nAnswer ONLY === USER MESSAGE === directly. Resolve references ('it', 'that') from context above; never repeat prior Echo replies."
+        )
         prompt += (
             "\n- Trust any saved facts in === EXPLICIT USER PREFERENCES === or retrieved memories as real prior user context, NEVER claim they were a hallucination or that you have no record when they appear there."
             "\n- NEVER invent, fabricate, or assume facts not present in the supplied context; if unknown, honestly state that you don't recall."
@@ -1103,11 +1266,18 @@ class Brain:
         t_persist_start = time.perf_counter()
         if tools_used:
             self.memory.events.add({"type": "tool_used", "tools": tools_used})
-        self.memory.conversation.save(
+        save_result = self.memory.conversation.save(
             user_message, response, project=None,
             intent="FAST_CONVERSATION" if assessment.intent == Intent.GREETING else assessment.intent.value,
             tool_results=self._get_turn_tool_results()
         )
+        if isinstance(save_result, tuple) and len(save_result) == 2:
+            _, old_session_id = save_result
+            if old_session_id and getattr(self, "summarizer", None):
+                try:
+                    self.summarizer.summarize_session_async(old_session_id, None)
+                except Exception:
+                    pass
         self.conversation_state.trigger_background_update(user_message, response, None)
         print(f"[Brain Profiling] Response persistence and state enqueue took: {time.perf_counter() - t_persist_start:.3f}s")
         return response

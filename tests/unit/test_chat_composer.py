@@ -7,7 +7,7 @@ Targeted tests for Echo's redesigned chat composer and interaction features:
 3. Safe file validation and size enforcement
 4. Attachment chip creation, display, and removal
 5. Context extraction from attachments
-6. Voice dictation manager integration and state transitions
+6. Text-only composer controls (no voice/mic initialization)
 7. Message submission bundling text and attachments
 """
 
@@ -21,7 +21,6 @@ from interfaces.qt_composer import (
     validate_attachment, extract_attachment_context,
     MAX_ATTACHMENT_SIZE_BYTES, BLOCKED_EXTENSIONS
 )
-from interfaces.voice_input import VoiceInputManager
 
 
 @pytest.fixture(scope="module")
@@ -47,8 +46,8 @@ class TestComposerDesign:
         assert composer.input_field.placeholderText() == "Talk to Echo..."
         assert composer.plus_btn is not None
         assert composer.plus_btn.text() == "+"
-        assert composer.voice_btn is not None
-        assert composer.voice_btn.text() == "🎙"
+        assert not hasattr(composer, "voice_btn")
+        assert not hasattr(composer, "voice_manager")
         assert composer.send_btn is not None
         assert composer.send_btn.text() == "↑"
 
@@ -154,34 +153,16 @@ class TestContextExtraction:
         assert extract_attachment_context([]) == ""
 
 
-class TestVoiceInputManager:
-    """Verifies voice interaction manager states and signal flow."""
+class TestTextOnlyComposer:
+    """Verifies text-only composer keeps attachment and send controls without microphone UI."""
 
-    def test_voice_manager_toggle_states(self):
-        vm = VoiceInputManager()
-        assert not vm.is_listening
-
-        # Test state signal emission on start/stop
-        state_changes = []
-        vm.state_changed.connect(lambda s: state_changes.append(s))
-
-        with patch.object(vm, "_recognition_worker"):
-            vm.start_listening()
-            assert vm.is_listening
-            assert state_changes[-1] is True
-
-            vm.stop_listening()
-            assert not vm.is_listening
-            assert state_changes[-1] is False
-
-    def test_voice_text_populates_input_field(self, composer):
-        composer.input_field.setText("")
-        composer._on_voice_text("write a python script")
-        assert composer.input_field.text() == "write a python script"
-
-        # Subsequent phrase appends cleanly
-        composer._on_voice_text("to sort numbers")
-        assert composer.input_field.text() == "write a python script to sort numbers"
+    def test_text_only_composer_controls(self, composer):
+        assert not hasattr(composer, "voice_btn")
+        assert not hasattr(composer, "voice_manager")
+        assert composer.plus_btn.isVisibleTo(composer)
+        assert composer.send_btn.isVisibleTo(composer)
+        composer.input_field.setText("Explain Docker")
+        assert composer.send_btn.isEnabled()
 
 
 class TestComposerSubmission:

@@ -9,19 +9,19 @@
 ![Architecture](https://img.shields.io/badge/architecture-Offline--First-1f2937)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-Echo runs locally on your Windows PC—using local inference (`llama.cpp` / Ollama), local persistent memory, and bounded Windows tooling—so core chat, recall, system controls, and file operations work without an internet connection. Optional cloud providers (Groq, Gemini, Grok, NVIDIA NIM) act strictly as online accelerators and fallbacks.
+Echo runs locally on your Windows PC—using local inference (`llama.cpp` / Ollama), local persistent memory, and bounded Windows tooling—so core chat, recall, system controls, and file operations work without an internet connection. Optional cloud providers (Groq, Cerebras, Gemini) act strictly as online accelerators and fallbacks.
 
 ---
 
 ## Overview & Key Features
 
-- **Offline-First AI Routing (`brain/ai/router.py`)**: Serves replies via local `llama-server.exe` (`LocalLLMProvider`) and Ollama (`qwen3`, `phi4-mini`), automatically accelerating through configured cloud providers (`GroqModel`, `GeminiModel`, `GrokModel`, `NvidiaModel`) when online and recovering transient cooldowns once connectivity returns.
+- **Offline-First AI Routing (`brain/ai/router.py`)**: Serves replies via local `llama-server.exe` (`LocalLLMProvider`) and Ollama (`qwen3`, `phi4-mini`), automatically accelerating through configured cloud providers (`GroqModel`, `CerebrasModel`, `GeminiModel`) when online and recovering transient cooldowns once connectivity returns.
 - **Word-by-Word Streaming**: Streams incremental tokens with `<think>` tag filtering across both local and cloud providers while keeping `ChatWindow` horizontally locked and monotonically expanding.
 - **Persistent Local Memory (`brain/memory/`)**: Stores durable user facts/preferences (`database/profile.json`), 50-turn secret-redacted rolling exchanges (`database/conversations.json`), SQLite FTS5 archival search (`database/knowledge.db`), tasks, events, and identity state (`database/identity.json`).
 - **Windows 11 Laptop Controls & Inspection (`execution/windows_master.py`, `execution/files.py`)**:
   - **Controls**: Display brightness (`WmiMonitorBrightnessMethods`), master audio volume & mute (`CoreAudio IAudioEndpointVolume`), Bluetooth radio, and Wi-Fi radio (`WinRT Radio` / `netsh`).
   - **Inspection & Files**: Live Bluetooth/Wi-Fi/volume/brightness/drive storage/battery/RAM/process checks, Echo self-resource monitoring (`get_echo_self_status`), multi-drive folder creation (`D:\...`, `Desktop\...`), and local file search/reading (`.txt`, `.py`, `.md`, `.csv`, `.json`, `.docx`, `.pdf`).
-- **PySide6 Floating Composer & Offline Voice Dictation (`interfaces/`)**: Rounded dark chat window with `Ctrl+Shift+Space` global hotkey, file/image/screenshot attachments (`ChatComposer`), and offline Windows SAPI dictation (`VoiceInputManager`) staged for user review before sending.
+- **PySide6 Floating Text-Only Composer (`interfaces/`)**: Rounded dark chat window with `Ctrl+Shift+Space` global hotkey and file/image/screenshot attachments (`ChatComposer`) staged for user review before sending.
 - **Privacy & Idle Hygiene**: Strictly local-only handling of composer attachments (`=== ATTACHMENTS ===`), and automatic visible chat clearing after `30` minutes of inactivity or an OS reboot (`ECHO_CHAT_IDLE_CLEAR_MINUTES`) without deleting stored memory.
 
 ---
@@ -30,13 +30,13 @@ Echo runs locally on your Windows PC—using local inference (`llama.cpp` / Olla
 
 ```mermaid
 flowchart LR
-    UI["PySide6 UI<br/>(ChatWindow / ChatComposer / Voice)"] --> Brain["Brain Mediator<br/>(Intent, Context, Preferences)"]
+    UI["PySide6 UI<br/>(ChatWindow / ChatComposer)"] --> Brain["Brain Mediator<br/>(Intent, Context, Preferences)"]
     Brain --> Router["AIRouter<br/>(Deterministic / Local / Online)"]
     Brain <--> Memory["Local Memory Store<br/>(profile.json, conversations.json, knowledge.db)"]
     Router --> Gateway["ToolExecutor<br/>(Security & Confirmation Gate)"]
     Gateway --> Tools["Windows Master, Files,<br/>Chrome IPC & System Tools"]
     Router --> LocalAI["Local Inference<br/>(llama-server.exe / Ollama)"]
-    Router -. optional online only .-> CloudAI["Cloud Providers<br/>(Groq / Gemini / Grok / NVIDIA)"]
+    Router -. optional online only .-> CloudAI["Cloud Providers<br/>(Groq / Cerebras / Gemini)"]
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete breakdown of request routing, process lifecycle, IPC authentication, and persistence.
@@ -120,13 +120,12 @@ python -m pytest tests/unit tests/integration tests/regression -q --tb=short
 ## Roadmap
 
 ### Completed (`v1.0.0` – `v1.0.1`)
-- Offline-first hybrid routing (`llama.cpp` + Ollama + Groq/Gemini/Grok/NVIDIA) with streaming and `<think>` filtering
+- Offline-first hybrid routing (`llama.cpp` + Ollama + Groq/Cerebras/Gemini) with streaming and `<think>` filtering
 - Windows 11 ARM64 laptop controls, inspection tools, self-resource awareness, and authenticated self-restart
 - Durable cross-mode `ProfileMemory` & `KnowledgeBase` FTS5 retrieval, local-only attachment isolation, and 30-minute idle/reboot visible chat reset
-- PySide6 composer with `+` attachment menu and offline Windows SAPI dictation
+- PySide6 text-only composer with `+` attachment menu and screenshot capture
 
 ### Planned (`v2`)
-- Spoken TTS voice output and full-duplex voice conversation loops
 - Direct image/vision model forwarding for attached composer images
 - Enhanced companion personality refinements and an in-app memory viewer
 - Cold-boot Windows Fast Startup autostart verification

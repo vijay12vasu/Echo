@@ -12,8 +12,14 @@ import traceback
 from datetime import datetime
 import faulthandler
 
-with open(r"D:\PROJECTS###\echo_structure\echo\logs\test_startup.log", "a", encoding="utf-8") as f:
-    f.write(f"[{datetime.now().isoformat()}] main.py loaded. Executable: {sys.executable}\n")
+_ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+_STARTUP_TRACE_LOG = os.path.join(_ROOT_DIR, "logs", "test_startup.log")
+try:
+    os.makedirs(os.path.dirname(_STARTUP_TRACE_LOG), exist_ok=True)
+    with open(_STARTUP_TRACE_LOG, "a", encoding="utf-8") as f:
+        f.write(f"[{datetime.now().isoformat()}] main.py loaded. Executable: {sys.executable}\n")
+except OSError:
+    pass
 
 # --- pythonw.exe safety ---
 # When launched via pythonw.exe (hidden, no console), sys.stdout and sys.stderr

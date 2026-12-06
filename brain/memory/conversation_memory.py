@@ -86,7 +86,23 @@ class ConversationMemory:
                 try:
                     from brain.memory.knowledge_base import KnowledgeBase
                     kb = KnowledgeBase(start_background=False)
-                    kb.add_conversation_exchange(session_id, project or "unknown", clean_user, clean_assistant, now_iso)
+                    try:
+                        kb.add_conversation_exchange(
+                            session_id,
+                            project or "unknown",
+                            clean_user,
+                            clean_assistant,
+                            now_iso,
+                            intent=intent,
+                        )
+                    except TypeError:
+                        kb.add_conversation_exchange(
+                            session_id,
+                            project or "unknown",
+                            clean_user,
+                            clean_assistant,
+                            now_iso,
+                        )
                 except Exception as e:
                     print(f"[ConversationMemory] Error archiving to long-term memory: {e}")
 
@@ -137,7 +153,7 @@ class ConversationMemory:
                         if entity.get("id") == entity_id:
                             result["selected_entity"] = entity
                             with open(self.file, "w", encoding="utf-8") as f:
-                                json.dump(data[-20:], f, indent=2, ensure_ascii=False)
+                                json.dump(data[-self.MAX_CONVERSATION_HISTORY:], f, indent=2, ensure_ascii=False)
                             return True
         return False
 

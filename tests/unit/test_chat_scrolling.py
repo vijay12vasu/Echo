@@ -213,10 +213,11 @@ def test_chat_reading_history_not_forced_to_bottom(qapp):
     _settle_events(qapp, 0.2)
     assert sb.value() == 50
 
-    # When user sends a new message, it re-pins to bottom
-    chat.input_field.setText("Follow-up question")
+    # When user sends a new message, prior bubbles clear immediately and view re-pins to bottom
+    chat.input_field.setText("Follow-up detailed question about this architecture and all system components. " * 22)
     chat.submit_message()
     _settle_events(qapp, 0.3)
+    assert chat.messages_layout.count() == 1
     assert chat._pinned_to_bottom
     assert sb.value() > 50
     chat.hide()

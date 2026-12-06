@@ -1,6 +1,9 @@
 import os
 import csv
 import io
+import re
+
+from execution.files import is_protected_system_path
 
 # Secure file signatures (magic bytes)
 MAGIC_BYTES = {
@@ -15,34 +18,58 @@ class SecureDocumentReader:
     
     @staticmethod
     def _is_safe_path(path: str) -> bool:
-        """Resolves symlinks and checks if path points to authorized directories."""
-        real_path = os.path.realpath(path).lower()
-        
-        # Must be within the user's home directory (e.g., C:\Users\Username)
-        user_home = os.path.expanduser("~").lower()
-        
-        # UNC paths often start with \\, block them for now unless they resolve to home
-        if path.startswith(r"\\") or path.startswith("//"):
+        """Resolves symlinks and checks that path points to a safe user home or local data-drive location."""
+        raw = str(path or "").strip().strip('"').strip("'")
+        if not raw or ".." in re.split(r"[\\/]", raw):
             return False
-            
-        if not real_path.startswith(user_home):
+
+        # Block UNC network shares explicitly before and after resolution
+        if raw.startswith(r"\\") or raw.startswith("//"):
             return False
-            
-        # Even within home, block sensitive hidden or AppData directories
-        restricted = [
+
+        real_path = os.path.normcase(os.path.realpath(raw))
+        if real_path.startswith(r"\\"):
+            return False
+
+        # Block protected Windows directories and credential/dot-env files everywhere
+        if is_protected_system_path(real_path):
+            return False
+        basename = os.path.basename(real_path)
+        if basename == ".env" or basename.startswith(".env.") or basename in {"id_rsa", "id_ed25519", "credentials.json"}:
+            return False
+
+        user_home = os.path.normcase(os.path.realpath(os.path.expanduser("~"))).rstrip("\\/")
+        system_drive = os.path.normcase(os.path.splitdrive(os.environ.get("SystemRoot") or r"C:\Windows")[0])
+
+        restricted_subtrees = [
             os.path.join(user_home, "appdata"),
             os.path.join(user_home, ".ssh"),
             os.path.join(user_home, ".aws"),
             os.path.join(user_home, ".gemini"),
-            os.path.expandvars("%WINDIR%").lower(),
-            os.path.expandvars("%PROGRAMFILES%").lower()
         ]
-        
-        for r in restricted:
-            if real_path.startswith(r.lower()) and r != "":
+        for r in restricted_subtrees:
+            r_norm = os.path.normcase(r).rstrip("\\/")
+            if r_norm and (real_path == r_norm or real_path.startswith(r_norm + os.sep)):
                 return False
-                
-        return True
+
+        drive, _ = os.path.splitdrive(real_path)
+        if drive:
+            # Block special OS folders on any local drive ($Recycle.Bin, System Volume Information)
+            drive_lower = drive.lower()
+            for sys_folder in ("$recycle.bin", "system volume information"):
+                prefix = os.path.normcase(os.path.join(drive_lower + os.sep, sys_folder))
+                if real_path == prefix or real_path.startswith(prefix + os.sep):
+                    return False
+
+        # Safe if inside user home directory
+        if real_path == user_home or real_path.startswith(user_home + os.sep):
+            return True
+
+        # Or safe if on another mounted local data drive (e.g. D:\) outside protected dirs/credentials
+        if os.name == "nt" and drive and os.path.normcase(drive) != system_drive:
+            return os.path.isdir(drive + os.sep)
+
+        return False
 
     @staticmethod
     def _validate_file(path: str) -> str:

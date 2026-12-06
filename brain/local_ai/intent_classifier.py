@@ -73,7 +73,7 @@ class LocalIntentClassifier:
         if text in ["go back to automatic", "go back to auto", "let echo choose", "choose the best ai"]:
             return IntentMatch(Intent.PROVIDER_SWITCH, 1.0, {"provider": "auto"}, True)
             
-        match = re.match(r"^(?:use|switch to|try)\s+(groq|nvidia|gemini|ollama|auto|local model|local ai)$", text)
+        match = re.match(r"^(?:use|switch to|try)\s+(groq|cerebras|gemini|ollama|auto|local model|local ai)$", text)
         if match:
             provider = match.group(1).strip()
             if provider in ["local model", "local ai"]:
@@ -81,7 +81,7 @@ class LocalIntentClassifier:
             return IntentMatch(Intent.PROVIDER_SWITCH, 1.0, {"provider": provider}, True)
             
         # TEST_PROVIDER
-        match = re.match(r"^(?:test|see if)\s+(groq|nvidia|gemini|ollama)(?:\s+is working)?$", text)
+        match = re.match(r"^(?:test|see if)\s+(groq|cerebras|gemini|ollama)(?:\s+is working)?$", text)
         if match:
             provider = match.group(1).strip()
             return IntentMatch(Intent.TEST_PROVIDER, 1.0, {"provider": provider}, True)

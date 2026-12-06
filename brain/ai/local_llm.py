@@ -75,20 +75,29 @@ class LocalInferenceManager:
                         pass
                 self._process = None
 
+    def _wait_for_ready(self, wait_timeout: float = 15.0) -> bool:
+        """Poll /health up to wait_timeout while no fatal process exit occurred."""
+        deadline = time.time() + max(0.5, float(wait_timeout))
+        while time.time() < deadline:
+            if self._process is not None and self._process.poll() is not None:
+                self._process = None
+                return False
+            if self._is_endpoint_healthy():
+                return True
+            time.sleep(0.4)
+        return False
+
     def start(self):
-        """Lazily starts the server and waits for readiness."""
+        """Lazily starts the server and waits cleanly for /health readiness."""
         with self._start_lock:
             if self.is_ready():
                 return
-                
+
             if not os.path.exists(self.executable_path):
                 raise FileNotFoundError(f"Local LLM executable not found: {self.executable_path}")
             if not os.path.exists(self.model_path):
                 raise FileNotFoundError(f"Local LLM model not found: {self.model_path}")
-                
-            # If a process exists but is dead or unresponsive, clean it up
-            self._stop_locked()
-            
+
             thread_count = max(2, min(8, os.cpu_count() or 4))
             ctx_size = min(int(LOCAL_LLM_CONTEXT_SIZE), 2048) if int(LOCAL_LLM_CONTEXT_SIZE) > 0 else 2048
             cmd = [
@@ -99,7 +108,7 @@ class LocalInferenceManager:
                 "-c", str(ctx_size),
                 "--threads", str(thread_count),
             ]
-            
+
             startupinfo = None
             creationflags = 0
             if os.name == 'nt':
@@ -108,30 +117,49 @@ class LocalInferenceManager:
                 startupinfo.wShowWindow = subprocess.SW_HIDE
                 # CREATE_NO_WINDOW is 0x08000000
                 creationflags = 0x08000000
-            
-            self._process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                cwd=os.path.dirname(self.executable_path),
-                startupinfo=startupinfo,
-                creationflags=creationflags
-            )
-            
-            # Wait for health
-            start_time = time.time()
-            ready = False
-            while time.time() - start_time < LOCAL_LLM_STARTUP_TIMEOUT:
-                if self._process.poll() is not None:
-                    self._process = None
+
+            for attempt in range(2):
+                # Clean up any prior dead/unresponsive process before starting
+                self._stop_locked()
+                self._is_starting = True
+                try:
+                    self._process = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        cwd=os.path.dirname(self.executable_path),
+                        startupinfo=startupinfo,
+                        creationflags=creationflags
+                    )
+
+                    start_time = time.time()
+                    ready = False
+                    crashed = False
+                    while time.time() - start_time < LOCAL_LLM_STARTUP_TIMEOUT:
+                        if self._process.poll() is not None:
+                            self._process = None
+                            crashed = True
+                            break
+
+                        if self.is_ready():
+                            ready = True
+                            break
+                        time.sleep(0.5)
+
+                    if ready:
+                        return
+                finally:
+                    self._is_starting = False
+
+                if crashed:
+                    # Brief backoff allows a restarting previous server to finish releasing the port
+                    if attempt == 0:
+                        time.sleep(0.5)
+                        if self.is_ready():
+                            return
+                        continue
                     raise RuntimeError("Local LLM server crashed during startup.")
-                    
-                if self.is_ready():
-                    ready = True
-                    break
-                time.sleep(0.5)
-                
-            if not ready:
+
                 self._stop_locked()
                 raise TimeoutError("Local LLM server failed to become ready within timeout.")
                 
@@ -187,6 +215,16 @@ class LocalLLMProvider(BaseModel):
         except urllib.error.HTTPError as e:
             body = e.read().decode('utf-8')
             raise RuntimeError(f"Local API HTTP Error: {e.code} - {body}")
+        except (ConnectionResetError, urllib.error.URLError):
+            # Recover once if a restarting server dropped the socket mid-boot
+            if self.manager._wait_for_ready(wait_timeout=15.0):
+                with urllib.request.urlopen(req, timeout=timeout) as response:
+                    body = response.read().decode('utf-8')
+                    return json.loads(body)
+            self.manager.start()
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                body = response.read().decode('utf-8')
+                return json.loads(body)
             
     def generate(self, prompt: str, timeout: float = None) -> str:
         self._ensure_running()

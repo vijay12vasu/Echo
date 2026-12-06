@@ -141,6 +141,9 @@ class ChatWindow(QWidget):
         self._stream_reflow_timer.setSingleShot(True)
         self._stream_reflow_timer.setInterval(40)
         self._stream_reflow_timer.timeout.connect(self._flush_stream_reflow)
+        self._idle_check_timer = QTimer(self)
+        self._idle_check_timer.setInterval(60_000)
+        self._idle_check_timer.timeout.connect(self.apply_idle_reset_if_expired)
         
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -270,10 +273,20 @@ class ChatWindow(QWidget):
         self.apply_idle_reset_if_expired()
         self._ensure_latest_exchange_loaded()
         self._prune_to_latest_exchange()
+        if not self._idle_check_timer.isActive():
+            self._idle_check_timer.start()
         self.input_field.setFocus()
         self.recalculate_geometry()
         QTimer.singleShot(0, self._adjust_scroll_position)
         super().showEvent(event)
+
+    def hideEvent(self, event):
+        self._idle_check_timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._idle_check_timer.stop()
+        super().closeEvent(event)
 
     @staticmethod
     def _current_boot_time() -> float:
@@ -287,6 +300,10 @@ class ChatWindow(QWidget):
 
     def _load_interaction_state(self) -> tuple[float | None, float | None]:
         path = self._effective_ui_state_path()
+        default_prod_path = os.path.normcase(os.path.abspath(os.path.join(DATABASE_DIR, "ui_state.json")))
+        target_norm = os.path.normcase(os.path.abspath(path))
+        if "PYTEST_CURRENT_TEST" in os.environ and self._ui_state_file is None and target_norm == default_prod_path:
+            return None, None
         try:
             if not os.path.isfile(path):
                 return None, None
@@ -425,10 +442,9 @@ class ChatWindow(QWidget):
         elif not is_system and not is_proactive:
             self._last_assistant_bubble = bubble
 
-        # When a reply, proactive opening, or system notice arrives,
-        # prune older messages from visible chat area so only the latest exchange remains.
-        if not is_user:
-            self._prune_to_latest_exchange()
+        # Prune older messages/notices immediately on every new bubble (user or reply)
+        # so the chatbox holds at most 1 bubble while thinking and 2 with a reply.
+        self._prune_to_latest_exchange()
 
         from PySide6.QtCore import QTimer
         QTimer.singleShot(0, self.recalculate_geometry)
