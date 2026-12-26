@@ -75,13 +75,17 @@ class ContextAnalyzer:
                     if problems:
                         query += f" {' '.join(problems[:2])}"
 
-            # Phase F: Also expand with conversation state context
+            # Phase F/v1.2: Expand using multi-topic stack and active state
             if hasattr(self, 'conversation_state'):
-                state = self.conversation_state.get_context()
-                if state.get("current_task"):
-                    query += f" {state['current_task']}"
-                if state.get("current_topic"):
-                    query += f" {state['current_topic']}"
+                expand_fn = getattr(self.conversation_state, "expand_query", None)
+                if callable(expand_fn):
+                    query = expand_fn(query)
+                else:
+                    state = self.conversation_state.get_context()
+                    if state.get("current_task"):
+                        query += f" {state['current_task']}"
+                    if state.get("current_topic"):
+                        query += f" {state['current_topic']}"
                         
             results = self.kb.search_conversations(query, limit=4, active_project=project)
             

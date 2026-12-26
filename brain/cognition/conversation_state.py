@@ -14,6 +14,7 @@ _STATE_DEFAULTS = {
     "main_goal": None,
     "current_topic": None,
     "previous_topic": None,
+    "topic_stack": [],
     "current_task": None,
     "last_action": None,
     "last_result": None,
@@ -57,9 +58,24 @@ class ConversationState:
             try:
                 with open(self.file_path, "r") as f:
                     loaded = json.load(f)
-                # Merge with defaults so new fields get sensible values
                 self.state = copy.deepcopy(_STATE_DEFAULTS)
                 self.state.update(loaded)
+                stack = self.state.get("topic_stack")
+                if not isinstance(stack, list):
+                    stack = []
+                # Backfill topic_stack cleanly from legacy state files
+                if not stack:
+                    now_ts = float(self.state.get("last_interaction_time") or 0.0)
+                    for legacy_key in ("current_topic", "previous_topic"):
+                        t_val = str(self.state.get(legacy_key) or "").strip()
+                        if t_val and not any(str(item.get("topic", "")).lower() == t_val.lower() for item in stack if isinstance(item, dict)):
+                            stack.append({
+                                "topic": t_val[:50],
+                                "context": "",
+                                "keywords": self._topic_keywords(t_val),
+                                "last_ts": now_ts,
+                            })
+                self.state["topic_stack"] = stack[:5]
             except Exception:
                 self._default_state()
         else:
@@ -81,6 +97,151 @@ class ConversationState:
     # ------------------------------------------------------------------
     # Focus Summary — "where we left off" for returning users
     # ------------------------------------------------------------------
+
+    MAX_TOPIC_STACK = 5
+
+    _TOPIC_STOPWORDS = frozenset({
+        "a", "an", "the", "to", "for", "of", "in", "on", "at", "by", "with",
+        "is", "are", "was", "were", "be", "do", "does", "did", "how", "what",
+        "why", "when", "where", "which", "who", "it", "that", "this", "they",
+        "them", "back", "about", "explain", "tell", "run", "use", "using",
+        "short", "brief", "sentences", "quick", "side", "question",
+    })
+
+    @classmethod
+    def _topic_keywords(cls, topic: str, context_text: str = "") -> List[str]:
+        tokens = re.findall(r"[a-z0-9_+#.-]{2,}", f"{topic or ''} {context_text or ''}".lower())
+        seen = []
+        for tok in tokens:
+            clean = tok.strip(".,-_'\"")
+            if len(clean) >= 2 and clean not in cls._TOPIC_STOPWORDS and clean not in seen:
+                seen.append(clean)
+                if len(seen) >= 10:
+                    break
+        return seen
+
+    def _upsert_topic_stack(self, topic_name: str, user_msg: str, echo_reply: str, timestamp: float) -> None:
+        """Insert or promote a topic on the multi-topic stack and sync current/previous topics."""
+        clean_topic = " ".join(str(topic_name or "").strip().split())[:50]
+        if not clean_topic:
+            return
+        stack = [
+            dict(entry)
+            for entry in (self.state.get("topic_stack") or [])
+            if isinstance(entry, dict) and str(entry.get("topic") or "").strip()
+        ]
+        snippet = " ".join(str(echo_reply or user_msg or "").strip().split())[:160]
+        new_kw = self._topic_keywords(clean_topic, f"{user_msg} {snippet}")
+
+        match_idx = None
+        clean_lower = clean_topic.lower()
+        for idx, entry in enumerate(stack):
+            existing = str(entry.get("topic") or "").strip().lower()
+            if existing == clean_lower or clean_lower in existing or existing in clean_lower:
+                match_idx = idx
+                break
+            existing_kw = set(entry.get("keywords") or [])
+            if existing_kw and set(new_kw) & existing_kw:
+                if clean_lower in existing_kw or any(t in clean_lower for t in existing_kw if len(t) >= 4):
+                    match_idx = idx
+                    break
+
+        if match_idx is not None:
+            entry = stack.pop(match_idx)
+            merged_kw = list(dict.fromkeys([*(entry.get("keywords") or []), *new_kw]))[:10]
+            updated_entry = {
+                "topic": entry.get("topic") or clean_topic,
+                "context": snippet or entry.get("context", ""),
+                "keywords": merged_kw,
+                "last_ts": float(timestamp),
+            }
+        else:
+            updated_entry = {
+                "topic": clean_topic,
+                "context": snippet,
+                "keywords": new_kw,
+                "last_ts": float(timestamp),
+            }
+
+        stack.insert(0, updated_entry)
+        self.state["topic_stack"] = stack[:self.MAX_TOPIC_STACK]
+        self.state["current_topic"] = self.state["topic_stack"][0]["topic"]
+        if len(self.state["topic_stack"]) > 1:
+            self.state["previous_topic"] = self.state["topic_stack"][1]["topic"]
+
+    def match_topic_in_stack(self, user_msg: str) -> Optional[Dict[str, Any]]:
+        """Find whether user_msg resumes an earlier topic from topic_stack."""
+        msg = " ".join(str(user_msg or "").strip().split())
+        if not msg:
+            return None
+        lower = msg.lower()
+        stack = [
+            entry
+            for entry in (self.state.get("topic_stack") or [])
+            if isinstance(entry, dict) and str(entry.get("topic") or "").strip()
+        ]
+        if not stack:
+            return None
+
+        # Explicit return / resume phrases match topic_stack[1..] first, then all entries
+        return_match = re.search(
+            r"\b(?:back\s+to|return\s+to|resume|continue(?:\s+with)?|regarding)\s+(?:the\s+)?([a-z0-9_+# .-]{2,40}?)(?:\s*,|\s+how|\s+what|\s+why|\?|$)",
+            lower,
+        )
+        probe_text = return_match.group(1).strip() if return_match else lower
+        probe_tokens = {
+            tok.strip(".,?!'\"")
+            for tok in re.findall(r"[a-z0-9_+#.-]{3,}", probe_text)
+            if tok.strip(".,?!'\"") not in self._TOPIC_STOPWORDS
+        }
+
+        best_entry = None
+        best_score = 0
+        # Prefer matching older paused entries when an explicit "back to" phrase is used
+        ordered_candidates = (stack[1:] + stack[:1]) if return_match else stack
+        for entry in ordered_candidates:
+            t_name = str(entry.get("topic") or "").strip().lower()
+            t_tokens = set(entry.get("keywords") or []) | set(self._topic_keywords(t_name))
+            score = 0
+            if t_name and re.search(rf"\b{re.escape(t_name)}\b", probe_text):
+                score += 5
+            overlap = probe_tokens & t_tokens
+            score += len(overlap) * 2
+            if score > best_score and (score >= 4 or (return_match and score >= 2)):
+                best_score = score
+                best_entry = entry
+        return best_entry
+
+    def get_active_topics(self, limit: int = 5) -> List[Dict[str, Any]]:
+        """Return topic_stack entries ordered most-recent first."""
+        stack = self.state.get("topic_stack") or []
+        return [
+            dict(entry)
+            for entry in stack[:max(1, int(limit))]
+            if isinstance(entry, dict) and str(entry.get("topic") or "").strip()
+        ]
+
+    def expand_query(self, user_msg: str) -> str:
+        """Expand follow-ups or 'back to X' queries using matching topic_stack entries."""
+        msg = str(user_msg or "").strip()
+        if not msg:
+            return msg
+        extras: List[str] = []
+        matched = self.match_topic_in_stack(msg)
+        if matched:
+            t_name = str(matched.get("topic") or "").strip()
+            if t_name and t_name.lower() not in msg.lower():
+                extras.append(t_name)
+            for kw in (matched.get("keywords") or [])[:3]:
+                if kw not in msg.lower() and kw not in " ".join(extras).lower():
+                    extras.append(kw)
+        if not extras:
+            for key in ("current_topic", "previous_topic"):
+                val = str(self.state.get(key) or "").strip()
+                if val and val.lower() not in msg.lower():
+                    extras.append(val)
+                    break
+        return f"{msg} {' '.join(extras)}".strip() if extras else msg
 
     def get_focus_summary(self) -> Optional[str]:
         """Returns a concise 'where we left off' string, or None if no meaningful context."""
@@ -157,7 +318,7 @@ class ConversationState:
             r"^(?:please\s+)?(?:explain|describe|summarize|discuss)\s+(?:how\s+)?(?:a\s+|an\s+|the\s+)?(.+?)(?:\s+works?|\s+in\s+\d+\s+.*|\?|\.|,|$)",
             r"^(?:what\s+(?:is|are)|tell\s+me\s+about)\s+(?:a\s+|an\s+|the\s+)?(.+?)(?:\?|\.|,|$)",
             r"^how\s+(?:does|do)\s+(?:a\s+|an\s+|the\s+)?(.+?)\s+work(?:\?|\.|,|$)",
-            r"^how\s+(?:do\s+i|to)\s+(?:use|install|configure|setup|set\s+up|run|deploy)\s+(?:a\s+|an\s+|the\s+)?(.+?)(?:\?|\.|,|$)",
+            r"^how\s+(?:do\s+i|to)\s+(?:use|install|configure|setup|set\s+up|run|deploy|make|brew|build|write)\s+(?:a\s+|an\s+|the\s+)?(.+?)(?:\?|\.|,|$)",
         ]
         for pattern in substantive_patterns:
             match = re.search(pattern, msg, re.IGNORECASE)
@@ -240,12 +401,17 @@ class ConversationState:
                         self.stats["deterministic_updates"] += 1
                 break
                 
-        # -- Topic detection (work phrases + substantive topics) --
+        # -- Topic stack update: resume paused topic on return cues, or push substantive new topic --
+        resumed_entry = self.match_topic_in_stack(user_msg)
         new_topic = self._extract_topic_phrase(user_msg)
-        if new_topic and new_topic.lower() != (self.state.get("current_topic") or "").lower():
-            if self.state["current_topic"]:
-                self.state["previous_topic"] = self.state["current_topic"]
-            self.state["current_topic"] = new_topic
+        if resumed_entry and (
+            re.search(r"\b(?:back\s+to|return\s+to|resume|continue(?:\s+with)?|regarding)\b", msg_lower)
+            or not new_topic
+        ):
+            self._upsert_topic_stack(resumed_entry["topic"], user_msg, echo_reply, timestamp)
+            self.stats["deterministic_updates"] += 1
+        elif new_topic:
+            self._upsert_topic_stack(new_topic, user_msg, echo_reply, timestamp)
             self.stats["deterministic_updates"] += 1
 
         # ── Task detection ("I need to fix X" / "trying to X") ────

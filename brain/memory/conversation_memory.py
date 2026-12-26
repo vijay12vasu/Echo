@@ -37,7 +37,7 @@ class ConversationMemory:
             with open(self.file, "w") as f:
                 json.dump([], f)
 
-    def save(self, user, assistant, project=None, intent=None, tool_results=None):
+    def save(self, user, assistant, project=None, intent=None, tool_results=None, provider=None):
         clean_user = _sanitize_message(str(user or ""))
         clean_assistant = _sanitize_message(str(assistant or ""))
         with self._lock:
@@ -77,6 +77,8 @@ class ConversationMemory:
             self.intentions.capture(clean_user, session_id)
             if intent:
                 exchange["intent"] = str(intent)[:80]
+            if provider:
+                exchange["provider"] = str(provider)[:40]
             if tool_results:
                 exchange["tool_results"] = list(tool_results)[-5:]
             data.append(exchange)

@@ -5,12 +5,113 @@ import sqlite3
 import hashlib
 import time
 import threading
+from collections import Counter
 from datetime import datetime
 from typing import List, Dict, Any
 
 import config.settings
 from config.constants import DATABASE_DIR
 from brain.memory.semantic_cache import compute_cosine_similarity
+
+_KB_STOPWORDS = frozenset({
+    "what", "is", "are", "was", "were", "a", "an", "the", "my", "your", "our", "i", "you",
+    "he", "she", "it", "they", "we", "me", "do", "did", "does", "have", "has", "had",
+    "to", "for", "in", "on", "at", "by", "from", "of", "and", "or", "so", "that", "this",
+    "there", "again", "tell", "say", "know", "think", "about", "earlier", "before", "discussed",
+})
+
+_SYNONYM_CONCEPTS = {
+    concept: words
+    for concept, words in {
+        "__concept_container": {"docker", "container", "containers", "containerization", "dockerfile", "podman"},
+        "__concept_venv": {"venv", "virtualenv", "virtual", "environment", "environments", "conda", "pipenv", "isolated", "dependencies"},
+        "__concept_python": {"python", "py", "python3"},
+        "__concept_database": {"database", "db", "sqlite", "sql", "fts5"},
+        "__concept_directory": {"folder", "directory", "dir", "path"},
+        "__concept_issue": {"bug", "error", "issue", "crash", "failure", "broken"},
+        "__concept_setup": {"install", "installation", "setup", "configure", "deploy"},
+        "__concept_preference": {"preference", "favorite", "prefer", "like"},
+        "__concept_goal": {"goal", "aim", "objective", "plan", "target"},
+        "__concept_app": {"app", "application", "tool", "program", "software", "assistant"},
+    }.items()
+}
+_WORD_TO_CONCEPT = {
+    word: concept
+    for concept, words in _SYNONYM_CONCEPTS.items()
+    for word in words
+}
+
+
+def _stem_token(tok: str) -> str:
+    w = tok.lower()
+    if len(w) <= 3:
+        return w
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith("ing") and len(w) > 5:
+        return w[:-3]
+    if w.endswith("ed") and len(w) > 4:
+        return w[:-2]
+    if w.endswith("es") and len(w) > 4:
+        return w[:-2]
+    if w.endswith("s") and not w.endswith("ss") and len(w) > 3:
+        return w[:-1]
+    return w
+
+
+def _hybrid_tokens(text: str) -> List[str]:
+    raw_words = re.findall(r"[a-z0-9+#._-]{2,}", str(text or "").lower())
+    out: List[str] = []
+    for raw in raw_words:
+        clean = raw.strip(".,_-")
+        if len(clean) < 2 or clean in _KB_STOPWORDS:
+            continue
+        stem = _stem_token(clean)
+        out.append(stem)
+        concept = _WORD_TO_CONCEPT.get(clean) or _WORD_TO_CONCEPT.get(stem)
+        if concept:
+            out.append(concept)
+    return out
+
+
+def _char_ngrams(text: str, n: int = 3) -> Counter:
+    norm = " ".join(re.findall(r"[a-z0-9]+", str(text or "").lower()))
+    if len(norm) < n:
+        return Counter({norm: 1}) if norm else Counter()
+    return Counter(norm[i : i + n] for i in range(len(norm) - n + 1))
+
+
+def _counter_cosine(c1: Counter, c2: Counter) -> float:
+    if not c1 or not c2:
+        return 0.0
+    common = set(c1.keys()) & set(c2.keys())
+    if not common:
+        return 0.0
+    num = sum(c1[k] * c2[k] for k in common)
+    den = math.sqrt(sum(v * v for v in c1.values())) * math.sqrt(sum(v * v for v in c2.values()))
+    return float(num) / den if den else 0.0
+
+
+def compute_hybrid_similarity(query: str, text: str, idf_map: Dict[str, float] | None = None) -> float:
+    """Offline hybrid semantic similarity using TF-IDF normalized stems/synonyms + char 3-grams."""
+    q_tokens = Counter(_hybrid_tokens(query))
+    t_tokens = Counter(_hybrid_tokens(text))
+    if q_tokens and t_tokens:
+        if idf_map:
+            q_vec = {k: v * idf_map.get(k, 1.0) for k, v in q_tokens.items()}
+            t_vec = {k: v * idf_map.get(k, 1.0) for k, v in t_tokens.items()}
+        else:
+            q_vec = {k: float(v) for k, v in q_tokens.items()}
+            t_vec = {k: float(v) for k, v in t_tokens.items()}
+        common = set(q_vec.keys()) & set(t_vec.keys())
+        num = sum(q_vec[k] * t_vec[k] for k in common)
+        den = math.sqrt(sum(v * v for v in q_vec.values())) * math.sqrt(sum(v * v for v in t_vec.values()))
+        token_sim = float(num) / den if den else 0.0
+    else:
+        token_sim = 0.0
+
+    char_sim = _counter_cosine(_char_ngrams(query), _char_ngrams(text))
+    return max(0.0, min(1.0, 0.65 * token_sim + 0.35 * char_sim))
 
 IGNORED_DIRS = {".git", "__pycache__", "node_modules", "venv", ".venv", "database", "tests", ".pytest_cache"}
 IGNORED_EXTS = {".pyc", ".db", ".sqlite", ".db3", ".sqlite3", ".pyd", ".dll", ".so", ".exe", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
@@ -548,13 +649,7 @@ class KnowledgeBase:
                 if not all_words:
                     return []
 
-                stop_words = {
-                    "what", "is", "are", "was", "were", "a", "an", "the", "my", "your", "our", "i", "you",
-                    "he", "she", "it", "they", "we", "me", "do", "did", "does", "have", "has", "had",
-                    "to", "for", "in", "on", "at", "by", "from", "of", "and", "or", "so", "that", "this",
-                    "there", "again", "tell", "say", "know", "think", "about"
-                }
-                content_words = [w for w in all_words if w.lower() not in stop_words and len(w) > 1]
+                content_words = [w for w in all_words if w.lower() not in _KB_STOPWORDS and len(w) > 1]
                 search_words = content_words if content_words else all_words
                 fts_query = " OR ".join(search_words)
                 candidate_limit = max(25, limit * 5)
@@ -566,7 +661,7 @@ class KnowledgeBase:
                     ORDER BY rank
                     LIMIT ?
                 ''', (fts_query, candidate_limit))
-                history_candidates = [dict(r) for r in cursor.fetchall()]
+                history_candidates = [dict(r, _from_fts=True) for r in cursor.fetchall()]
 
                 cursor.execute('''
                     SELECT rowid, session_id, project, summary_text, timestamp, 'summary' as type, rank
@@ -575,11 +670,57 @@ class KnowledgeBase:
                     ORDER BY rank
                     LIMIT ?
                 ''', (fts_query, candidate_limit))
-                summary_candidates = [dict(r) for r in cursor.fetchall()]
+                summary_candidates = [dict(r, _from_fts=True) for r in cursor.fetchall()]
 
                 all_candidates = history_candidates + summary_candidates
+                seen_keys = {(r["type"], r["rowid"]) for r in all_candidates}
+
+                # Offline semantic fallback scan when FTS5 returns < 2 exact-keyword hits
+                if len(all_candidates) < 2:
+                    cursor.execute('''
+                        SELECT rowid, session_id, project, user_msg, ai_reply, timestamp, 'history' as type
+                        FROM conversation_history
+                        ORDER BY timestamp DESC, rowid DESC
+                        LIMIT 150
+                    ''')
+                    for r in cursor.fetchall():
+                        d = dict(r, _from_fts=False)
+                        k = ("history", d["rowid"])
+                        if k not in seen_keys:
+                            all_candidates.append(d)
+                            seen_keys.add(k)
+
+                    cursor.execute('''
+                        SELECT rowid, session_id, project, summary_text, timestamp, 'summary' as type
+                        FROM conversation_summaries
+                        ORDER BY timestamp DESC, rowid DESC
+                        LIMIT 30
+                    ''')
+                    for r in cursor.fetchall():
+                        d = dict(r, _from_fts=False)
+                        k = ("summary", d["rowid"])
+                        if k not in seen_keys:
+                            all_candidates.append(d)
+                            seen_keys.add(k)
+
                 if not all_candidates:
                     return []
+
+                # Compute corpus IDF over normalized hybrid tokens
+                doc_freq: Dict[str, int] = {}
+                for row in all_candidates:
+                    row_content = (
+                        row.get("summary_text", "")
+                        if row["type"] == "summary"
+                        else f"{row.get('user_msg', '')} {row.get('ai_reply', '')}"
+                    )
+                    for tok in set(_hybrid_tokens(row_content)):
+                        doc_freq[tok] = doc_freq.get(tok, 0) + 1
+                num_docs = len(all_candidates)
+                idf_map = {
+                    tok: math.log((num_docs + 1.0) / (df + 1.0)) + 1.0
+                    for tok, df in doc_freq.items()
+                }
 
                 ref_keys = [f"{r['type']}:{r['rowid']}" for r in all_candidates]
                 placeholders = ",".join("?" for _ in ref_keys)
@@ -594,6 +735,7 @@ class KnowledgeBase:
                 scored_results = []
 
                 for row in all_candidates:
+                    from_fts = bool(row.pop("_from_fts", False))
                     ref_key = f"{row['type']}:{row['rowid']}"
                     meta = meta_map.get(ref_key)
                     if meta:
@@ -625,7 +767,17 @@ class KnowledgeBase:
                     if row["type"] == "history":
                         content_to_score = f"{row.get('user_msg', '')} {row.get('ai_reply', '')}"
 
-                    sim = compute_cosine_similarity(query, content_to_score)
+                    lexical_sim = compute_cosine_similarity(query, content_to_score)
+                    hybrid_sim = compute_hybrid_similarity(query, content_to_score, idf_map=idf_map)
+                    if not from_fts:
+                        if imp <= 0.22 and hybrid_sim < 0.30:
+                            continue
+                        if hybrid_sim < 0.14:
+                            continue
+
+                    sim = max(lexical_sim, hybrid_sim)
+                    if from_fts:
+                        sim += 0.10
 
                     if content_words:
                         lower_content = content_to_score.lower()

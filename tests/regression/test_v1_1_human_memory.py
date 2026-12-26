@@ -168,16 +168,16 @@ def test_think_fast_conversation_expands_pronoun_queries_and_scales_budget_onlin
     offline_prompt = brain.ai.generate_with_tools.call_args.args[0]
     assert "=== ACTIVE CONVERSATION THREAD ===" in offline_prompt
     assert "Current topic: Docker" in offline_prompt
-    assert "turn 4 " not in offline_prompt  # 9 total -> last 4 offline (turns 5..8)
-    assert "turn 5 " in offline_prompt
+    assert "turn 2 " not in offline_prompt  # 9 total -> last 6 offline (turns 3..8)
+    assert "turn 3 " in offline_prompt
     assert "u" * 180 not in offline_prompt  # capped at 160 offline
 
-    # Switch to confirmed online mode -> expands to 8 turns and wider truncation caps
+    # Switch to confirmed online mode -> expands up to 10 turns and wider truncation caps
     brain.ai.force_local_mode = False
     brain.ai.online_provider_available = True
     brain._think_fast_conversation("How do I install it?")
     online_prompt = brain.ai.generate_with_tools.call_args.args[0]
-    assert "turn 1 " in online_prompt  # last 8 (turns 1..8)
+    assert "turn 0 " in online_prompt  # 9 total fits inside 10 online window (turns 0..8)
     assert "u" * 180 in online_prompt
 
 

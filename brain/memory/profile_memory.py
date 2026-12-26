@@ -11,7 +11,9 @@ class ProfileMemory:
 
     MAX_PREFERENCES = 30
     PREFERENCE_TTL_DAYS = 365
+    MAX_MEMORY_SUMMARY_CHARS = 600
     _RESERVED = "_echo_preferences_v1"
+    _SUMMARY_KEY = "_echo_memory_summary_v1"
     _SECRET = re.compile(r"(?i)(?:password|passcode|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|credential)")
     _SECRET_VALUE = re.compile(
         r"(?i)\b(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|"
@@ -43,6 +45,7 @@ class ProfileMemory:
             data = self._load_raw()
             preferences = self._current_preferences(data)
             data.pop(self._RESERVED, None)
+            data.pop(self._SUMMARY_KEY, None)
             if preferences:
                 data["preferences"] = [
                     {key: item.get(key) for key in ("key", "value", "source", "confidence", "updated_at")}
@@ -64,6 +67,30 @@ class ProfileMemory:
     def recall(self, key):
         data = self.load()
         return data.get(key)
+
+    def get_memory_summary(self) -> str:
+        """Return compact synthesized user summary stored in profile.json."""
+        with self._lock:
+            data = self._load_raw()
+            summary = str(data.get(self._SUMMARY_KEY) or "").strip()
+            return summary[:self.MAX_MEMORY_SUMMARY_CHARS]
+
+    def set_memory_summary(self, summary: str) -> str:
+        """Persist compact synthesized user summary (<= 600 chars) without touching preferences."""
+        clean = " ".join(str(summary or "").strip().split())
+        if len(clean) > self.MAX_MEMORY_SUMMARY_CHARS:
+            clean = clean[:self.MAX_MEMORY_SUMMARY_CHARS - 3].rstrip(" ,.;") + "..."
+        if self._SECRET.search(clean) or self._SECRET_VALUE.search(clean):
+            return ""
+        with self._lock:
+            data = self._load_raw()
+            if clean:
+                data[self._SUMMARY_KEY] = clean
+            else:
+                data.pop(self._SUMMARY_KEY, None)
+            with open(self.file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4)
+        return clean
 
     @staticmethod
     def _safe_preference(key, value):
@@ -90,6 +117,7 @@ class ProfileMemory:
             entries = self._current_preferences(data)
             old = next((item for item in entries if item.get("key") == key), None)
             if old and old.get("source") == "explicit" and source == "inferred":
+                # Allow an explicit-source check to guard inferred guesses, unless overridden explicitly
                 return False
             updated = {
                 "key": key,

@@ -1,0 +1,568 @@
+"""Single unified context & prompt builder ("One Brain, Many Voices")."""
+
+from datetime import datetime
+import re
+from typing import Any, Dict, List, Optional
+
+
+_PUBLIC_STYLE_PREF_KEYS = frozenset({
+    "response_length",
+    "response_tone",
+    "topics_of_interest",
+    "old_task_references",
+    "task_completion_chat",
+})
+
+_TEMPORAL_RECALL_RE = re.compile(
+    r"\b(?:yesterday|earlier(?:\s+today)?|last\s+time|previously|"
+    r"what\s+were\s+we\s+talking\s+about|what\s+did\s+we\s+(?:discuss|talk\s+about)|"
+    r"where\s+did\s+we\s+leave\s+off|remind\s+me\s+what\s+we)\b",
+    re.IGNORECASE,
+)
+_FOLLOWUP_EXPANSION_RE = re.compile(
+    r"\b(?:it|that|this|they|them|those|these|more|why|continue|resume|back\s+to|what\s+about|how\s+about)\b",
+    re.IGNORECASE,
+)
+_GREETING_EXACT = frozenset({
+    "hi", "hello", "hey", "yo", "hello echo", "hey echo", "hi echo",
+    "good morning", "good afternoon", "good evening",
+})
+
+
+class UnifiedMemoryContextBuilder:
+    """
+    Assembles the identical, model-agnostic memory and persona context for every
+    Echo inference call regardless of which local or cloud model serves the turn.
+    """
+
+    OFFLINE_RECENT_TURNS = 6
+    ONLINE_RECENT_TURNS = 10
+    OFFLINE_CAPS = (160, 200)
+    ONLINE_CAPS = (400, 650)
+
+    def __init__(self, memory=None, conversation_state=None, personality=None, ai_router=None):
+        self.memory = memory
+        self.conversation_state = conversation_state
+        self.personality = personality
+        self.ai = ai_router
+
+    @classmethod
+    def is_temporal_recall_query(cls, user_message: str) -> bool:
+        return bool(_TEMPORAL_RECALL_RE.search(str(user_message or "")))
+
+    @staticmethod
+    def is_identity_question(user_message: str) -> bool:
+        text = " ".join(str(user_message or "").lower().strip().rstrip(".!?").split())
+        text = re.sub(r"^(?:hey|hi|hello)(?:\s+echo)?(?:\s*[,:-]+\s*|\s+)", "", text)
+        return bool(
+            re.match(
+                r"^(?:who are you|who r u|what are you|who is echo|tell me about yourself|introduce yourself|what can you do|"
+                r"who (?:created|made|built|developed|programmed|designed) (?:you|echo)|"
+                r"who(?:'s|s| is) your (?:creator|maker|developer|author))\b",
+                text,
+            )
+        )
+
+    @staticmethod
+    def is_live_system_or_math_question(user_message: str) -> bool:
+        q = str(user_message or "").lower()
+        if re.search(r"\d", q) and re.search(r"[+\-*/%^=]", q):
+            return True
+        return bool(
+            re.search(
+                r"\b(?:battery|ram|memory|cpu|gpu|specs?|specifications?|storage|disk|drive|"
+                r"process(?:es)?|apps?|running right now)\b",
+                q,
+            )
+        )
+
+    @staticmethod
+    def is_detailed_request(text: str) -> bool:
+        t = str(text or "").lower()
+        keywords = (
+            "in detail", "detailed", "step by step", "elaborate",
+            "explain thoroughly", "comprehensive", "deep dive", "in-depth",
+            "full explanation", "walk me through", "long answer", "thoroughly",
+        )
+        return any(kw in t for kw in keywords)
+
+    def _is_confirmed_online(self) -> bool:
+        ai = self.ai
+        if ai is None:
+            return False
+        if getattr(ai, "force_local_mode", False) is False and getattr(ai, "online_provider_available", "UNSET") is None:
+            ensure_fn = getattr(ai, "_ensure_network_sampled", None)
+            if callable(ensure_fn):
+                ensure_fn()
+        return getattr(ai, "force_local_mode", False) is False and getattr(ai, "online_provider_available", None) is True
+
+    def expand_search_query(self, user_message: str, recent_chat: List[Dict[str, Any]]) -> str:
+        msg = str(user_message or "").strip()
+        if not msg:
+            return msg
+
+        words = msg.split()
+        needs_expansion = len(words) <= 7 or bool(_FOLLOWUP_EXPANSION_RE.search(msg))
+        if not needs_expansion:
+            return msg
+
+        cs = self.conversation_state
+        if cs is not None:
+            expand_fn = getattr(cs, "expand_query", None)
+            if callable(expand_fn):
+                try:
+                    expanded = expand_fn(msg)
+                    if isinstance(expanded, str) and expanded and expanded != msg:
+                        return expanded
+                except Exception:
+                    pass
+
+        extras: List[str] = []
+        state = getattr(cs, "state", None) if cs else None
+        if isinstance(state, dict):
+            for key in ("current_topic", "previous_topic"):
+                val = str(state.get(key) or "").strip()
+                if val and val.lower() not in msg.lower():
+                    extras.append(val)
+                    break
+
+        if not extras and isinstance(recent_chat, list) and recent_chat:
+            last_user = str(recent_chat[-1].get("user", "") or "").strip()
+            if last_user and last_user.lower() != msg.lower():
+                extras.append(last_user[:120])
+
+        return f"{msg} {' '.join(extras)}".strip() if extras else msg
+
+    def format_active_topics(self) -> Dict[str, str]:
+        """Return compact active thread & multi-topic stack sections."""
+        cs = self.conversation_state
+        state = getattr(cs, "state", None) if cs else None
+        if not isinstance(state, dict):
+            return {"thread": "", "stack": ""}
+
+        thread_lines: List[str] = []
+        current_topic = str(state.get("current_topic") or "").strip()
+        previous_topic = str(state.get("previous_topic") or "").strip()
+        decisions = [str(x).strip() for x in (state.get("recent_decisions") or []) if str(x).strip()]
+        issues = [str(x).strip() for x in (state.get("unresolved_issues") or []) if str(x).strip()]
+
+        if current_topic:
+            thread_lines.append(f"Current topic: {current_topic}")
+        if previous_topic and previous_topic.lower() != current_topic.lower():
+            thread_lines.append(f"Previous topic: {previous_topic}")
+        if decisions:
+            thread_lines.append(f"Recent decisions: {'; '.join(decisions[-2:])}")
+        if issues:
+            thread_lines.append(f"Unresolved issues: {'; '.join(issues[-2:])}")
+
+        stack_lines: List[str] = []
+        raw_stack = state.get("topic_stack")
+        if isinstance(raw_stack, list):
+            for idx, entry in enumerate(raw_stack[:5], 1):
+                if not isinstance(entry, dict):
+                    continue
+                t_name = str(entry.get("topic") or "").strip()
+                if not t_name:
+                    continue
+                ctx = str(entry.get("context") or "").strip()
+                status_tag = "active" if idx == 1 else "paused"
+                if ctx:
+                    stack_lines.append(f"{idx}. [{status_tag}] {t_name}: {ctx[:110]}")
+                else:
+                    stack_lines.append(f"{idx}. [{status_tag}] {t_name}")
+
+        return {
+            "thread": "\n".join(thread_lines),
+            "stack": "\n".join(stack_lines),
+        }
+
+    def format_profile_and_summary(self, query: str, *, include_sensitive_personal: bool) -> Dict[str, str]:
+        """Collect synthesized summary + explicit preferences with cloud/local privacy filtering."""
+        profile_mem = getattr(self.memory, "profile", None) if self.memory else None
+        if not profile_mem:
+            return {"about_user": "", "preferences": ""}
+
+        about_user = ""
+        if include_sensitive_personal:
+            get_summary = getattr(profile_mem, "get_memory_summary", None)
+            if callable(get_summary):
+                try:
+                    about_user = str(get_summary() or "").strip()
+                except Exception:
+                    about_user = ""
+
+        lines: List[str] = []
+        seen_keys = set()
+        query_tokens = {
+            tok for tok in re.findall(r"[a-z0-9_]+", str(query or "").lower())
+            if len(tok) >= 3 and tok not in {"what", "are", "was", "the", "for", "and", "you", "your", "have", "about"}
+        }
+        matched_pref_keys: List[str] = []
+
+        try:
+            prefs = profile_mem.preferences()
+            if isinstance(prefs, list):
+                for item in prefs:
+                    if not isinstance(item, dict):
+                        continue
+                    key = str(item.get("key", "")).strip()
+                    val = item.get("value")
+                    source = item.get("source", "explicit")
+                    if not key or val in (None, "") or source not in (None, "explicit", "inferred"):
+                        continue
+                    if not include_sensitive_personal and key not in _PUBLIC_STYLE_PREF_KEYS:
+                        continue
+                    lines.append(f"- {key}: {val}")
+                    seen_keys.add(key)
+                    if query_tokens:
+                        key_tokens = {
+                            tok for tok in re.findall(r"[a-z0-9]+", key.lower())
+                            if len(tok) >= 3 and tok not in {"favorite", "user"}
+                        } or {tok for tok in re.findall(r"[a-z0-9]+", key.lower()) if len(tok) >= 3}
+                        if key_tokens & query_tokens:
+                            matched_pref_keys.append(key)
+        except Exception:
+            pass
+
+        if matched_pref_keys:
+            touch_fn = getattr(profile_mem, "touch_preferences", None)
+            if callable(touch_fn):
+                try:
+                    touch_fn(matched_pref_keys)
+                except Exception:
+                    pass
+
+        if include_sensitive_personal:
+            try:
+                data = profile_mem.load()
+                if isinstance(data, dict):
+                    for key, val in data.items():
+                        if key in ("_meta", "preferences") or key in seen_keys:
+                            continue
+                        if isinstance(val, (str, int, float, bool)) and str(val).strip():
+                            lines.append(f"- {key}: {val}")
+                            seen_keys.add(key)
+            except Exception:
+                pass
+
+        return {
+            "about_user": about_user,
+            "preferences": "\n".join(lines),
+        }
+
+    def collect_recent_exchanges(
+        self,
+        user_message: str,
+        *,
+        is_online: bool,
+        is_temporal_recall: bool,
+    ) -> List[Dict[str, Any]]:
+        """Pull shared ConversationMemory window across all providers."""
+        max_recent = self.ONLINE_RECENT_TURNS if is_online else self.OFFLINE_RECENT_TURNS
+        conv_mem = getattr(self.memory, "conversation", None) if self.memory else None
+        if not conv_mem:
+            return []
+        try:
+            exchanges = conv_mem.load()
+        except Exception:
+            return []
+        if not isinstance(exchanges, list) or not exchanges:
+            return []
+
+        allowed = {
+            "CASUAL_CONVERSATION", "EMOTIONAL_EXPRESSION", "REQUEST_FOR_ADVICE",
+            "GREETING", "FAST_CONVERSATION", "GENERAL_QUESTION", "CLARIFICATION",
+            "TASK_CONTINUATION", "CONVERSATIONAL", "INDEPENDENT_REQUEST", "MEMORY_REFERENCE",
+        }
+        if not (is_temporal_recall or _FOLLOWUP_EXPANSION_RE.search(user_message)):
+            allowed.add("DETERMINISTIC")
+
+        current_session = exchanges[-1].get("session_id")
+        session_exchanges: List[Dict[str, Any]] = []
+        for item in exchanges[-40:]:
+            if not isinstance(item, dict):
+                continue
+            if current_session and item.get("session_id") != current_session:
+                continue
+            intent_val = str(item.get("intent", ""))
+            if not intent_val or intent_val in allowed:
+                session_exchanges.append(item)
+
+        if current_session and len(session_exchanges) < 2:
+            now_dt = datetime.now()
+            prior_recent: List[Dict[str, Any]] = []
+            for item in exchanges[-40:]:
+                if not isinstance(item, dict) or item.get("session_id") == current_session:
+                    continue
+                intent_val = str(item.get("intent", ""))
+                if intent_val and intent_val not in allowed:
+                    continue
+                ts_raw = str(item.get("time") or "").strip()
+                if not ts_raw:
+                    continue
+                try:
+                    item_dt = datetime.fromisoformat(ts_raw)
+                    if item_dt.tzinfo is not None:
+                        item_dt = item_dt.astimezone().replace(tzinfo=None)
+                    if 0 <= (now_dt - item_dt).total_seconds() <= 48 * 3600:
+                        prior_recent.append(item)
+                except ValueError:
+                    continue
+            return (prior_recent[-3:] + session_exchanges)[-max_recent:]
+
+        return session_exchanges[-max_recent:]
+
+    def retrieve_relevant_memories(
+        self,
+        user_message: str,
+        recent_chat: List[Dict[str, Any]],
+        *,
+        is_online: bool,
+        is_temporal_recall: bool,
+        active_project: Optional[str] = None,
+    ) -> List[str]:
+        retrieved_history: List[str] = []
+        kb = getattr(self.memory, "knowledge", None) if self.memory else None
+        if not kb:
+            return retrieved_history
+
+        search_fn = getattr(kb, "search_conversations", None)
+        search_query = self.expand_search_query(user_message, recent_chat)
+        recent_user_texts = {str(item.get("user", "")).strip().lower() for item in recent_chat}
+
+        if callable(search_fn):
+            try:
+                kb_results = search_fn(
+                    search_query,
+                    limit=4 if is_online else 3,
+                    active_project=active_project,
+                )
+                if isinstance(kb_results, list):
+                    for res in kb_results:
+                        if not isinstance(res, dict):
+                            continue
+                        u_msg = str(res.get("user_msg", "")).strip()
+                        if u_msg and u_msg.lower() in recent_user_texts:
+                            continue
+                        conf = str(res.get("confidence", "low")).lower()
+                        score = float(res.get("score", 0.0))
+                        if conf in ("high", "medium") or score >= 0.30:
+                            if res.get("type") == "summary":
+                                retrieved_history.append(f"Summary: {str(res.get('summary_text', ''))[:220]}")
+                            else:
+                                retrieved_history.append(
+                                    f"User: {u_msg[:180]}\nEcho: {str(res.get('ai_reply', ''))[:220]}"
+                                )
+            except Exception:
+                retrieved_history = []
+
+        if is_temporal_recall and callable(getattr(kb, "recent_summaries", None)):
+            try:
+                existing_lower = "\n".join(retrieved_history).lower()
+                summaries = kb.recent_summaries(limit=3)
+                if isinstance(summaries, list):
+                    for item in summaries:
+                        if not isinstance(item, dict):
+                            continue
+                        stext = str(item.get("summary_text", "")).strip()
+                        if stext and stext[:80].lower() not in existing_lower:
+                            ts_label = str(item.get("timestamp", "") or "")[:10]
+                            prefix = f"Summary ({ts_label}): " if ts_label else "Summary: "
+                            retrieved_history.append(f"{prefix}{stext[:220]}")
+            except Exception:
+                pass
+
+        if is_temporal_recall and callable(getattr(kb, "recent_substantive_exchanges", None)):
+            try:
+                existing_lower = "\n".join(retrieved_history).lower()
+                sub_rows = kb.recent_substantive_exchanges(limit=3, min_importance=0.45)
+                if isinstance(sub_rows, list):
+                    for item in sub_rows:
+                        if not isinstance(item, dict):
+                            continue
+                        u_msg = str(item.get("user_msg", "")).strip()
+                        if not u_msg or u_msg.lower() in recent_user_texts or u_msg[:60].lower() in existing_lower:
+                            continue
+                        retrieved_history.append(
+                            f"User: {u_msg[:180]}\nEcho: {str(item.get('ai_reply', ''))[:220]}"
+                        )
+            except Exception:
+                pass
+
+        return retrieved_history
+
+    def build_prompt(
+        self,
+        user_message: str,
+        *,
+        intent_label: str,
+        guidance: str = "",
+        is_standalone_greeting: bool = False,
+        personal_query: bool = False,
+        active_project: Optional[str] = None,
+        situational_context: str = "",
+        result_context: str = "",
+        system_context: str = "",
+        recent_events: str = "",
+        internal_signals: str = "",
+        include_tool_rules: bool = False,
+    ) -> str:
+        """Build a unified, model-agnostic prompt containing persona, summary, topics, chat, and recall."""
+        is_identity = self.is_identity_question(user_message)
+        is_temporal = self.is_temporal_recall_query(user_message)
+        confirmed_online = self._is_confirmed_online()
+        has_attachments = "=== ATTACHMENTS ===" in str(user_message or "")
+        will_use_cloud = confirmed_online and (not personal_query) and (not has_attachments)
+        is_online_budget = confirmed_online and not has_attachments
+        u_cap, a_cap = self.ONLINE_CAPS if is_online_budget else self.OFFLINE_CAPS
+
+        skip_memory_history = (
+            is_standalone_greeting
+            or is_identity
+            or self.is_live_system_or_math_question(user_message)
+        )
+
+        # Include full personal summary & facts whenever local, personal, or identity query
+        include_sensitive_personal = bool(personal_query or not will_use_cloud)
+        profile_sections = self.format_profile_and_summary(
+            user_message,
+            include_sensitive_personal=include_sensitive_personal,
+        )
+
+        recent_chat: List[Dict[str, Any]] = []
+        retrieved_history: List[str] = []
+        if not skip_memory_history:
+            recent_chat = self.collect_recent_exchanges(
+                user_message,
+                is_online=is_online_budget,
+                is_temporal_recall=is_temporal,
+            )
+            retrieved_history = self.retrieve_relevant_memories(
+                user_message,
+                recent_chat,
+                is_online=is_online_budget,
+                is_temporal_recall=is_temporal,
+                active_project=active_project,
+            )
+
+        topic_sections = {"thread": "", "stack": ""} if skip_memory_history else self.format_active_topics()
+
+        parts: List[str] = []
+        if guidance:
+            parts.append(f"=== ECHO PERSONALITY ===\n{guidance}")
+        else:
+            parts.append(
+                "=== ECHO PERSONALITY ===\n"
+                "You are Echo, an intelligent, direct, grounded offline-first personal AI desktop companion."
+            )
+
+        if personal_query:
+            parts.append("=== ECHO PERSONAL CONTEXT (LOCAL-ONLY) ===\nAnswering private user query strictly locally.")
+
+        if profile_sections["about_user"]:
+            parts.append(f"=== ABOUT THIS USER ===\n{profile_sections['about_user']}")
+
+        if profile_sections["preferences"]:
+            parts.append(f"=== EXPLICIT USER PREFERENCES ===\n{profile_sections['preferences']}")
+
+        if is_identity:
+            owner_name = ""
+            try:
+                id_mem = getattr(self.memory, "identity", None) if self.memory else None
+                id_data = id_mem.load() if id_mem else None
+                if isinstance(id_data, dict):
+                    owner_name = str(id_data.get("creator") or "").strip()
+            except Exception:
+                owner_name = ""
+            if not owner_name:
+                try:
+                    prof_mem = getattr(self.memory, "profile", None) if self.memory else None
+                    prof_data = prof_mem.load() if prof_mem else None
+                    if isinstance(prof_data, dict):
+                        raw_owner = str(prof_data.get("name") or "").strip()
+                        owner_name = raw_owner.title() if raw_owner and raw_owner.islower() else raw_owner
+                except Exception:
+                    owner_name = ""
+            creator_line = (
+                f"You were created by {owner_name} as his personal AI desktop companion. "
+                if owner_name
+                else ""
+            )
+            parts.append(
+                "=== ECHO IDENTITY ===\n"
+                "You are Echo, the user's offline-first personal AI desktop companion for Windows 11. "
+                + creator_line
+                + "You run locally, manage local Windows tasks/files/system info with explicit user confirmation before sensitive actions, "
+                "remember preferences and conversations locally, and can optionally use online AI when connected. "
+                "Answer the user's question about who you are or who created you directly and naturally rather than replying with only a greeting."
+            )
+
+        if topic_sections["thread"]:
+            parts.append(f"=== ACTIVE CONVERSATION THREAD ===\n{topic_sections['thread']}")
+        if topic_sections["stack"]:
+            parts.append(f"=== ACTIVE TOPICS ===\n{topic_sections['stack']}")
+
+        if situational_context:
+            parts.append(f"=== SITUATION ===\n{situational_context}")
+        if result_context:
+            parts.append(f"=== RELEVANT PREVIOUS RESULT ===\n{result_context}")
+        if system_context:
+            parts.append(f"=== SYSTEM CONTEXT ===\n{system_context}")
+        if recent_events:
+            parts.append(f"=== RECENT EVENTS ===\n{recent_events}")
+        if internal_signals:
+            parts.append(f"=== INTERNAL SIGNALS ===\n{internal_signals}")
+
+        if recent_chat:
+            if is_online_budget:
+                rendered_turns = [
+                    f"User: {str(item.get('user', ''))[:u_cap]}\nEcho: {str(item.get('assistant', ''))[:a_cap]}"
+                    for item in recent_chat
+                ]
+            else:
+                # Smart offline character budgeting: keep all 6 turns within ~1200 chars
+                # so total prompt fits comfortably inside local_qwen's 2048-token window.
+                rendered_turns = []
+                total_turns = len(recent_chat)
+                for idx, item in enumerate(recent_chat):
+                    from_end = total_turns - 1 - idx
+                    tu_cap, ta_cap = (125, 145) if from_end < 2 else (65, 85)
+                    rendered_turns.append(
+                        f"User: {str(item.get('user', ''))[:tu_cap]}\nEcho: {str(item.get('assistant', ''))[:ta_cap]}"
+                    )
+            exchanges = "\n".join(rendered_turns)
+            parts.append(f"=== RELEVANT RECENT CHAT ===\n{exchanges}")
+
+        if retrieved_history:
+            parts.append(f"=== RELEVANT PAST CONVERSATIONS (RETRIEVED) ===\n" + "\n".join(retrieved_history))
+
+        parts.append(f"=== USER MESSAGE ===\n{user_message}")
+        parts.append(f"=== INTENT ===\n{intent_label}")
+
+        trust_target = (
+            "=== ABOUT THIS USER ===, === EXPLICIT USER PREFERENCES ===, or retrieved memories"
+            if profile_sections["about_user"]
+            else "=== EXPLICIT USER PREFERENCES === or retrieved memories"
+        )
+        guidance_lines = [
+            "=== RESPONSE GUIDANCE ===",
+            "Answer ONLY === USER MESSAGE === directly. Resolve references ('it', 'that') from context above; never repeat prior Echo replies.",
+            f"- Trust any saved facts in {trust_target} as real prior user context, NEVER claim they were a hallucination or that you have no record when they appear there.",
+            "- NEVER invent, fabricate, or assume facts not present in the supplied context; if unknown, honestly state that you don't recall.",
+        ]
+        if include_tool_rules:
+            guidance_lines.append(
+                "- If a tool's result says it requires confirmation, ask the user to confirm - do NOT say it's already done."
+            )
+
+        from config.settings import CONCISE_RESPONSES
+        if CONCISE_RESPONSES and not self.is_detailed_request(user_message):
+            guidance_lines.append(
+                "- Reply in 1-2 short sentences and stop. Do not add generic follow-up questions (e.g. 'How have you been using it?' or 'Is there anything else?') or unnecessary emojis."
+            )
+        elif self.is_detailed_request(user_message):
+            guidance_lines.append(
+                "- The user requested a detailed explanation. Provide a thorough, comprehensive, step-by-step answer."
+            )
+        parts.append("\n".join(guidance_lines))
+        return "\n".join(parts)
