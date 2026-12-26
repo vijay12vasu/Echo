@@ -693,8 +693,8 @@ def test_preference_persistence_survives_unrelated_turns_and_shared_memory_recal
     saved_prefs = {item["key"]: item["value"] for item in profile_mem.preferences()}
     assert saved_prefs["favorite_programming_language"] == "java"
 
-    # Push 10 unrelated turns so the original turn falls outside the -4 recent window
-    for idx in range(10):
+    # Push 12 unrelated turns so older turns (and the original save) fall outside the online 10-turn recent window
+    for idx in range(12):
         conv_mem.save(f"Unrelated topic {idx}", f"Unrelated answer {idx}", intent="CASUAL_CONVERSATION")
 
     # Simulate switching to online mode while reading the exact same ProfileMemory/ConversationMemory

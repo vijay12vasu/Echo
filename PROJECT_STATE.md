@@ -1,10 +1,10 @@
-# Echo — Project State (v1.1.0)
+# Echo — Project State (v1.2.0)
 
-_Last updated: 2026-12-06_
+_Last updated: 2026-12-26_
 
-## What Echo v1.1 Is
+## What Echo v1.2 Is
 
-Echo is an **offline-first, autonomous personal AI desktop companion for Windows 11** (targeted at Qualcomm Snapdragon X ARM64, 16 GB RAM, no discrete GPU). Local AI inference, local persistent memory, and local Windows tooling operate independently of internet connectivity; cloud AI providers act strictly as optional accelerators and fallbacks.
+Echo is an **offline-first, autonomous personal AI desktop companion for Windows 11** (targeted at Qualcomm Snapdragon X ARM64, 16 GB RAM, no discrete GPU). Local AI inference, unified cross-model persistent memory, and local Windows tooling operate independently of internet connectivity; cloud AI providers act strictly as optional accelerators and fallbacks while personal/private queries and attachments remain strictly local-only.
 
 ---
 
@@ -39,12 +39,20 @@ Echo is an **offline-first, autonomous personal AI desktop companion for Windows
 
 ---
 
-## Automated Verification Status (v1.1.0)
+## Automated Verification Status (v1.2.0)
 
 - **Full Suite Command**: `python -m pytest tests/unit tests/integration tests/regression -q --tb=short`
-- **Full Suite Run**: **664 passed, 4 skipped** (latest full pass across `tests/unit`, `tests/integration`, `tests/regression`).
+- **Full Suite Run**: **669 passed, 4 skipped** (latest full pass across `tests/unit`, `tests/integration`, `tests/regression`).
   - The 4 skipped tests correspond to environment-gated features (Windows unprivileged symlink check, optional WinRT OCR package, etc.).
-- **Live & Regression Checks**: Verified live Turn-1 online routing (`Online • Groq`), Ebbinghaus human-brain decay/reinforcement, chat continuity/pronoun expansion, silent text-only UI/notifications, local `llama-server.exe` cold-start recovery, and regression coverage in `tests/regression/test_v1_1_human_memory.py`.
+- **Live & Regression Checks**: Verified cross-model shared memory (`UnifiedMemoryContextBuilder`), distraction-proof `topic_stack` resume, offline TF-IDF/char-3gram hybrid recall, `MemorySynthesizer` contradiction updates, local-only personal query enforcement (`is_personal_or_private_query()`), `echo_stable` worktree isolation, and regression coverage in `tests/regression/test_v1_2_unified_brain_memory.py`.
+
+---
+
+## Echo v1.2.0 Highlights
+
+- **Unified Cross-Model Memory (`brain/memory/unified_context.py`, `brain/brain.py`)**: `UnifiedMemoryContextBuilder` unifies context assembly across `local_qwen`, `ollama`, `phi4_mini`, `groq`, `cerebras`, and `gemini` (`6` recent turns offline with smart character budgeting, up to `10` online, 48h carryover) with model-agnostic write-back via `Brain._record_completed_turn()`.
+- **Multi-Topic Continuity & Offline Hybrid Recall (`brain/cognition/conversation_state.py`, `brain/memory/knowledge_base.py`)**: Added 5-slot `topic_stack` preserving paused threads across math/hardware/side-question distractions plus TF-IDF/stem/synonym/char-3gram hybrid search with recent-history fallback (`~150` rows / `~30` summaries).
+- **Fact Synthesis & Local-Only Personal Routing (`brain/memory/memory_synthesizer.py`, `brain/memory/profile_memory.py`, `brain/ai/router.py`)**: Added `MemorySynthesizer` (`_echo_memory_summary_v1` `<= 600` chars + contradiction resolution) and `is_personal_or_private_query()` forcing personal/private queries strictly local (`Local • Personal • <Engine>`) even online while stripping private bio summaries from non-personal cloud prompts, alongside `echo_stable` Git worktree isolation (`scripts/promote_to_stable.ps1`).
 
 ---
 

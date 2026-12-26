@@ -4,6 +4,15 @@ All notable changes to Echo are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-26
+
+### Added
+- **Unified Cross-Model Memory (`brain/memory/unified_context.py`, `brain/brain.py`)**: Added `UnifiedMemoryContextBuilder` ("One Brain, Many Voices") used across both `_think_fast_conversation()` and `Brain.think()`, giving `local_qwen`, `ollama`, `phi4_mini`, `groq`, `cerebras`, and `gemini` identical persona rules, `_echo_memory_summary_v1`, active topic stack, model-agnostic `ConversationMemory` windows (`6` offline with smart character budgeting / up to `10` online / 48h carryover), and hybrid retrieved memories, while `Brain._record_completed_turn()` persists every model's reply uniformly.
+- **Distraction-Proof Multi-Topic Stack & Hybrid Offline Recall (`brain/cognition/conversation_state.py`, `brain/memory/knowledge_base.py`)**: Added persistent 5-slot `topic_stack` surviving math/hardware/side-question distractions and resuming prior threads (`"back to Docker..."`), plus pure-Python hybrid TF-IDF + stem/synonym + character 3-gram similarity and recent-history fallback scan (`~150` rows / `~30` summaries) blended with FTS5 BM25 and Ebbinghaus retention.
+- **Memory Synthesizer & Contradiction Resolution (`brain/memory/memory_synthesizer.py`, `brain/memory/profile_memory.py`)**: Added deterministic extraction of implicit personal facts, roles, projects, goals, habits, and replacements (`"Actually I switched from Java to Python"`, `"My favorite language is Rust"`), updating conflicting sibling keys and synthesizing a compact `_echo_memory_summary_v1` portrait (`<= 600` chars).
+- **Local-Only Personal Routing & Regression Suite (`brain/ai/router.py`, `tests/regression/test_v1_2_unified_brain_memory.py`)**: Added `is_personal_or_private_query()` to keep personal, preference, identity, goal, and stored-memory questions strictly local (`Local • Personal • <Engine>`) even when Wi-Fi is online, while stripping private personal summaries from non-personal cloud prompts and pairing with `echo_stable` Git worktree isolation (`scripts/promote_to_stable.ps1`).
+- **Automated Test Verification**: Verified full suite at **669 passed, 4 skipped** (`tests/unit`, `tests/integration`, `tests/regression`).
+
 ## [1.1.0] - 2026-12-06
 
 ### Added

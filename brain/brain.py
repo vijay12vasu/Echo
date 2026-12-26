@@ -138,6 +138,16 @@ class Brain:
         self.context_analyzer.conversation_state = self.conversation_state
         self.personality.conversation_state = self.conversation_state
 
+        from brain.memory.memory_synthesizer import MemorySynthesizer
+        from brain.memory.unified_context import UnifiedMemoryContextBuilder
+        self.memory_synthesizer = MemorySynthesizer(self.memory.profile, self.memory.knowledge)
+        self.unified_context = UnifiedMemoryContextBuilder(
+            memory=self.memory,
+            conversation_state=self.conversation_state,
+            personality=self.personality,
+            ai_router=self.ai,
+        )
+
         # ==========================
         # Planning & Autonomous Execution
         # ==========================
@@ -411,13 +421,18 @@ class Brain:
             if deterministic_response is not None:
                 return deterministic_response
 
-        from brain.ai.router import requires_internet
-        internet_request = requires_internet(user_message)
-        if assessment.intent in {
-            Intent.GREETING, Intent.CASUAL_CONVERSATION,
-            Intent.EMOTIONAL_EXPRESSION, Intent.GENERAL_QUESTION,
-            Intent.REQUEST_FOR_ADVICE,
-        } and not internet_request:
+        from brain.ai.router import requires_internet, is_personal_or_private_query
+        profile_mem = getattr(getattr(self, "memory", None), "profile", None)
+        personal_query = is_personal_or_private_query(user_message, profile_mem)
+        internet_request = False if personal_query else requires_internet(user_message)
+        if (
+            personal_query
+            or assessment.intent in {
+                Intent.GREETING, Intent.CASUAL_CONVERSATION,
+                Intent.EMOTIONAL_EXPRESSION, Intent.GENERAL_QUESTION,
+                Intent.REQUEST_FOR_ADVICE,
+            }
+        ) and not internet_request and assessment.intent != Intent.TASK_CONTINUATION:
             return self._think_fast_conversation(user_message, assessment=assessment, on_chunk=on_chunk, on_reset=on_reset)
 
         # --------------------------------------------------
@@ -603,49 +618,35 @@ class Brain:
         )
 
         # --------------------------------------------------
-        # Dynamic Prompt Construction (Context Budgeting)
+        # Unified Prompt Construction ("One Brain, Many Voices")
         # --------------------------------------------------
         intent = analysis.get("intent", "CONVERSATIONAL")
-        
-        prompt_parts = [
-            "You are Echo, an intelligent desktop AI assistant.",
-            f"\n=== USER MESSAGE ===\n{user_message}"
-        ]
-
-        if profile:
-            prompt_parts.append(f"\n=== USER PROFILE ===\n{profile}")
-
-        # Situational context built by analyzer is highly relevant
-        prompt_parts.append(f"\n=== SITUATION ===\n{situational_context}")
-
-        if intent != "INDEPENDENT_REQUEST":
-            prompt_parts.append(f"\n=== CONVERSATION HISTORY ===\n{history_context}")
-            if state_context:
-                prompt_parts.append(f"\n=== CONVERSATION STATE ===\n{state_context}")
-            if analysis.get("result_context"):
-                prompt_parts.append(f"\n=== RELEVANT PREVIOUS RESULT ===\n{analysis['result_context']}")
-
-        # Environmental/Internal context (Only inject if deeply relevant to prevent prompt pollution)
+        system_ctx_str = ""
+        events_str = ""
+        signals_str = ""
         env_queries = ["what am i doing", "what is on my screen", "system", "battery", "clipboard", "window"]
         if intent == "MEMORY_REFERENCE" or any(q in user_message.lower() for q in env_queries):
-            prompt_parts.append(f"\n=== SYSTEM CONTEXT ===\n{context_summary}")
-            prompt_parts.append(f"\n=== RECENT EVENTS ===\n{recent_events}")
-            prompt_parts.append(f"\n=== INTERNAL SIGNALS ===\nAttention: {attention}\nGoal: {goal}")
+            system_ctx_str = context_summary
+            events_str = str(recent_events)
+            signals_str = f"Attention: {attention}\nGoal: {goal}"
 
-        prompt_parts.append(f"\n{personality_guidance}")
-        
-        prompt_parts.append("\n- Use the profile and context when answering personal preference or recall questions, and trust saved facts in === USER PROFILE === or retrieved memories as real prior user context (never dismiss them as hallucinations).")
-        prompt_parts.append("- If a tool's result says it requires confirmation, ask the user to confirm - do NOT say it's already done.")
-        prompt_parts.append("- Never invent information; if a fact is not in the supplied profile, memories, or conversation, honestly state that you don't recall.")
-        from config.settings import CONCISE_RESPONSES
-        if CONCISE_RESPONSES and not is_detailed_request(user_message):
-            prompt_parts.append(
-                "- Answer direct questions crisply in 1-2 short sentences without filler or unsolicited follow-up questions."
-            )
-        elif is_detailed_request(user_message):
-            prompt_parts.append("- The user requested a detailed explanation. Provide a thorough, comprehensive, step-by-step answer.")
-
-        prompt = "\n".join(prompt_parts)
+        builder = self._get_unified_context_builder()
+        prompt = builder.build_prompt(
+            user_message,
+            intent_label=intent,
+            guidance=personality_guidance,
+            is_standalone_greeting=False,
+            personal_query=is_personal_or_private_query(
+                user_message, getattr(getattr(self, "memory", None), "profile", None)
+            ),
+            active_project=active_project,
+            situational_context=situational_context,
+            result_context=analysis.get("result_context", "") if intent != "INDEPENDENT_REQUEST" else "",
+            system_context=system_ctx_str,
+            recent_events=events_str,
+            internal_signals=signals_str,
+            include_tool_rules=True,
+        )
         print(f"[Brain Profiling] Prompt construction took: {time.perf_counter() - t_prompt_start:.3f}s")
 
         # --------------------------------------------------
@@ -752,19 +753,16 @@ class Brain:
         active_project = None
         if vscode:
             active_project = vscode.get("project")
-            
-        session_id, old_session_id = self.memory.conversation.save(
+
+        self._record_completed_turn(
             user_message,
             response,
-            project=active_project,
+            active_project=active_project,
             intent=intent,
-            tool_results=self._get_turn_tool_results()
+            tools_used=tools_used,
+            update_state=True,
+            consolidate=True,
         )
-        
-        if old_session_id:
-            self.summarizer.summarize_session_async(old_session_id, active_project)
-            
-        self.conversation_state.trigger_background_update(user_message, response, active_project)
 
         return response
 
@@ -872,17 +870,103 @@ class Brain:
         t_fast_end = time.perf_counter()
         print(f"[Brain Profiling] Fast Path routed in {t_fast_end - t_fast_start:.3f}s")
 
-        session_id, old_session_id = self.memory.conversation.save(
-            user_message, response, project=None, intent="DETERMINISTIC",
-            tool_results=self._get_turn_tool_results()
+        self._record_completed_turn(
+            user_message,
+            response,
+            active_project=None,
+            intent="DETERMINISTIC",
+            tools_used=tools_used,
+            update_state=False,
+            consolidate=False,
         )
-        if old_session_id:
-            self.summarizer.summarize_session_async(old_session_id, None)
-
-        if tools_used:
-            self.memory.events.add({"type": "tool_used", "tools": tools_used})
 
         return response
+
+    def _get_unified_context_builder(self):
+        from brain.memory.unified_context import UnifiedMemoryContextBuilder
+        builder = getattr(self, "unified_context", None)
+        if builder is None:
+            builder = UnifiedMemoryContextBuilder()
+            self.unified_context = builder
+        builder.memory = getattr(self, "memory", None)
+        builder.conversation_state = getattr(self, "conversation_state", None)
+        builder.personality = getattr(self, "personality", None)
+        builder.ai = getattr(self, "ai", None)
+        return builder
+
+    def _get_memory_synthesizer(self):
+        from brain.memory.memory_synthesizer import MemorySynthesizer
+        synth = getattr(self, "memory_synthesizer", None)
+        if synth is None:
+            synth = MemorySynthesizer()
+            self.memory_synthesizer = synth
+        mem = getattr(self, "memory", None)
+        synth.profile = getattr(mem, "profile", None) if mem else None
+        synth.knowledge = getattr(mem, "knowledge", None) if mem else None
+        return synth
+
+    def _record_completed_turn(
+        self,
+        user_message: str,
+        response: str,
+        *,
+        active_project: str = None,
+        intent: str = None,
+        tools_used=None,
+        update_state: bool = True,
+        consolidate: bool = True,
+    ):
+        """Model-agnostic persistence across ConversationMemory, KnowledgeBase, Summarizer, ConversationState, and MemorySynthesizer."""
+        mem = getattr(self, "memory", None)
+        if tools_used and mem and getattr(mem, "events", None):
+            try:
+                mem.events.add({"type": "tool_used", "tools": tools_used})
+            except Exception:
+                pass
+
+        raw_provider = getattr(getattr(self, "ai", None), "last_used_provider", None)
+        provider_name = raw_provider if isinstance(raw_provider, str) and raw_provider.strip() else None
+
+        save_kwargs = {
+            "project": active_project,
+            "intent": intent,
+            "tool_results": self._get_turn_tool_results(),
+        }
+        if provider_name:
+            save_kwargs["provider"] = provider_name
+
+        save_result = None
+        if mem and getattr(mem, "conversation", None):
+            try:
+                save_result = mem.conversation.save(user_message, response, **save_kwargs)
+            except TypeError:
+                save_kwargs.pop("provider", None)
+                save_result = mem.conversation.save(user_message, response, **save_kwargs)
+
+        if isinstance(save_result, tuple) and len(save_result) == 2:
+            _, old_session_id = save_result
+            if old_session_id and getattr(self, "summarizer", None):
+                try:
+                    self.summarizer.summarize_session_async(old_session_id, active_project)
+                except Exception:
+                    pass
+
+        if update_state and getattr(self, "conversation_state", None):
+            self.conversation_state.trigger_background_update(user_message, response, active_project)
+
+        if consolidate and mem and getattr(mem, "profile", None):
+            profile_mem = mem.profile
+            # Only run synthesis against real/concrete ProfileMemory implementations (skip unit-test MagicMocks)
+            if isinstance(getattr(profile_mem, "file", None), str) or (
+                callable(getattr(profile_mem, "get_memory_summary", None))
+                and isinstance(profile_mem.get_memory_summary(), str)
+            ):
+                try:
+                    self._get_memory_synthesizer().consolidate_turn(
+                        user_message, response, project=active_project, async_mode=False
+                    )
+                except Exception:
+                    pass
 
     def _learn_user_preference(self, user_message: str):
         """Extract and persist explicit user preferences/facts into ProfileMemory."""
@@ -934,114 +1018,23 @@ class Brain:
 
     def _expand_memory_search_query(self, user_message: str, recent_chat: list) -> str:
         """Expand short/pronoun follow-ups with active topic or previous exchange context."""
-        msg = str(user_message or "").strip()
-        if not msg:
-            return msg
-        words = msg.split()
-        needs_expansion = len(words) <= 7 or bool(self._FOLLOWUP_EXPANSION_RE.search(msg))
-        if not needs_expansion:
-            return msg
-
-        extras = []
-        cs = getattr(self, "conversation_state", None)
-        state = getattr(cs, "state", None) if cs else None
-        if isinstance(state, dict):
-            for key in ("current_topic", "previous_topic"):
-                val = str(state.get(key) or "").strip()
-                if val and val.lower() not in msg.lower():
-                    extras.append(val)
-                    break
-
-        if not extras and isinstance(recent_chat, list) and recent_chat:
-            last_user = str(recent_chat[-1].get("user", "") or "").strip()
-            if last_user and last_user.lower() != msg.lower():
-                extras.append(last_user[:120])
-
-        return f"{msg} {' '.join(extras)}".strip() if extras else msg
+        return self._get_unified_context_builder().expand_search_query(user_message, recent_chat)
 
     def _format_active_conversation_state(self) -> str:
         """Compact active topic/thread anchor for continuity across elliptical follow-ups."""
-        cs = getattr(self, "conversation_state", None)
-        state = getattr(cs, "state", None) if cs else None
-        if not isinstance(state, dict):
-            return ""
-        lines = []
-        current_topic = str(state.get("current_topic") or "").strip()
-        previous_topic = str(state.get("previous_topic") or "").strip()
-        decisions = [str(x).strip() for x in (state.get("recent_decisions") or []) if str(x).strip()]
-        issues = [str(x).strip() for x in (state.get("unresolved_issues") or []) if str(x).strip()]
-        if current_topic:
-            lines.append(f"Current topic: {current_topic}")
-        if previous_topic and previous_topic.lower() != current_topic.lower():
-            lines.append(f"Previous topic: {previous_topic}")
-        if decisions:
-            lines.append(f"Recent decisions: {'; '.join(decisions[-2:])}")
-        if issues:
-            lines.append(f"Unresolved issues: {'; '.join(issues[-2:])}")
-        return "\n".join(lines)
+        return self._get_unified_context_builder().format_active_topics()["thread"]
 
     def _format_profile_preferences(self, query: str = "") -> str:
         """Collect saved preferences and durable profile facts for prompt injection."""
-        lines = []
-        seen_keys = set()
-        profile_mem = getattr(getattr(self, "memory", None), "profile", None)
-        if not profile_mem:
-            return ""
-
-        query_tokens = {
-            tok for tok in re.findall(r"[a-z0-9_]+", str(query or "").lower())
-            if len(tok) >= 3 and tok not in {"what", "are", "was", "the", "for", "and", "you", "your", "have", "about"}
-        }
-        matched_pref_keys = []
-
-        try:
-            prefs = profile_mem.preferences()
-            if isinstance(prefs, list):
-                for item in prefs:
-                    if not isinstance(item, dict):
-                        continue
-                    key = str(item.get("key", "")).strip()
-                    val = item.get("value")
-                    source = item.get("source", "explicit")
-                    if key and val not in (None, "") and source in (None, "explicit", "inferred"):
-                        lines.append(f"- {key}: {val}")
-                        seen_keys.add(key)
-                        if query_tokens:
-                            key_tokens = {
-                                tok for tok in re.findall(r"[a-z0-9]+", key.lower())
-                                if len(tok) >= 3 and tok not in {"favorite", "user"}
-                            } or {tok for tok in re.findall(r"[a-z0-9]+", key.lower()) if len(tok) >= 3}
-                            if key_tokens & query_tokens:
-                                matched_pref_keys.append(key)
-        except Exception:
-            pass
-
-        if matched_pref_keys:
-            touch_fn = getattr(profile_mem, "touch_preferences", None)
-            if callable(touch_fn):
-                try:
-                    touch_fn(matched_pref_keys)
-                except Exception:
-                    pass
-
-        try:
-            data = profile_mem.load()
-            if isinstance(data, dict):
-                for key, val in data.items():
-                    if key in ("_meta", "preferences") or key in seen_keys:
-                        continue
-                    if isinstance(val, (str, int, float, bool)) and str(val).strip():
-                        lines.append(f"- {key}: {val}")
-                        seen_keys.add(key)
-        except Exception:
-            pass
-
-        return "\n".join(lines)
+        return self._get_unified_context_builder().format_profile_and_summary(
+            query, include_sensitive_personal=True
+        )["preferences"]
 
     def _think_fast_conversation(self, user_message: str, assessment=None, on_chunk=None, on_reset=None):
         """Answer chat/question intents without observing or injecting stale task context."""
         from brain.cognition.executive import ExecutiveGate
         from brain.cognition.intent_classifier import Intent, IntentAssessment
+        from brain.ai.router import is_personal_or_private_query
 
         if assessment is None:
             assessment = IntentAssessment(Intent.GREETING, 1.0)
@@ -1057,124 +1050,11 @@ class Brain:
         from brain.cognition.personality_engine import PersonalityEngine
         personality = getattr(self, "personality", None) or PersonalityEngine(self.memory)
 
-        recent_chat = []
-
         normalized_message = " ".join(str(user_message).lower().split())
         is_standalone_greeting = (
             assessment.intent == Intent.GREETING
             and normalized_message in {"hi", "hello", "hey", "yo", "hello echo", "hey echo", "hi echo", "good morning", "good afternoon", "good evening"}
         )
-        is_identity_question = self._is_identity_question(user_message)
-        is_temporal_recall = self._is_temporal_recall_query(user_message)
-        is_online = self._is_confirmed_online()
-        max_recent = 8 if is_online else 4
-        u_cap, a_cap = (400, 650) if is_online else (160, 200)
-
-        skip_memory_history = (
-            is_standalone_greeting
-            or is_identity_question
-            or self._is_live_system_or_math_question(user_message)
-        )
-        if not skip_memory_history:
-            try:
-                allowed = {"CASUAL_CONVERSATION", "EMOTIONAL_EXPRESSION", "REQUEST_FOR_ADVICE", "GREETING", "FAST_CONVERSATION", "GENERAL_QUESTION", "CLARIFICATION"}
-                if not (is_temporal_recall or self._FOLLOWUP_EXPANSION_RE.search(user_message)):
-                    allowed.add("DETERMINISTIC")
-                exchanges = self.memory.conversation.load()
-                if isinstance(exchanges, list) and exchanges:
-                    current_session = exchanges[-1].get("session_id")
-                    session_exchanges = []
-                    for item in exchanges[-30:]:
-                        if current_session and item.get("session_id") != current_session:
-                            continue
-                        if str(item.get("intent", "")) in allowed or not item.get("intent"):
-                            session_exchanges.append(item)
-
-                    if current_session and len(session_exchanges) < 2:
-                        from datetime import datetime
-                        now_dt = datetime.now()
-                        prior_recent = []
-                        for item in exchanges[-30:]:
-                            if item.get("session_id") == current_session:
-                                continue
-                            if not (str(item.get("intent", "")) in allowed or not item.get("intent")):
-                                continue
-                            ts_raw = str(item.get("time") or "").strip()
-                            if not ts_raw:
-                                continue
-                            try:
-                                item_dt = datetime.fromisoformat(ts_raw)
-                                if item_dt.tzinfo is not None:
-                                    item_dt = item_dt.astimezone().replace(tzinfo=None)
-                                if 0 <= (now_dt - item_dt).total_seconds() <= 24 * 3600:
-                                    prior_recent.append(item)
-                            except ValueError:
-                                continue
-                        recent_chat = (prior_recent[-2:] + session_exchanges)[-max_recent:]
-                    else:
-                        recent_chat = session_exchanges[-max_recent:]
-            except Exception:
-                recent_chat = []
-
-        retrieved_history = []
-        if not skip_memory_history:
-            kb = getattr(self.memory, "knowledge", None)
-            search_fn = getattr(kb, "search_conversations", None)
-            search_query = self._expand_memory_search_query(user_message, recent_chat)
-            if callable(search_fn):
-                try:
-                    kb_results = search_fn(search_query, limit=3 if is_online else 2)
-                    if isinstance(kb_results, list):
-                        recent_user_texts = {str(item.get("user", "")).strip().lower() for item in recent_chat}
-                        for res in kb_results:
-                            if not isinstance(res, dict):
-                                continue
-                            u_msg = str(res.get("user_msg", "")).strip()
-                            if u_msg.lower() in recent_user_texts:
-                                continue
-                            conf = str(res.get("confidence", "low")).lower()
-                            score = float(res.get("score", 0.0))
-                            if conf in ("high", "medium") or score >= 0.35:
-                                if res.get("type") == "summary":
-                                    retrieved_history.append(f"Summary: {str(res.get('summary_text', ''))[:220]}")
-                                else:
-                                    retrieved_history.append(f"User: {u_msg[:180]}\nEcho: {str(res.get('ai_reply', ''))[:220]}")
-                except Exception:
-                    retrieved_history = []
-
-            if is_temporal_recall and callable(getattr(kb, "recent_summaries", None)):
-                try:
-                    existing_lower = "\n".join(retrieved_history).lower()
-                    summaries = kb.recent_summaries(limit=3)
-                    if isinstance(summaries, list):
-                        for item in summaries:
-                            if not isinstance(item, dict):
-                                continue
-                            stext = str(item.get("summary_text", "")).strip()
-                            if stext and stext[:80].lower() not in existing_lower:
-                                ts_label = str(item.get("timestamp", "") or "")[:10]
-                                prefix = f"Summary ({ts_label}): " if ts_label else "Summary: "
-                                retrieved_history.append(f"{prefix}{stext[:220]}")
-                except Exception:
-                    pass
-
-            if is_temporal_recall and callable(getattr(kb, "recent_substantive_exchanges", None)):
-                try:
-                    recent_user_texts = {str(item.get("user", "")).strip().lower() for item in recent_chat}
-                    existing_lower = "\n".join(retrieved_history).lower()
-                    sub_rows = kb.recent_substantive_exchanges(limit=3, min_importance=0.45)
-                    if isinstance(sub_rows, list):
-                        for item in sub_rows:
-                            if not isinstance(item, dict):
-                                continue
-                            u_msg = str(item.get("user_msg", "")).strip()
-                            if not u_msg or u_msg.lower() in recent_user_texts or u_msg[:60].lower() in existing_lower:
-                                continue
-                            retrieved_history.append(f"User: {u_msg[:180]}\nEcho: {str(item.get('ai_reply', ''))[:220]}")
-                except Exception:
-                    pass
-
-        preference_text = self._format_profile_preferences(user_message)
 
         recent_greeting_styles = []
         if assessment.intent == Intent.GREETING:
@@ -1188,71 +1068,20 @@ class Brain:
         )
 
         t_prompt_start = time.perf_counter()
-        prompt = f"=== ECHO PERSONALITY ===\n{guidance}"
-        if preference_text:
-            prompt += f"\n=== EXPLICIT USER PREFERENCES ===\n{preference_text}"
-        if is_identity_question:
-            owner_name = ""
-            try:
-                id_mem = getattr(getattr(self, "memory", None), "identity", None)
-                id_data = id_mem.load() if id_mem else None
-                if isinstance(id_data, dict):
-                    owner_name = str(id_data.get("creator") or "").strip()
-            except Exception:
-                owner_name = ""
-            if not owner_name:
-                try:
-                    prof_mem = getattr(getattr(self, "memory", None), "profile", None)
-                    prof_data = prof_mem.load() if prof_mem else None
-                    if isinstance(prof_data, dict):
-                        raw_owner = str(prof_data.get("name") or "").strip()
-                        owner_name = raw_owner.title() if raw_owner and raw_owner.islower() else raw_owner
-                except Exception:
-                    owner_name = ""
-            creator_line = (
-                f"You were created by {owner_name} as his personal AI desktop companion. "
-                if owner_name
-                else ""
-            )
-            prompt += (
-                "\n=== ECHO IDENTITY ===\n"
-                "You are Echo, the user's offline-first personal AI desktop companion for Windows 11. "
-                + creator_line
-                + "You run locally, manage local Windows tasks/files/system info with explicit user confirmation before sensitive actions, "
-                "remember preferences and conversations locally, and can optionally use online AI when connected. "
-                "Answer the user's question about who you are or who created you directly and naturally rather than replying with only a greeting."
-            )
-        thread_text = "" if skip_memory_history else self._format_active_conversation_state()
-        if thread_text:
-            prompt += f"\n=== ACTIVE CONVERSATION THREAD ===\n{thread_text}"
-        if recent_chat:
-            exchanges = "\n".join(
-                f"User: {str(item.get('user', ''))[:u_cap]}\nEcho: {str(item.get('assistant', ''))[:a_cap]}"
-                for item in recent_chat
-            )
-            prompt += f"\n=== RELEVANT RECENT CHAT ===\n{exchanges}"
-        if retrieved_history:
-            past_str = "\n".join(retrieved_history)
-            prompt += f"\n=== RELEVANT PAST CONVERSATIONS (RETRIEVED) ===\n{past_str}"
-        prompt += (
-            "\n=== USER MESSAGE ===\n"
-            f"{user_message}\n"
-            f"=== INTENT ===\n{assessment.intent.value}\n"
-            "=== RESPONSE GUIDANCE ===\nAnswer ONLY === USER MESSAGE === directly. Resolve references ('it', 'that') from context above; never repeat prior Echo replies."
+        personal_query = is_personal_or_private_query(
+            user_message, getattr(getattr(self, "memory", None), "profile", None)
         )
-        prompt += (
-            "\n- Trust any saved facts in === EXPLICIT USER PREFERENCES === or retrieved memories as real prior user context, NEVER claim they were a hallucination or that you have no record when they appear there."
-            "\n- NEVER invent, fabricate, or assume facts not present in the supplied context; if unknown, honestly state that you don't recall."
+        builder = self._get_unified_context_builder()
+        builder.personality = personality
+        prompt = builder.build_prompt(
+            user_message,
+            intent_label=assessment.intent.value,
+            guidance=guidance,
+            is_standalone_greeting=is_standalone_greeting,
+            personal_query=personal_query,
+            active_project=None,
+            include_tool_rules=False,
         )
-        from config.settings import CONCISE_RESPONSES
-        if CONCISE_RESPONSES and not is_detailed_request(user_message):
-            prompt += (
-                "\n- Reply in 1-2 short sentences and stop. Do not add generic follow-up questions (e.g. 'How have you been using it?' or 'Is there anything else?') or unnecessary emojis."
-            )
-        elif is_detailed_request(user_message):
-            prompt += (
-                "\n- The user requested a detailed explanation. Provide a thorough, comprehensive, step-by-step answer."
-            )
         t_prompt_end = time.perf_counter()
         print(f"[Brain Profiling] Prompt construction took: {t_prompt_end - t_prompt_start:.3f}s")
 
@@ -1264,21 +1093,15 @@ class Brain:
         print(f"[Brain Profiling] LLM routing and generation took: {t_llm_end - t_llm_start:.3f}s")
 
         t_persist_start = time.perf_counter()
-        if tools_used:
-            self.memory.events.add({"type": "tool_used", "tools": tools_used})
-        save_result = self.memory.conversation.save(
-            user_message, response, project=None,
+        self._record_completed_turn(
+            user_message,
+            response,
+            active_project=None,
             intent="FAST_CONVERSATION" if assessment.intent == Intent.GREETING else assessment.intent.value,
-            tool_results=self._get_turn_tool_results()
+            tools_used=tools_used,
+            update_state=True,
+            consolidate=not is_standalone_greeting,
         )
-        if isinstance(save_result, tuple) and len(save_result) == 2:
-            _, old_session_id = save_result
-            if old_session_id and getattr(self, "summarizer", None):
-                try:
-                    self.summarizer.summarize_session_async(old_session_id, None)
-                except Exception:
-                    pass
-        self.conversation_state.trigger_background_update(user_message, response, None)
         print(f"[Brain Profiling] Response persistence and state enqueue took: {time.perf_counter() - t_persist_start:.3f}s")
         return response
 

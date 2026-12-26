@@ -2,7 +2,7 @@
 
 **An offline-first, personal AI desktop companion for Windows 11.**
 
-![Release](https://img.shields.io/badge/release-v1.1.0-blue)
+![Release](https://img.shields.io/badge/release-v1.2.0-blue)
 ![Python](https://img.shields.io/badge/python-3.14%2B-3776AB?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Windows%2011%20(ARM64%20%2F%20x64)-0078D4?logo=windows&logoColor=white)
 ![UI](https://img.shields.io/badge/UI-PySide6-41CD52)
@@ -15,9 +15,9 @@ Echo runs locally on your Windows PC—using local inference (`llama.cpp` / Olla
 
 ## Overview & Key Features
 
-- **Offline-First Hybrid AI Routing (`brain/ai/router.py`)**: Serves local replies via `llama-server.exe` (`LocalLLMProvider`, `local_qwen` with cold-start retry) and Ollama (`qwen3`, `phi4-mini`), probes startup connectivity on first turn (`_ensure_network_sampled()`), accelerates through **Groq** (`openai/gpt-oss-120b`), **Cerebras** (`gpt-oss-120b`), and **Gemini** (`gemini-3.5-flash-lite`) when online, quarantines `402`/`404` errors (`AUTH_ERROR`), and recovers transient cooldowns once connectivity returns.
+- **Offline-First Hybrid AI & Local Personal Routing (`brain/ai/router.py`)**: Serves local replies via `llama-server.exe` (`LocalLLMProvider`, `local_qwen` with cold-start retry) and Ollama (`qwen3`, `phi4-mini`), probes startup connectivity on first turn (`_ensure_network_sampled()`), accelerates non-personal queries through **Groq** (`openai/gpt-oss-120b`), **Cerebras** (`gpt-oss-120b`), and **Gemini** (`gemini-3.5-flash-lite`) when online, keeps personal/private queries strictly local-only via `is_personal_or_private_query()` (`Local • Personal • <Engine>`), quarantines `402`/`404` errors (`AUTH_ERROR`), and recovers transient cooldowns once connectivity returns.
 - **Word-by-Word Streaming**: Streams incremental tokens with `<think>` tag filtering across both local and cloud providers while keeping `ChatWindow` horizontally locked and monotonically expanding.
-- **Human-Brain Memory & Continuity (`brain/memory/`, `brain/cognition/`)**: Combines durable preferences (`database/profile.json` with `touch_preferences()` reinforcement), 50-turn secret-redacted exchanges (`database/conversations.json`), SQLite FTS5 archival search + `memory_metadata` Ebbinghaus decay & reinforcement (`database/knowledge.db`), 24-hour cross-session carryover, temporal recall, asynchronous rollover summaries, and pronoun/follow-up topic tracking (`ConversationState`).
+- **Unified Cross-Model Memory & Multi-Topic Continuity (`brain/memory/`, `brain/cognition/`)**: Combines `UnifiedMemoryContextBuilder` ("One Brain, Many Voices" across every model), `MemorySynthesizer` (`_echo_memory_summary_v1` `<= 600` chars + contradiction resolution), durable preferences (`database/profile.json`), 50-turn model-agnostic `database/conversations.json` (`6` offline budgeted / `10` online), distraction-proof `topic_stack` (`ConversationState`), and hybrid semantic + SQLite FTS5 search with Ebbinghaus decay & reinforcement (`database/knowledge.db`).
 - **Windows 11 Laptop Controls, Inspection & Safe Documents (`execution/windows_master.py`, `execution/files.py`, `execution/documents.py`)**:
   - **Controls**: Display brightness (`WmiMonitorBrightnessMethods`), master audio volume & mute (`CoreAudio IAudioEndpointVolume`), Bluetooth radio, and Wi-Fi radio (`WinRT Radio` / `netsh`).
   - **Inspection & Files**: Live Bluetooth/Wi-Fi/volume/brightness/drive storage/battery/RAM/process checks, Echo self-resource monitoring (`get_echo_self_status`), multi-drive folder creation (`D:\...`, `Desktop\...`), and path-validated reading of `.txt`, `.py`, `.md`, `.csv`, `.json`, `.docx`, `.pdf` documents across user folders and mounted local data drives (e.g. `D:\`).
@@ -108,10 +108,10 @@ Install development dependencies and run the suite:
 ```powershell
 pip install -r requirements-dev.txt
 
-# Fast v1.1.0 & offline/online regression suites
-python -m pytest tests/regression/test_v1_1_human_memory.py tests/regression/test_offline_v1_live_bugs.py -v --tb=short
+# Fast v1.2.0, v1.1.0 & offline/online regression suites
+python -m pytest tests/regression/test_v1_2_unified_brain_memory.py tests/regression/test_v1_1_human_memory.py tests/regression/test_offline_v1_live_bugs.py -v --tb=short
 
-# Full automated suite (verified v1.1.0 baseline: 664 passed, 4 skipped)
+# Full automated suite (verified v1.2.0 baseline: 669 passed, 4 skipped)
 python -m pytest tests/unit tests/integration tests/regression -q --tb=short
 ```
 
@@ -119,9 +119,10 @@ python -m pytest tests/unit tests/integration tests/regression -q --tb=short
 
 ## Roadmap
 
-### Completed (`v1.0.0` – `v1.1.0`)
-- Offline-first hybrid routing (`llama-server.exe` + Ollama + Groq / Cerebras / Gemini) with first-turn online probing, `402`/`404` quarantine, cold-start local retry, streaming, and `<think>` filtering
-- Human-brain memory (`memory_metadata` Ebbinghaus retention decay, retrieval reinforcement, and safe low-value pruning) + ChatGPT-style continuity (`ConversationState` topic tracking, pronoun expansion, 24h carryover, and rollover summaries)
+### Completed (`v1.0.0` – `v1.2.0`)
+- Unified cross-model memory (`UnifiedMemoryContextBuilder`), distraction-proof `topic_stack` (`ConversationState`), `MemorySynthesizer` with contradiction updates, offline hybrid semantic + FTS5 recall, and strict local-only `is_personal_or_private_query()` routing
+- Offline-first hybrid routing (`llama-server.exe` + Ollama + Groq / Cerebras / Gemini) with first-turn online probing, `402`/`404` quarantine, cold-start local retry, streaming, `<think>` filtering, and `echo_stable` worktree isolation (`scripts/promote_to_stable.ps1`)
+- Human-brain memory (`memory_metadata` Ebbinghaus retention decay, retrieval reinforcement, and safe low-value pruning), rollover summaries, and 48h cross-session carryover
 - Windows 11 ARM64 laptop controls, inspection tools, self-resource awareness, authenticated self-restart, and path-validated local/data-drive (`D:\`) document reading
 - 100% silent text-only PySide6 UI with `+` attachment menu, screenshot capture, silent toasts, max-2-bubble pruning, and 30-minute idle/reboot visible chat reset
 

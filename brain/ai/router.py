@@ -52,6 +52,17 @@ def is_fast_conversation(prompt: str) -> bool:
     return " ".join(normalized.split()) in _FAST_CONVERSATION_MESSAGES
 
 
+def _extract_user_message_block(prompt: str) -> str:
+    """Extract the === USER MESSAGE === section when given a structured prompt, else raw prompt."""
+    text = str(prompt or "")
+    match = re.search(
+        r"===\s*USER MESSAGE\s*===\s*(.*?)(?=\n===\s*[A-Z][A-Z _-]*\s*===|\Z)",
+        text,
+        re.IGNORECASE | re.DOTALL,
+    )
+    return (match.group(1) if match else text).strip()
+
+
 def requires_internet(prompt: str) -> bool:
     """Identify live-web intent from the user's request, not injected context."""
     raw_lower = " ".join(str(prompt or "").lower().split())
@@ -61,12 +72,7 @@ def requires_internet(prompt: str) -> bool:
     ):
         return False
 
-    user_message = re.search(
-        r"===\s*USER MESSAGE\s*===\s*(.*?)(?=\n===\s*[A-Z][A-Z _-]*\s*===|\Z)",
-        prompt,
-        re.IGNORECASE | re.DOTALL,
-    )
-    text = " ".join((user_message.group(1) if user_message else prompt).lower().split())
+    text = " ".join(_extract_user_message_block(prompt).lower().split())
     if not text:
         return False
 
@@ -360,6 +366,101 @@ def _extract_delete_target(prompt: str) -> Optional[str]:
 
 _LOCAL_ONLY_PROVIDERS = frozenset({"ollama", "local_qwen", "phi4_mini"})
 _ATTACHMENT_MARKER_RE = re.compile(r"^\s*\[Attachment:\s+.+\]", re.MULTILINE)
+
+_HARDWARE_OR_OS_POSSESSIVE_RE = re.compile(
+    r"\bmy\s+(?:(?:current|actual|remaining|total|available|free|live|laptop|computer|pc|desktop|system)\s+){0,2}"
+    r"(?:laptop|computer|pc|desktop|system|battery|volume|audio|sound|brightness|"
+    r"bluetooth|wi-?fi|network|cpu|processor|gpu|npu|ram|memory|disk|drive|storage|"
+    r"screen|windows|files?|folders?|downloads|documents|pictures|videos|microphone|camera|specs?)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_PERSONAL_RECALL_RE = re.compile(
+    r"\b(?:what\s+do\s+you\s+know\s+about\s+me|tell\s+me\s+(?:what|everything)\s+you\s+know\s+about\s+me|"
+    r"who\s+am\s+i|what(?:'s|\s+is|\s+are)\s+my\s+name|do\s+you\s+(?:remember|recall)\s+(?:me|my)|"
+    r"what\s+did\s+i\s+(?:tell|say\s+to)\s+you|remind\s+me\s+(?:what|about)\s+(?:my|i)\b|"
+    r"based\s+on\s+(?:me|my\s+(?:profile|memory|goals?|projects?|preferences?|background|history))|"
+    r"personalized\s+for\s+me)\b",
+    re.IGNORECASE,
+)
+_PERSONAL_DOMAIN_RE = re.compile(
+    r"\bmy\s+(?:favou?rite|goals?|projects?|college|university|school|degree|major|"
+    r"schedule|routine|habits?|job|career|work|budget|skills?|hobb(?:y|ies)|background|"
+    r"preferences?|notes?|resume|echo|life|health|family|birthday|age|city|home|"
+    r"primary\s+language|tech\s+stack|interests?)\b",
+    re.IGNORECASE,
+)
+_SELF_STATE_QUESTION_RE = re.compile(
+    r"^(?:what(?:'s|\s+is|\s+are)\s+my\s+[a-z0-9 _-]{2,40}|"
+    r"what\s+(?:language|tool|app|stack|project|role|job|hobby)\s+(?:do|did)\s+i\s+(?:use|prefer|like|pick|choose|work\s+on|build)|"
+    r"which\s+(?:language|tool|app|framework)\s+(?:is\s+my\s+favou?rite|do\s+i\s+prefer))\b",
+    re.IGNORECASE,
+)
+
+
+def is_personal_or_private_query(prompt: str, profile_memory=None) -> bool:
+    """
+    Detect queries asking about the user, their saved memories, preferences, identity,
+    private life, personal projects/goals, or personalized advice so they stay strictly local.
+    """
+    raw_lower = " ".join(str(prompt or "").lower().split())
+    if (
+        raw_lower.startswith("extract the current conversation state based on these new exchanges")
+        or raw_lower.startswith("summarize the following conversation session")
+    ):
+        return False
+
+    text = " ".join(_extract_user_message_block(prompt).lower().split())
+    if not text:
+        return False
+
+    if "=== echo personal" in raw_lower and "local-only" in raw_lower:
+        return True
+
+    # Exclude deterministic hardware/OS state queries ("what is my battery/volume/wifi/cpu/ram")
+    if _HARDWARE_OR_OS_POSSESSIVE_RE.search(text) and not _EXPLICIT_PERSONAL_RECALL_RE.search(text) and not _PERSONAL_DOMAIN_RE.search(text):
+        return False
+
+    # Exclude explicit live web lookup queries unless explicitly asking about stored personal profile/memory
+    if requires_internet(text) and not _EXPLICIT_PERSONAL_RECALL_RE.search(text) and not _PERSONAL_DOMAIN_RE.search(text):
+        return False
+
+    if _EXPLICIT_PERSONAL_RECALL_RE.search(text) or _PERSONAL_DOMAIN_RE.search(text) or _SELF_STATE_QUESTION_RE.search(text):
+        return True
+
+    # Check references against keys/terms actually present in ProfileMemory / memory_summary
+    if profile_memory is not None and re.search(r"\b(?:i|me|my|mine)\b", text):
+        query_words = {
+            tok for tok in re.findall(r"[a-z0-9]{3,}", text)
+            if tok not in {"what", "are", "was", "were", "the", "for", "and", "you", "your", "have", "about", "tell", "know", "did", "does"}
+        }
+        if query_words:
+            try:
+                prefs = profile_memory.preferences() or []
+            except Exception:
+                prefs = []
+            for item in prefs:
+                if not isinstance(item, dict):
+                    continue
+                key_tokens = {
+                    tok for tok in re.findall(r"[a-z0-9]{3,}", str(item.get("key") or "").lower())
+                    if tok not in {"user", "fact"}
+                }
+                if key_tokens & query_words:
+                    return True
+            try:
+                load_fn = getattr(profile_memory, "load", None)
+                pdata = load_fn() if callable(load_fn) else {}
+                if isinstance(pdata, dict):
+                    for k in pdata.keys():
+                        if k in ("_meta", "preferences"):
+                            continue
+                        k_tokens = set(re.findall(r"[a-z0-9]{3,}", str(k).lower()))
+                        if k_tokens & query_words:
+                            return True
+            except Exception:
+                pass
+
+    return False
 
 
 def _contains_private_attachments(prompt: str) -> bool:
@@ -826,8 +927,10 @@ class AIRouter:
             return f"Local • {local_model_name or 'Local model'}"
         return f"Online • {name.capitalize()}"
 
-    def _used_route_label(self, name: str, provider) -> str:
+    def _used_route_label(self, name: str, provider, *, personal: bool = False) -> str:
         label = self._route_label(name, provider)
+        if personal and label.startswith("Local • "):
+            label = "Local • Personal • " + label[len("Local • "):]
         if getattr(self, "online_provider_available", None) is False and label.startswith("Local •"):
             return f"Offline • {label}"
         return label
@@ -2091,20 +2194,23 @@ class AIRouter:
         on_reset: Optional[Callable[[], None]] = None,
     ):
         private_attachments = _contains_private_attachments(prompt)
-        if not private_attachments and not self.force_local_mode:
+        profile_mem = getattr(getattr(self, "memory", None), "profile", None)
+        personal_query = is_personal_or_private_query(prompt, profile_mem)
+        local_only = private_attachments or personal_query
+        if not local_only and not self.force_local_mode:
             self._ensure_network_sampled()
         internal_task = str(task or "").lower() in {"fast_response", "reason", "summarize", "memory", "internal"}
-        if not private_attachments and not internal_task and requires_internet(prompt) and getattr(self, "online_provider_available", None) is False:
+        if not local_only and not internal_task and requires_internet(prompt) and getattr(self, "online_provider_available", None) is False:
             self._notify("Offline • Internet required")
             return "This request needs an internet connection, but this device is offline. I haven't searched or opened any online service."
         classification = self._classify(task, prompt, has_tools=False)
         try:
-            chain = self._get_provider_chain(classification, requires_tools=False, local_only=private_attachments)
+            chain = self._get_provider_chain(classification, requires_tools=False, local_only=local_only)
         except TypeError:
             chain = self._get_provider_chain(classification, requires_tools=False)
-        chain = self._enforce_local_chain(chain, private_attachments)
+        chain = self._enforce_local_chain(chain, local_only)
 
-        mode_str = "LOCAL_ONLY" if private_attachments or self.force_local_mode or classification == "OFFLINE" or getattr(self, "online_provider_available", None) is False else "NORMAL"
+        mode_str = "LOCAL_ONLY" if local_only or self.force_local_mode or classification == "OFFLINE" or getattr(self, "online_provider_available", None) is False else "NORMAL"
         print(f"[Router] Task: {classification} | Mode: {mode_str}")
         if not chain:
             if private_attachments:
@@ -2120,7 +2226,7 @@ class AIRouter:
 
             # Calculate dynamic timeout based on P95 latency
             p95 = 0.0
-            if classification in health.stats:
+            if health and classification in health.stats:
                 p95 = health.stats[classification].p95_latency
 
             hard_cap = 15.0 if classification in ("CODING", "REASONING", "RESEARCH") else 10.0
@@ -2131,7 +2237,8 @@ class AIRouter:
             if name in ("ollama", "phi4_mini"):
                 from config.settings import OLLAMA_TIMEOUT
                 effective_timeout = max(dynamic_timeout, OLLAMA_TIMEOUT)
-            print(f"[Router] Selected: {identity} | Health: {health.state.name} | Timeout: {effective_timeout:.1f}s")
+            health_name = health.state.name if health else "UNKNOWN"
+            print(f"[Router] Selected: {identity} | Health: {health_name} | Timeout: {effective_timeout:.1f}s")
             start = time.perf_counter()
             chunks_emitted = 0
 
@@ -2162,7 +2269,7 @@ class AIRouter:
                 print(f"[Router] Result: SUCCESS | Latency: {elapsed:.2f}s")
                 self.health.record_success(name, classification, elapsed)
                 self.last_used_provider = name
-                self.last_used_status = self._used_route_label(name, provider)
+                self.last_used_status = self._used_route_label(name, provider, personal=personal_query)
                 self.consecutive_failures = 0
                 self._fallback_idx = 0
                 self._notify(self.last_used_status)
@@ -2215,21 +2322,24 @@ class AIRouter:
         on_reset: Optional[Callable[[], None]] = None,
     ):
         private_attachments = _contains_private_attachments(prompt)
-        if not private_attachments and not self.force_local_mode:
+        profile_mem = getattr(getattr(self, "memory", None), "profile", None)
+        personal_query = is_personal_or_private_query(prompt, profile_mem)
+        local_only = private_attachments or personal_query
+        if not local_only and not self.force_local_mode:
             self._ensure_network_sampled()
-        if not private_attachments and requires_internet(prompt) and getattr(self, "online_provider_available", None) is False:
+        if not local_only and requires_internet(prompt) and getattr(self, "online_provider_available", None) is False:
             self._notify("Offline • Internet required")
             return "This request needs an internet connection, but this device is offline. I haven't searched or opened any online service.", []
         selection_started = time.perf_counter()
         classification = self._classify("", prompt, has_tools=bool(tools))
         try:
-            chain = self._get_provider_chain(classification, requires_tools=bool(tools), local_only=private_attachments)
+            chain = self._get_provider_chain(classification, requires_tools=bool(tools), local_only=local_only)
         except TypeError:
             chain = self._get_provider_chain(classification, requires_tools=bool(tools))
-        chain = self._enforce_local_chain(chain, private_attachments)
+        chain = self._enforce_local_chain(chain, local_only)
         selection_elapsed = time.perf_counter() - selection_started
 
-        mode_str = "LOCAL_ONLY" if private_attachments or self.force_local_mode or classification == "OFFLINE" or getattr(self, "online_provider_available", None) is False else "NORMAL"
+        mode_str = "LOCAL_ONLY" if local_only or self.force_local_mode or classification == "OFFLINE" or getattr(self, "online_provider_available", None) is False else "NORMAL"
         print(f"[Router Profiling] Classification + model selection took: {selection_elapsed:.3f}s")
         print(f"[Router] Tool Task: {classification} | Mode: {mode_str}")
         if not chain:
@@ -2245,7 +2355,7 @@ class AIRouter:
             health = self.health.get_health(name)
 
             p95 = 0.0
-            if classification in health.stats:
+            if health and classification in health.stats:
                 p95 = health.stats[classification].p95_latency
 
             if name in ("ollama", "local_qwen"):
@@ -2259,7 +2369,8 @@ class AIRouter:
             if name in ("ollama", "phi4_mini"):
                 from config.settings import OLLAMA_TIMEOUT
                 effective_timeout = max(dynamic_timeout, OLLAMA_TIMEOUT)
-            print(f"[Router] Selected: {identity} | Health: {health.state.name} | Timeout: {effective_timeout:.1f}s")
+            health_name = health.state.name if health else "UNKNOWN"
+            print(f"[Router] Selected: {identity} | Health: {health_name} | Timeout: {effective_timeout:.1f}s")
             start = time.perf_counter()
             chunks_emitted = 0
 
@@ -2301,7 +2412,7 @@ class AIRouter:
                 print(f"[Router] Result: SUCCESS | Latency: {elapsed:.2f}s")
                 self.health.record_success(name, classification, elapsed)
                 self.last_used_provider = name
-                self.last_used_status = self._used_route_label(name, provider)
+                self.last_used_status = self._used_route_label(name, provider, personal=personal_query)
                 self.consecutive_failures = 0
                 self._fallback_idx = 0
                 _log_timing(f"{name.upper()} answered in {elapsed:.1f}s")
