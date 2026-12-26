@@ -1,14 +1,30 @@
-# install_autostart.ps1
+﻿# install_autostart.ps1
 #
 # Run this ONCE — right-click the file → "Run with PowerShell" —
 # to make Echo start automatically every time you sign in to Windows.
 
-$ProjectRoot = $PSScriptRoot
+$ScriptRoot = $PSScriptRoot
+$ParentRoot = Split-Path -Parent $ScriptRoot
+if ((Split-Path -Leaf $ScriptRoot) -ieq "echo_stable") {
+    $StableRoot = $ScriptRoot
+    $DevRoot = Join-Path $ParentRoot "echo"
+} else {
+    $DevRoot = $ScriptRoot
+    $SiblingStable = Join-Path $ParentRoot "echo_stable"
+    if (Test-Path (Join-Path $SiblingStable "main.py")) {
+        $StableRoot = $SiblingStable
+    } else {
+        $StableRoot = $ScriptRoot
+    }
+}
 
-$VenvPythonw = Join-Path $ProjectRoot ".venv\Scripts\pythonw.exe"
+$StableVenvPythonw = Join-Path $StableRoot ".venv\Scripts\pythonw.exe"
+$DevVenvPythonw = Join-Path $DevRoot ".venv\Scripts\pythonw.exe"
 
-if (Test-Path $VenvPythonw) {
-    $PythonwPath = $VenvPythonw
+if (Test-Path $StableVenvPythonw) {
+    $PythonwPath = $StableVenvPythonw
+} elseif (Test-Path $DevVenvPythonw) {
+    $PythonwPath = $DevVenvPythonw
 } else {
     $PythonwPath = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
 }
@@ -18,7 +34,7 @@ if (-not $PythonwPath) {
     exit 1
 }
 
-$TargetScript  = Join-Path $ProjectRoot "main.py"
+$TargetScript  = Join-Path $StableRoot "main.py"
 $StartupFolder = [Environment]::GetFolderPath("Startup")
 $LnkPath  = Join-Path $StartupFolder "Echo.lnk"
 $VbsPath  = Join-Path $StartupFolder "Echo.vbs"
@@ -35,7 +51,7 @@ $WScriptShell = New-Object -ComObject WScript.Shell
 $Shortcut = $WScriptShell.CreateShortcut($LnkPath)
 $Shortcut.TargetPath       = $PythonwPath
 $Shortcut.Arguments        = "`"$TargetScript`""
-$Shortcut.WorkingDirectory = (Split-Path -Path $PythonwPath -Parent)
+$Shortcut.WorkingDirectory = $StableRoot
 $Shortcut.WindowStyle      = 7  # Minimized
 $Shortcut.Save()
 
