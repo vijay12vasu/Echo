@@ -345,6 +345,73 @@ def parse_popout_box_request(prompt: str) -> tuple:
     return True, inner
 
 
+def parse_casual_box_request(prompt: str) -> int:
+    """Detect casual blank Temp box creation requests and return count (1..6), or 0 if not matched."""
+    raw = " ".join(str(prompt or "").lower().strip().rstrip(".!?").split())
+    if not raw:
+        return 0
+    if "chrome" in raw or "browser" in raw:
+        return 0
+    word_nums = {"a": 1, "an": 1, "one": 1, "another": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6}
+    m_multi = re.fullmatch(
+        r"(?:please\s+)?(?:create|open|make|launch|spawn|start)\s+"
+        r"(?:(\d+|one|two|three|four|five|six|a|an|another)\s+)?"
+        r"(?:new\s+|extra\s+|separate\s+|temp(?:orary)?\s+){0,2}(?:chat\s*box(?:es)?|box(?:es)?|temp\s*tabs?|tabs?)",
+        raw,
+    )
+    if m_multi:
+        token = m_multi.group(1) or "1"
+        count = int(token) if token.isdigit() else word_nums.get(token, 1)
+        return max(1, min(6, count))
+    if raw in {"new box", "new chatbox", "new temp box", "another box", "open another box"}:
+        return 1
+    return 0
+
+
+def parse_temp_box_leader_command(prompt: str) -> Optional[dict]:
+    """Parse Main Echo leader commands for listing or closing TempChatWindows."""
+    raw = " ".join(str(prompt or "").lower().strip().rstrip(".!?").split())
+    if not raw:
+        return None
+    if "chrome" in raw or "browser" in raw:
+        return None
+
+    if re.fullmatch(
+        r"(?:list|show|what(?:'s|s|\s+are)?)\s+(?:all\s+|currently\s+)?(?:open\s+)?(?:temp(?:orary)?\s+)?(?:chat\s*boxes|boxes|tabs)(?:\s+(?:are\s+)?open)?",
+        raw,
+    ) or raw in {"what boxes are open", "which boxes are open", "what tabs are open"}:
+        return {"action": "list"}
+
+    if re.fullmatch(
+        r"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:all\s+|every\s+)(?:the\s+|open\s+)?(?:extra\s+|temp(?:orary)?\s+)?(?:chat\s*boxes|boxes|tabs)",
+        raw,
+    ):
+        return {"action": "close_all"}
+
+    m_num = re.fullmatch(
+        r"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:the\s+)?(?:temp(?:orary)?\s+)?(?:chat\s*box|box|tab)\s+#?(\d+)",
+        raw,
+    )
+    if m_num:
+        return {"action": "close_one", "box_number": int(m_num.group(1))}
+
+    if re.fullmatch(r"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:the\s+)?(?:last|latest|newest)\s+(?:temp(?:orary)?\s+)?(?:chat\s*box|box|tab)", raw):
+        return {"action": "close_one", "selector": "last"}
+
+    m_named = re.fullmatch(
+        r"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:the\s+)?(.+?)\s+(?:chat\s*box|box|tab)",
+        raw,
+    )
+    if m_named:
+        q = m_named.group(1).strip()
+        if q.endswith((" temporary", " temp")) and not q.endswith(("user temp", "windows temp")):
+            q = re.sub(r"\s+(?:temporary|temp)$", "", q).strip()
+        if q and q not in {"this", "that", "the", "a", "my"}:
+            return {"action": "close_one", "query": q}
+
+    return None
+
+
 def _extract_drive_analysis_target(prompt_clean: str, raw_prompt: str = "") -> Optional[str]:
     """Detect read-only drive/junk storage analysis queries without hijacking single deletes or capacity-only checks."""
     clean = " ".join(str(prompt_clean or "").lower().split())
@@ -1419,7 +1486,7 @@ class AIRouter:
             return (f"{data['drive']} storage — Total: {size(data['total_bytes'])}; "
                     f"Used: {size(data['used_bytes'])}; Free: {size(data['free_bytes'])}; "
                     f"Usage: {data['usage_percent']:.1f}%.")
-        if name in {"analyze_drive_storage", "inspect_storage_category", "list_drives", "browse_folder", "search_files_anywhere", "zip_path", "unzip_archive"}:
+        if name in {"analyze_drive_storage", "inspect_storage_category", "clear_storage_category", "list_drives", "browse_folder", "search_files_anywhere", "zip_path", "unzip_archive"}:
             return data.get("summary") or data.get("message") or raw
         if name == "open_in_explorer":
             return f"Opened in File Explorer: {data.get('path', '')}"
@@ -1505,8 +1572,10 @@ class AIRouter:
                 for d in drives
             )
             return f"Storage: {summary}"
-        if name in {"open_file", "open_folder", "open_path_in_explorer"}:
+        if name in {"open_file"}:
             return f"Opened {data.get('path')} in the requested application." if data.get("success") else data.get("message", "The path could not be opened.")
+        if name in {"open_folder", "open_path_in_explorer"}:
+            return f"Opened in File Explorer: {data.get('path')}" if data.get("success") else data.get("message", "The path could not be opened.")
         if name == "get_system_information":
             lines = [f"Device: {data.get('device_model') or 'Unavailable'}",
                      f"Windows: {data.get('windows_release')} {data.get('windows_version')}",
@@ -1877,6 +1946,22 @@ class AIRouter:
         if not matched_category:
             return None
 
+        if matched_category == "Recycle Bin" and re.fullmatch(
+            r"(?:please\s+)?(?:empty|clear)\s+(?:the\s+)?recycle\s+bin(?:\s+(?:on|for)\s+[a-z](?:\s+drive|:))?",
+            low,
+        ):
+            return None
+
+        # Route destructive cleanup of allowlisted junk/cache categories through ToolExecutor confirmation!
+        if re.search(r"\b(?:delete|clear|clean|wipe|purge|remove|empty)\b", low):
+            if matched_category in {"User Temp", "Windows Temp", "Crash Dumps", "pip Cache", "npm Cache", "uv Cache", "Recycle Bin"}:
+                drive_match = re.search(r"\b([a-z])\s*(?::|drive)\b", low)
+                drive = drive_match.group(1).upper() if drive_match else ctx_drive
+                return self.tool_executor.execute(
+                    "clear_storage_category",
+                    {"category": matched_category, "drive": drive},
+                ), ["clear_storage_category"]
+
         # Only trigger without storage context when user is genuinely asking to inspect/explain that local item
         if not has_storage_ctx and not re.search(
             r"\b(?:what(?:'s|s|\s+is)|details?|explain|tell\s+me\s+about|inspect|check|show|contents?|safe\s+to\s+delete|ahow)\b",
@@ -1890,6 +1975,46 @@ class AIRouter:
             "inspect_storage_category",
             {"category": matched_category, "drive": drive},
         ), ["inspect_storage_category"]
+
+    def _resolve_storage_clear_followup(self, prompt: str):
+        """Intercept 'then oki delete all' / 'clear it' after inspecting User Temp or other safe junk categories."""
+        low = " ".join(str(prompt or "").lower().strip().rstrip(".!?").split())
+        if not low:
+            return None
+        clear_cue = bool(
+            re.search(
+                r"^(?:(?:then|ok|okay|oki|alright|please|yes)\s+)*(?:delete\s+(?:all|it|them|those)|"
+                r"clear\s+(?:all|it|that|this|them|that\s+folder)|clean\s+(?:it|that|that\s+folder)|"
+                r"empty\s+(?:it|that|that\s+folder)|remove\s+(?:all|them|those))\b",
+                low,
+            )
+            or re.search(r"\b(?:delete\s+all|clear\s+that\s+folder|clean\s+that\s+folder)\b", low)
+        )
+        if not clear_cue:
+            return None
+
+        mem = getattr(self, "memory", None)
+        conv = getattr(mem, "conversation", None) if mem else None
+        if not conv:
+            return None
+
+        latest = conv.latest_tool_result(list_result=None)
+        if not isinstance(latest, dict):
+            return None
+        snap = latest.get("result") or {}
+        if str(snap.get("operation") or "") != "inspect_storage_category":
+            return None
+        structured = snap.get("structured_data")
+        if not isinstance(structured, dict):
+            return None
+        category = str(structured.get("category") or "")
+        drive = str(structured.get("drive") or "C").strip(":\\") or "C"
+        if category in {"User Temp", "Windows Temp", "Crash Dumps", "pip Cache", "npm Cache", "uv Cache", "Recycle Bin"}:
+            return self.tool_executor.execute(
+                "clear_storage_category",
+                {"category": category, "drive": drive},
+            ), ["clear_storage_category"]
+        return None
 
     def _deterministic_route(self, prompt: str):
         """Pre-router for instant local-first execution of predictable intents."""
@@ -1906,6 +2031,10 @@ class AIRouter:
         reference_result = self._resolve_result_reference(prompt)
         if reference_result:
             return reference_result
+
+        clear_storage_result = self._resolve_storage_clear_followup(prompt)
+        if clear_storage_result:
+            return clear_storage_result
 
         drilldown_result = self._resolve_storage_category_drilldown(prompt)
         if drilldown_result:
@@ -2253,18 +2382,16 @@ class AIRouter:
         if open_match:
             target = open_match.group(1).strip().strip('"').rstrip(".!?,")
             target_lower = target.lower()
-            if target_lower.startswith("my "):
+            had_my_prefix = target_lower.startswith("my ")
+            if had_my_prefix:
                 target = target[3:]
                 target_lower = target.lower()
+            had_folder_suffix = bool(re.search(r"\s+folder$", target, flags=re.I))
             target = re.sub(r"\s+folder$", "", target, flags=re.I)
             target_lower = target.lower()
             if " and " not in target:
-                from execution.applications import discover_application
-                # A. Known application
-                if discover_application(target):
-                    return self.tool_executor.execute("open_application", {"app_name": target}), ["open_application"]
-
-                # B. Known Windows folder or drive ("open d drive", "open user temp", "open appdata")
+                # B-first. Known Windows folders ALWAYS resolve directly before
+                # any earlier list_drives/tool snapshot or fuzzy app discovery!
                 special_folders = {
                     "downloads": "Downloads",
                     "documents": "Documents",
@@ -2280,7 +2407,15 @@ class AIRouter:
                     "localappdata": "localappdata",
                 }
                 if target_lower in special_folders:
-                    return self._run_windows_tool("open_folder", {"path": special_folders[target_lower]}), ["open_folder"]
+                    folder_arg = special_folders[target_lower]
+                    if had_my_prefix and had_folder_suffix and target_lower in {"downloads", "documents", "desktop", "pictures", "videos", "music", "home"}:
+                        return self._run_windows_tool("open_folder", {"path": folder_arg}), ["open_folder"]
+                    return self._run_windows_tool("open_in_explorer", {"path": folder_arg}), ["open_in_explorer"]
+
+                from execution.applications import discover_application
+                # A. Known application
+                if discover_application(target):
+                    return self.tool_executor.execute("open_application", {"app_name": target}), ["open_application"]
 
                 drive_open_m = re.fullmatch(r"([a-z])(?:\s+drive|:)", target_lower)
                 if drive_open_m:

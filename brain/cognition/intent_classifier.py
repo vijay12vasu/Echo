@@ -80,7 +80,18 @@ class IntentClassifier:
             r"(?:please )?(?:cancel|stop|abort) (?:that|the task|task|it|(?:the )?(?:current |active )?task)", normalized
         ):
             return IntentAssessment(Intent.CANCELLATION, 1.0, emotion)
-        if normalized in {"no", "no thanks"} and has_pending_confirmation:
+        if has_pending_confirmation and (
+            normalized in {
+                "no", "no thanks", "nope", "nah", "don't", "dont", "dont do",
+                "don't do it", "dont do it", "umm dont do", "um dont do",
+                "umm don't do", "um don't do", "never mind", "nevermind",
+                "leave it", "skip", "not now", "no don't", "no dont",
+            }
+            or re.fullmatch(
+                r"(?:(?:umm?|uhh?|no)\s+)*(?:don'?t|do\s+not)(?:\s+(?:do|run)(?:\s+(?:it|that))?)?",
+                normalized,
+            )
+        ):
             return IntentAssessment(Intent.CANCELLATION, 0.98, emotion)
         if normalized in self._CONFIRMATIONS and has_pending_confirmation:
             return IntentAssessment(Intent.CONFIRMATION_RESPONSE, 1.0, emotion)

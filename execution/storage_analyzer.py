@@ -39,6 +39,7 @@ _SKIP_TREE_NAMES = frozenset({
 
 _PROTECTED_ECHO_DIRS = frozenset({"models", "database", "llama_cpp", "echo_runtime"})
 _PROTECTED_OS_DIRS = ("windows", "program files", "program files (x86)", "programdata", "system volume information")
+_SAFE_USER_FOLDERS = ("Downloads", "Videos", "Desktop", "Documents", "Pictures", "Music")
 
 
 class _SHQUERYRBINFO(ctypes.Structure):
@@ -703,7 +704,7 @@ def inspect_storage_category(
                             if entry.is_file(follow_symlinks=False):
                                 ext = os.path.splitext(entry.name)[1].lower()
                                 size = int(entry.stat(follow_symlinks=False).st_size)
-                                if ext in _DOWNLOAD_INSTALLER_EXTS and size >= _LARGE_DOWNLOAD_BYTES:
+                                if ext in _INSTALLER_EXTS and size >= _LARGE_INSTALLER_BYTES:
                                     total_bytes += size
                                     file_count += 1
                                     top_items.append({"name": entry.name, "path": entry.path, "size_bytes": size})
@@ -767,4 +768,171 @@ def inspect_storage_category(
         "elapsed_seconds": elapsed,
         "truncated": bool(timed_out),
         "summary": "\n".join(lines),
+    }
+
+
+_CLEARABLE_STORAGE_LABELS = frozenset({
+    "User Temp",
+    "Windows Temp",
+    "Crash Dumps",
+    "pip Cache",
+    "npm Cache",
+    "uv Cache",
+    "Recycle Bin",
+})
+
+
+def clear_storage_category(
+    category: str,
+    drive: str = "C",
+    *,
+    home_dir: Optional[str] = None,
+    system_drive: Optional[str] = None,
+    temp_dir: Optional[str] = None,
+    local_appdata_dir: Optional[str] = None,
+) -> Dict:
+    """Safely clear contents of an allowlisted junk/cache category, skipping locked files."""
+    started = time.monotonic()
+    letter = _normalize_drive_letter(drive)
+    home = os.path.abspath(home_dir) if home_dir else os.path.expanduser("~")
+    sys_drive = _normalize_drive_letter(system_drive or os.environ.get("SystemDrive", "C"))
+    user_temp = temp_dir or os.environ.get("TEMP") or os.environ.get("TMP") or os.path.join(home, "AppData", "Local", "Temp")
+    local_appdata = local_appdata_dir or os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+
+    spec = _resolve_category_spec(
+        category,
+        letter,
+        home_dir=home,
+        sys_drive=sys_drive,
+        user_temp=user_temp,
+        local_appdata=local_appdata,
+    )
+    label = spec["label"]
+    target_path = spec["path"]
+
+    if label not in _CLEARABLE_STORAGE_LABELS:
+        return {
+            "success": False,
+            "operation": "clear_storage_category",
+            "category": label,
+            "drive": f"{letter}:",
+            "path": target_path,
+            "error_category": "not_allowlisted",
+            "message": (
+                f"Bulk clearing is only allowed for junk/cache categories (User Temp, Windows Temp, Crash Dumps, "
+                f"pip/npm/uv Cache, Recycle Bin), not `{label}`."
+            ),
+        }
+
+    is_win_temp = label == "Windows Temp"
+    if label != "Recycle Bin" and _is_protected_recommendation_path(target_path, allow_windows_temp=is_win_temp):
+        return {
+            "success": False,
+            "operation": "clear_storage_category",
+            "category": label,
+            "drive": f"{letter}:",
+            "path": target_path,
+            "error_category": "protected_path",
+            "message": f"Blocked clearing protected directory `{target_path}`.",
+        }
+
+    if label == "Recycle Bin":
+        before_bytes = _query_recycle_bin_bytes(f"{letter}:\\")
+        try:
+            if os.name == "nt":
+                import ctypes
+                hr = ctypes.windll.shell32.SHEmptyRecycleBinW(None, f"{letter}:\\", 0x0001 | 0x0002 | 0x0004)
+                if hr not in (0, -2147418113):
+                    return {
+                        "success": False,
+                        "operation": "clear_storage_category",
+                        "category": label,
+                        "drive": f"{letter}:",
+                        "path": target_path,
+                        "message": f"Windows returned code {hr} while emptying Recycle Bin.",
+                    }
+        except Exception as exc:
+            return {
+                "success": False,
+                "operation": "clear_storage_category",
+                "category": label,
+                "drive": f"{letter}:",
+                "path": target_path,
+                "message": str(exc),
+            }
+        return {
+            "success": True,
+            "operation": "clear_storage_category",
+            "category": label,
+            "drive": f"{letter}:",
+            "path": target_path,
+            "deleted_count": 1 if before_bytes > 0 else 0,
+            "skipped_locked_count": 0,
+            "freed_bytes": int(before_bytes),
+            "summary": f"Cleared Recycle Bin on {letter}: (freed {_format_size(before_bytes)}).",
+        }
+
+    if not os.path.isdir(target_path):
+        return {
+            "success": True,
+            "operation": "clear_storage_category",
+            "category": label,
+            "drive": f"{letter}:",
+            "path": target_path,
+            "deleted_count": 0,
+            "skipped_locked_count": 0,
+            "freed_bytes": 0,
+            "summary": f"`{label}` (`{target_path}`) is already empty or does not exist.",
+        }
+
+    deleted_count = 0
+    skipped_locked = 0
+    freed_bytes = 0
+
+    def _clear_dir_contents(dir_path: str, remove_self: bool = False):
+        nonlocal deleted_count, skipped_locked, freed_bytes
+        try:
+            with os.scandir(dir_path) as it:
+                entries = list(it)
+        except (PermissionError, OSError):
+            skipped_locked += 1
+            return
+        for entry in entries:
+            if _is_reparse_or_symlink(entry):
+                skipped_locked += 1
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if _is_protected_recommendation_path(entry.path, allow_windows_temp=is_win_temp):
+                        skipped_locked += 1
+                        continue
+                    _clear_dir_contents(entry.path, remove_self=True)
+                else:
+                    size = int(entry.stat(follow_symlinks=False).st_size)
+                    os.unlink(entry.path)
+                    deleted_count += 1
+                    freed_bytes += size
+            except (PermissionError, OSError):
+                skipped_locked += 1
+        if remove_self:
+            try:
+                os.rmdir(dir_path)
+            except (PermissionError, OSError):
+                pass
+
+    _clear_dir_contents(target_path, remove_self=False)
+    elapsed = round(time.monotonic() - started, 3)
+    note = f" ({skipped_locked} locked/in-use item(s) skipped safely.)" if skipped_locked else ""
+    summary = f"Cleared **{label}** (`{target_path}`): deleted {deleted_count} file(s), freed {_format_size(freed_bytes)}.{note}"
+    return {
+        "success": True,
+        "operation": "clear_storage_category",
+        "category": label,
+        "drive": f"{letter}:",
+        "path": target_path,
+        "deleted_count": int(deleted_count),
+        "skipped_locked_count": int(skipped_locked),
+        "freed_bytes": int(freed_bytes),
+        "elapsed_seconds": elapsed,
+        "summary": summary,
     }
