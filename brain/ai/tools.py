@@ -35,9 +35,12 @@ from execution.system import (
     list_processes, get_process_info, terminate_process
 )
 from execution.windows_master import (
-    get_drive_info, analyze_drive_storage, inspect_storage_category, get_storage_overview, find_largest_files, search_files_by_extension,
+    get_drive_info, analyze_drive_storage, inspect_storage_category, get_storage_overview, list_drives,
+    find_largest_files, search_files_by_extension,
     get_top_memory_processes, get_wifi_info, get_bluetooth_status, get_audio_status, get_brightness_status,
     set_brightness, set_volume, set_mute, set_bluetooth_state, set_wifi_state, get_echo_self_status,
+    shutdown_pc, restart_pc, cancel_scheduled_power, sleep_pc, hibernate_pc, lock_screen, turn_off_display,
+    set_dark_mode, media_control, empty_recycle_bin,
     get_system_information, get_processes, list_windows_services, manage_windows_service,
     list_installed_applications, inspect_application_installation, list_startup_programs,
     inspect_environment_variables, get_recent_windows_events, list_scheduled_tasks,
@@ -46,9 +49,9 @@ from execution.windows_master import (
     find_largest_folders, find_large_files, get_folder_size, compare_text_files,
     open_windows_settings,
 )
-from execution.open_items import open_file, open_folder, open_path_in_explorer
+from execution.open_items import open_file, open_folder, open_path_in_explorer, open_in_explorer
 from execution.applications import open_folder_in_app
-from execution.files import search_local_files
+from execution.files import search_local_files, browse_folder, search_files_anywhere, zip_path, unzip_archive
 from execution.workflow import interact_with_application, perform_cross_application_transfer, safe_click_ui, safe_type_ui
 from execution.documents import read_document_text, search_document, extract_document_metadata
 from execution.terminal import execute_command
@@ -121,6 +124,7 @@ AVAILABLE_TOOLS = [
     analyze_drive_storage,
     inspect_storage_category,
     get_storage_overview,
+    list_drives,
     find_largest_files,
     search_files_by_extension,
     get_top_memory_processes,
@@ -133,10 +137,25 @@ AVAILABLE_TOOLS = [
     set_mute,
     set_bluetooth_state,
     set_wifi_state,
+    set_dark_mode,
+    media_control,
+    shutdown_pc,
+    restart_pc,
+    cancel_scheduled_power,
+    sleep_pc,
+    hibernate_pc,
+    lock_screen,
+    turn_off_display,
+    empty_recycle_bin,
     get_echo_self_status,
     open_file,
     open_folder,
     open_path_in_explorer,
+    open_in_explorer,
+    browse_folder,
+    search_files_anywhere,
+    zip_path,
+    unzip_archive,
     get_system_information,
     get_processes,
     list_windows_services,
@@ -1590,7 +1609,7 @@ CANONICAL_TOOL_SCHEMAS = [
     {"type": "function", "function": {"name": "find_large_files", "description": "Finds files at or above a byte threshold using bounded local traversal.", "parameters": {"type": "object", "properties": {"directory": {"type": "string"}, "minimum_bytes": {"type": "integer"}, "limit": {"type": "integer"}, "max_entries": {"type": "integer"}, "timeout_seconds": {"type": "number"}}, "required": ["directory"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "get_folder_size", "description": "Calculates a folder's size under bounded traversal and timeout.", "parameters": {"type": "object", "properties": {"directory": {"type": "string"}, "max_entries": {"type": "integer"}, "timeout_seconds": {"type": "number"}}, "required": ["directory"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "compare_text_files", "description": "Compares two existing text files with bounded reads and returns a concise diff.", "parameters": {"type": "object", "properties": {"path_a": {"type": "string"}, "path_b": {"type": "string"}, "max_bytes": {"type": "integer"}}, "required": ["path_a", "path_b"], "additionalProperties": False}}},
-    {"type": "function", "function": {"name": "open_windows_settings", "description": "Opens a fixed allowlist of Windows Settings pages.", "parameters": {"type": "object", "properties": {"page": {"type": "string", "enum": ["home", "bluetooth", "network", "wifi", "windows update", "display", "sound", "apps"]}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "open_windows_settings", "description": "Opens a fixed allowlist of Windows Settings pages.", "parameters": {"type": "object", "properties": {"page": {"type": "string", "enum": ["home", "bluetooth", "network", "wifi", "wi-fi", "windows update", "update", "display", "sound", "audio", "apps", "battery", "power", "storage", "personalization", "theme", "privacy", "default apps", "taskbar", "notifications", "startup", "about"]}}, "required": [], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "get_port_usage", "description": "Reads local TCP and UDP connections for one port and reports process/PID where available. This does not contact the network.", "parameters": {"type": "object", "properties": {"port": {"type": "integer", "minimum": 1, "maximum": 65535}}, "required": ["port"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "get_bluetooth_status", "description": "Reads local Windows Bluetooth radio state (On/Off) and connected Bluetooth devices without internet access.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "get_audio_status", "description": "Reads local Windows master audio output volume percentage and mute state without internet access.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
@@ -1603,5 +1622,21 @@ CANONICAL_TOOL_SCHEMAS = [
     {"type": "function", "function": {"name": "get_echo_self_status", "description": "Reads Echo's own process RAM/CPU, local llama-server usage, and memory counts.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "analyze_drive_storage", "description": "Read-only bounded scan of a local drive (C:, D:, etc.) reporting safe-to-clean caches/junk/Recycle Bin and large user files/folders.", "parameters": {"type": "object", "properties": {"drive": {"type": "string", "description": "Drive letter such as C or D; defaults to C."}}, "required": [], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "inspect_storage_category", "description": "Read-only local drill-down explaining a storage or cache category (e.g. User Temp, Windows Temp, Crash Dumps, pip Cache, npm Cache, uv Cache, Recycle Bin), its path, file count, and largest items.", "parameters": {"type": "object", "properties": {"category": {"type": "string", "description": "Storage category or folder name from a drive scan."}, "drive": {"type": "string", "description": "Drive letter such as C or D; defaults to C."}}, "required": ["category"], "additionalProperties": False}}},
-    {"type": "function", "function": {"name": "get_storage_overview", "description": "Reads storage totals and free space across all local mounted drives without internet access.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}}
+    {"type": "function", "function": {"name": "get_storage_overview", "description": "Reads storage totals and free space across all local mounted drives without internet access.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "list_drives", "description": "Lists all mounted local and external drives with letter, label, type, free/total GB.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "open_in_explorer", "description": "Opens any existing folder in Windows File Explorer or highlights a file (/select).", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "select": {"type": "boolean"}}, "required": ["path"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "browse_folder", "description": "Lists subfolders and files with sizes and modified dates across any readable local/external drive or folder.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "sort_by": {"type": "string", "enum": ["name", "size", "modified"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}, "required": ["path"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "search_files_anywhere", "description": "Fast bounded search for files or folders across a specified drive/folder or across user folders and mounted drives.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "root": {"type": "string"}, "max_results": {"type": "integer", "minimum": 1, "maximum": 100}}, "required": ["query"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "zip_path", "description": "Creates a zip archive from a local file or folder safely.", "parameters": {"type": "object", "properties": {"source": {"type": "string"}, "destination": {"type": "string"}}, "required": ["source"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "unzip_archive", "description": "Safely extracts a zip archive into a destination folder with Zip-Slip protection.", "parameters": {"type": "object", "properties": {"archive_path": {"type": "string"}, "destination": {"type": "string"}}, "required": ["archive_path"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "shutdown_pc", "description": "Shuts down the Windows PC after optional delay (requires user confirmation).", "parameters": {"type": "object", "properties": {"delay_seconds": {"type": "integer", "minimum": 0, "maximum": 86400}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "restart_pc", "description": "Restarts the Windows PC after optional delay (requires user confirmation).", "parameters": {"type": "object", "properties": {"delay_seconds": {"type": "integer", "minimum": 0, "maximum": 86400}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "cancel_scheduled_power", "description": "Cancels a pending Windows shutdown or restart.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "sleep_pc", "description": "Puts the Windows laptop/PC to sleep.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "hibernate_pc", "description": "Hibernates the Windows laptop/PC.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "lock_screen", "description": "Locks the Windows session immediately.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "turn_off_display", "description": "Turns off the Windows display monitor.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "set_dark_mode", "description": "Toggles Windows 11 App & System Light/Dark mode.", "parameters": {"type": "object", "properties": {"enabled": {"type": "boolean"}}, "required": ["enabled"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "media_control", "description": "Sends Windows media playback controls (play_pause, next, previous, stop).", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["play_pause", "next", "previous", "stop"]}}, "required": ["action"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "empty_recycle_bin", "description": "Empties the Windows Recycle Bin (requires user confirmation).", "parameters": {"type": "object", "properties": {"drive": {"type": "string"}}, "required": [], "additionalProperties": False}}}
 ]

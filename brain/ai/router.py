@@ -958,9 +958,10 @@ class AIRouter:
         return [(name, provider) for name, provider in chain if name in _LOCAL_ONLY_PROVIDERS]
 
     def _notify(self, text: str, run_id: str = None):
-        if self.on_status:
+        on_status = getattr(self, "on_status", None)
+        if on_status:
             try:
-                self.on_status(text)
+                on_status(text)
             except Exception:
                 pass
 
@@ -1101,7 +1102,9 @@ class AIRouter:
         ordinal = r"(?:first|second|third|fourth|fifth|largest|last|[1-9](?:st|nd|rd|th)?)"
         return bool(re.fullmatch(
             rf"(?:say those names|show those again|how many(?: are there| were there)?|"
-            rf"(?:show(?:\s+me)?|repeat|display|open)\s+(?:that|the)\s+list(?:\s+again)?|"
+            rf"(?:show(?:\s+me)?|repeat|display|open)\s+(?:that|the)\s+list(?:\s+(?:of|for)\s+[a-z](?:\s+drive|:))?(?:\s+again)?|"
+            rf"(?:show(?:\s+me)?|repeat|display)\s+(?:the\s+)?[a-z](?:\s+drive|:)\s+list(?:\s+again)?|"
+            rf"i\s+meant\s+(?:the\s+)?[a-z](?:\s+drive|:)|"
             rf"what(?:'s|s|\s+was)\s+(?:in\s+)?(?:that|the)\s+list|"
             rf"run that again|show me the full output|"
             rf"(?:what|which) (?:[\w.-]+ )?process (?:was|is) using (?:it|that|the port)|"
@@ -1109,8 +1112,8 @@ class AIRouter:
             rf"(?:the )?{ordinal} one|"
             rf"(?:activate|switch to|open) (?:it|that tab|the first tab|the second tab)|"
             rf"(?:terminate|kill|stop) (?:it|that|that process|the first process|the second process)|"
-            rf"open (?:it|that|this|the first|the second|the third|the last|the largest|the {ordinal} one|that file|that folder|that path|the path|the first (?:file|pdf)|the second (?:file|pdf)|the largest one)|"
-            rf"show (?:me )?(?:that folder|those files|(?:the )?{ordinal} one|(?:the )?first(?: \d+| two| three| four| five| six| seven| eight| nine| ten)?)|"
+            rf"open (?:it|that|this|the first|the second|the third|the last|the largest|the {ordinal} one|that file|that folder|this folder|that path|the path|this path|that path in (?:file )?explorer|(?:it|that|this) in (?:file )?explorer|the first (?:file|pdf)|the second (?:file|pdf)|the largest one)|"
+            rf"show (?:me )?(?:that folder|this folder|those files|(?:the )?{ordinal} one|(?:the )?first(?: \d+| two| three| four| five| six| seven| eight| nine| ten)?)|"
             rf"go there|open the path|delete it|delete that|move it(?: to (?:desktop|downloads|documents))?|"
             rf"copy (?:it|that one|this file)(?: to (?:desktop|downloads|documents))?|"
             rf"move (?:it|this file)(?: to (?:desktop|downloads|documents))?|"
@@ -1121,13 +1124,37 @@ class AIRouter:
         """Resolve a short follow-up against a compact, unexpired tool result."""
         if not self._reference_followup(prompt):
             return None
-        if not self.memory or not getattr(self.memory, "conversation", None):
+        mem = getattr(self, "memory", None)
+        if not mem or not getattr(mem, "conversation", None):
             return "The previous result is no longer available. Please repeat the search or listing.", []
 
         text = " ".join(prompt.lower().strip().split())
+
+        # Drive-specific list recall ("show that list of c drive", "i meant c drive", "show c drive list")
+        drive_ref = re.search(
+            r"(?:\b(?:of|for)\s+|i\s+meant\s+(?:the\s+)?|(?:show(?:\s+me)?|repeat|display)\s+(?:the\s+)?)([a-z])(?:\s+drive|:)\b",
+            text,
+        )
+        if drive_ref and (
+            "list" in text
+            or text.startswith("i meant")
+            or re.search(r"\b[a-z](?:\s+drive|:)\s+list\b", text)
+        ):
+            target_drive = drive_ref.group(1).upper()
+            find_fn = getattr(mem.conversation, "find_tool_result", None)
+            matched = find_fn(operation="analyze_drive_storage", drive=target_drive) if callable(find_fn) else None
+            if matched and isinstance(matched.get("result"), dict):
+                snap = matched["result"]
+                structured = snap.get("structured_data")
+                if isinstance(structured, dict) and structured.get("summary"):
+                    return str(structured["summary"]), []
+                if snap.get("result"):
+                    return str(snap["result"]), []
+            return self._run_windows_tool("analyze_drive_storage", {"drive": target_drive}), ["analyze_drive_storage"]
+
         conversational = any(phrase in text for phrase in ("say those names", "show those again", "how many", "show me the first", "what about", "the first", "the second", "largest one"))
-        list_result = self.memory.conversation.latest_tool_result(list_result=True) if conversational else None
-        latest = list_result or self.memory.conversation.latest_tool_result(list_result=None)
+        list_result = mem.conversation.latest_tool_result(list_result=True) if conversational else None
+        latest = list_result or mem.conversation.latest_tool_result(list_result=None)
         if not latest:
             return "The previous result is no longer available. Please repeat the search or listing.", []
 
@@ -1278,21 +1305,33 @@ class AIRouter:
             tool = "rename_file"
             return self.tool_executor.execute(tool, {"old_path": old_path, "new_path": new_path}), [tool]
 
+        clean_ref = text.rstrip(".!?")
+        folder_reference = any(
+            phrase in clean_ref
+            for phrase in ("folder", "go there", "the path", "that path", "this path", "in explorer", "in file explorer")
+        )
+        if folder_reference:
+            target = (
+                snapshot.get("folder_path")
+                or snapshot.get("primary_path")
+                or snapshot.get("path")
+                or (entity or {}).get("path")
+            )
+            if not target:
+                return "The previous result did not contain a path to open.", []
+            if clean_ref in {"open that folder", "show that folder"} and snapshot.get("operation") == "list_directory":
+                return self._run_windows_tool("open_folder", {"path": target}), ["open_folder"]
+            if "in file explorer" in clean_ref:
+                return self._run_windows_tool("open_path_in_explorer", {"path": target}), ["open_path_in_explorer"]
+            return self._run_windows_tool("open_in_explorer", {"path": target}), ["open_in_explorer"]
+
         if (not open_requested and not delete_requested and not activate_requested
                 and not stop_process_requested and not rename_requested
                 and not re.search(r"\b(?:move|copy)\b", text) and entity):
-            self.memory.conversation.annotate_latest_selection(entity.get("id"))
+            mem.conversation.annotate_latest_selection(entity.get("id"))
             size = entity.get("metadata", {}).get("size_bytes")
             detail = f" — {size:,} bytes" if size is not None else ""
             return f"{entity.get('name')}{detail}\n{entity.get('path', '')}", []
-
-        folder_reference = "folder" in text or "go there" in text or "the path" in text or "that path" in text
-        if folder_reference:
-            target = snapshot.get("path") or (entity or {}).get("path")
-            if not target:
-                return "The previous result did not contain a path to open.", []
-            tool = "open_path_in_explorer" if "path" in text else "open_folder"
-            return self._run_windows_tool(tool, {"path": target}), [tool]
 
         if entity:
             self.memory.conversation.annotate_latest_selection(entity.get("id"))
@@ -1380,8 +1419,13 @@ class AIRouter:
             return (f"{data['drive']} storage — Total: {size(data['total_bytes'])}; "
                     f"Used: {size(data['used_bytes'])}; Free: {size(data['free_bytes'])}; "
                     f"Usage: {data['usage_percent']:.1f}%.")
-        if name in {"analyze_drive_storage", "inspect_storage_category"}:
-            return data.get("summary") or raw
+        if name in {"analyze_drive_storage", "inspect_storage_category", "list_drives", "browse_folder", "search_files_anywhere", "zip_path", "unzip_archive"}:
+            return data.get("summary") or data.get("message") or raw
+        if name == "open_in_explorer":
+            return f"Opened in File Explorer: {data.get('path', '')}"
+        if name in {"shutdown_pc", "restart_pc", "cancel_scheduled_power", "sleep_pc", "hibernate_pc",
+                    "lock_screen", "turn_off_display", "set_dark_mode", "media_control", "empty_recycle_bin"}:
+            return data.get("message") or raw
         if name == "find_largest_files":
             lines = [f"Largest files in {data['path']}:"]
             lines.extend(f"{i}. {item['name']} — {size(item['size_bytes'])} — {item['path']}"
@@ -1595,10 +1639,14 @@ class AIRouter:
             re.search(r"\b(?:dim|brighten)\b.*\b(?:screen|display)\b", norm)
         )
         brightness_action = bool(
-            re.search(r"\b(?:set|change|adjust|reduce|lower|decrease|dim|increase|raise|brighten|turn\s+up|turn\s+down|make)\b", norm)
+            re.search(r"\b(?:set|change|adjust|reduce|lower|decrease|dim|increase|raise|brighten|turn\s+up|turn\s+down|make|max|maximum|full|min|minimum)\b", norm)
             or re.search(r"\bbrightness\s+(?:up|down|to)\b", norm)
         )
         if brightness_mention and brightness_action:
+            if re.search(r"\b(?:max|maximum|full)\b", norm):
+                return self._run_windows_tool("set_brightness", {"level": 100}), ["set_brightness"]
+            if re.search(r"\b(?:min|minimum)\b", norm):
+                return self._run_windows_tool("set_brightness", {"level": 0}), ["set_brightness"]
             to_match = re.search(r"\b(?:to|at)\s+(\d{1,3})\s*(?:percent|pct)?\b", norm) or re.search(r"(\d{1,3})\s*%", p)
             by_match = re.search(r"\bby\s+(\d{1,3})\s*(?:percent|pct)?\b", norm)
             is_increase = bool(re.search(r"\b(?:increase|raise|brighten|up|higher)\b", norm))
@@ -1628,10 +1676,14 @@ class AIRouter:
         # Volume level controls
         vol_mention = bool(re.search(r"\b(?:volum[e]?|volmue|sound\s+level|audio\s+level|sound)\b", norm))
         vol_action = bool(
-            re.search(r"\b(?:set|change|adjust|reduce|lower|decrease|turn\s+down|increase|raise|turn\s+up|make)\b", norm)
+            re.search(r"\b(?:set|change|adjust|reduce|lower|decrease|turn\s+down|increase|raise|turn\s+up|make|max|maximum|full|min|minimum)\b", norm)
             or re.search(r"\bvolume\s+(?:up|down|to)\b", norm)
         )
         if vol_mention and vol_action:
+            if re.search(r"\b(?:max|maximum|full)\b", norm):
+                return self._run_windows_tool("set_volume", {"level": 100}), ["set_volume"]
+            if re.search(r"\b(?:min|minimum)\b", norm):
+                return self._run_windows_tool("set_volume", {"level": 0}), ["set_volume"]
             to_match = re.search(r"\b(?:to|at)\s+(\d{1,3})\s*(?:percent|pct)?\b", norm) or re.search(r"(\d{1,3})\s*%", p)
             by_match = re.search(r"\bby\s+(\d{1,3})\s*(?:percent|pct)?\b", norm)
             is_increase = bool(re.search(r"\b(?:increase|raise|up|higher|louder)\b", norm))
@@ -1665,6 +1717,65 @@ class AIRouter:
                 return self._run_windows_tool("set_wifi_state", {"enabled": True}), ["set_wifi_state"]
             if has_toggle_verb and re.search(r"\b(?:turn\s+off|disable|switch\s+off|power\s+off)\b|\b(?:turn|switch|power)\s+(?:the\s+)?(?:wi-?fi|wifi|wireless)\s+off\b", norm):
                 return self._run_windows_tool("set_wifi_state", {"enabled": False}), ["set_wifi_state"]
+
+        # Windows Dark / Light theme toggle
+        if re.search(r"\b(?:dark\s+mode|dark\s+theme|light\s+mode|light\s+theme)\b", norm) and not re.search(r"\b(?:open|settings|what\s+is|explain)\b", norm):
+            if "dark" in norm and re.search(r"\b(?:enable|turn\s+on|switch\s+to|set|activate)\b", norm):
+                return self._run_windows_tool("set_dark_mode", {"enabled": True}), ["set_dark_mode"]
+            if "dark" in norm and re.search(r"\b(?:disable|turn\s+off)\b", norm):
+                return self._run_windows_tool("set_dark_mode", {"enabled": False}), ["set_dark_mode"]
+            if "light" in norm and re.search(r"\b(?:enable|turn\s+on|switch\s+to|set|activate)\b", norm):
+                return self._run_windows_tool("set_dark_mode", {"enabled": False}), ["set_dark_mode"]
+
+        # Media playback keys
+        if re.fullmatch(r"(?:please\s+)?(?:play\s*pause|pause\s+(?:music|media|audio|song|track|video)|resume\s+(?:music|media|audio|song|track)|play\s+music)", norm):
+            return self._run_windows_tool("media_control", {"action": "play_pause"}), ["media_control"]
+        if re.fullmatch(r"(?:please\s+)?(?:next\s+(?:track|song)|skip\s+(?:track|song|this\s+song))", norm):
+            return self._run_windows_tool("media_control", {"action": "next"}), ["media_control"]
+        if re.fullmatch(r"(?:please\s+)?(?:prev(?:ious)?\s+(?:track|song)|go\s+back\s+a\s+song)", norm):
+            return self._run_windows_tool("media_control", {"action": "previous"}), ["media_control"]
+        if re.fullmatch(r"(?:please\s+)?stop\s+(?:music|playback|song|track)", norm):
+            return self._run_windows_tool("media_control", {"action": "stop"}), ["media_control"]
+
+        return None
+
+    def _try_power_control_route(self, prompt: str, p: str, p_clean: str):
+        """Route Windows PC power/session controls (distinct from Echo self-restart!)."""
+        norm = " ".join(p_clean.split())
+        if _is_self_restart_command(norm):
+            return None
+
+        # Cancel scheduled power action first
+        if re.search(r"\b(?:cancel|abort|stop)\s+(?:scheduled\s+)?(?:shutdown|shut\s+down|restart|reboot)\b", norm):
+            return self._run_windows_tool("cancel_scheduled_power", {}), ["cancel_scheduled_power"]
+
+        # Lock screen / turn off monitor / sleep / hibernate
+        if re.fullmatch(r"(?:please\s+)?(?:lock\s+(?:the\s+|my\s+)?(?:screen|laptop|pc|computer|windows)|lock\s+workstation)", norm):
+            return self._run_windows_tool("lock_screen", {}), ["lock_screen"]
+        if re.fullmatch(r"(?:please\s+)?(?:turn\s+off|shut\s+off)\s+(?:the\s+|my\s+)?(?:display|monitor|screen)|screen\s+off", norm):
+            return self._run_windows_tool("turn_off_display", {}), ["turn_off_display"]
+        if re.fullmatch(r"(?:please\s+)?(?:(?:put\s+(?:my\s+|the\s+)?(?:laptop|pc|computer)\s+to\s+sleep)|sleep\s+(?:my\s+|the\s+)?(?:laptop|pc|computer))", norm):
+            return self._run_windows_tool("sleep_pc", {}), ["sleep_pc"]
+        if re.fullmatch(r"(?:please\s+)?hibernate\s+(?:the\s+|my\s+)?(?:laptop|pc|computer)", norm):
+            return self._run_windows_tool("hibernate_pc", {}), ["hibernate_pc"]
+
+        # Parse optional delay ("in 60 seconds", "in 5 minutes")
+        delay = 0
+        delay_m = re.search(r"\bin\s+(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m)\b", norm)
+        if delay_m:
+            qty = int(delay_m.group(1))
+            delay = qty * 60 if delay_m.group(2).startswith("m") else qty
+
+        if re.search(r"\b(?:shut\s*down|power\s*off|turn\s*off)\s+(?:the\s+|my\s+)?(?:laptop|pc|computer|system|machine)\b", norm) or norm in {"shutdown pc", "shut down pc", "shutdown laptop", "shut down laptop"}:
+            return self.tool_executor.execute("shutdown_pc", {"delay_seconds": delay}), ["shutdown_pc"]
+
+        if re.search(r"\b(?:restart|reboot)\s+(?:the\s+|my\s+)?(?:laptop|pc|computer|system|machine|windows)\b", norm) or norm in {"restart pc", "reboot pc", "restart laptop", "reboot laptop"}:
+            return self.tool_executor.execute("restart_pc", {"delay_seconds": delay}), ["restart_pc"]
+
+        if re.search(r"\b(?:empty|clear)\s+(?:the\s+)?recycle\s+bin\b", norm):
+            drv_m = re.search(r"\b(?:on|for)\s+([a-z])(?:\s+drive|:)\b", norm)
+            args = {"drive": drv_m.group(1).upper()} if drv_m else {}
+            return self.tool_executor.execute("empty_recycle_bin", args), ["empty_recycle_bin"]
 
         return None
 
@@ -1934,7 +2045,10 @@ class AIRouter:
             root = f"{drive.group(1).upper()}:\\" if drive else "C:\\"
             return self._run_windows_tool("find_largest_files", {"directory": root, "limit": min(50, int(largest_count.group(1)))}), ["find_largest_files"]
 
-        settings_match = re.search(r"\b(?:open|go to)\s+(?:windows\s+)?(bluetooth|wifi|wi-fi|network|windows update|display|sound|apps) settings\b", p)
+        settings_match = re.search(
+            r"\b(?:open|go to)\s+(?:windows\s+)?(bluetooth|wifi|wi-fi|network|windows update|update|display|sound|audio|apps|battery|power|storage|personalization|theme|privacy|default apps|taskbar|notifications|startup|about)\s+settings\b",
+            p,
+        )
         if settings_match or re.fullmatch(r"\s*open settings[.!]?\s*", p):
             page = settings_match.group(1).replace("wi-fi", "wifi") if settings_match else "home"
             return self._run_windows_tool("open_windows_settings", {"page": page}), ["open_windows_settings"]
@@ -1968,10 +2082,48 @@ class AIRouter:
         if "desktop" in p_clean and any(term in p_clean for term in ("show", "list", "what is in", "files on")):
             return self.tool_executor.execute("list_directory", {"path": "Desktop"}), ["list_directory"]
 
+        if not is_conceptual and re.fullmatch(r"(?:list|show|what(?:'s|s|\s+are)?(?:\s+all)?(?:\s+my)?|check)\s+(?:mounted\s+|all\s+|my\s+)?drives?(?:\s+do\s+i\s+have)?[.!?]*", p_clean):
+            return self._run_windows_tool("list_drives", {}), ["list_drives"]
+
+        browse_m = re.match(
+            r"^(?:browse|list\s+files\s+in|show\s+files\s+in|what(?:'s|s|\s+is)\s+inside)\s+(.+?)\s*[.!?]*$",
+            prompt.strip(),
+            re.I,
+        )
+        if browse_m:
+            target = browse_m.group(1).strip().strip('"')
+            return self._run_windows_tool("browse_folder", {"path": target}), ["browse_folder"]
+
+        anywhere_m = re.match(
+            r"^(?:search\s+(?:for\s+)?|find\s+)(.+?)\s+(?:across\s+all\s+drives|everywhere|in\s+([a-z]:|[a-z]\s+drive|desktop|downloads|documents|pictures|videos))\s*[.!?]*$",
+            prompt.strip(),
+            re.I,
+        )
+        if anywhere_m and "pdf" not in p_clean:
+            q_part = anywhere_m.group(1).strip().strip('"')
+            root_part = anywhere_m.group(2).strip() if anywhere_m.group(2) else "all"
+            return self._run_windows_tool("search_files_anywhere", {"query": q_part, "root": root_part}), ["search_files_anywhere"]
+
+        zip_m = re.match(r"^zip\s+(.+?)(?:\s+(?:to|into|as)\s+(.+?))?\s*[.!?]*$", prompt.strip(), re.I)
+        if zip_m and not is_conceptual:
+            src_arg = zip_m.group(1).strip().strip('"')
+            dst_arg = zip_m.group(2).strip().strip('"') if zip_m.group(2) else ""
+            return self.tool_executor.execute("zip_path", {"source": src_arg, "destination": dst_arg}), ["zip_path"]
+
+        unzip_m = re.match(r"^(?:unzip|extract)\s+(.+?)(?:\s+(?:to|into)\s+(.+?))?\s*[.!?]*$", prompt.strip(), re.I)
+        if unzip_m and not is_conceptual:
+            arc_arg = unzip_m.group(1).strip().strip('"')
+            dst_arg = unzip_m.group(2).strip().strip('"') if unzip_m.group(2) else ""
+            return self.tool_executor.execute("unzip_archive", {"archive_path": arc_arg, "destination": dst_arg}), ["unzip_archive"]
+
         if not is_conceptual:
             control_result = self._try_hardware_control_route(prompt, p, p_clean)
             if control_result is not None:
                 return control_result
+
+            power_result = self._try_power_control_route(prompt, p, p_clean)
+            if power_result is not None:
+                return power_result
 
         if not is_conceptual and re.search(r"\b(?:bluetooth|bluethooth|blutooth|bleutooth|bluetooh)\b", p_clean) and not re.search(r"\b(?:open|settings)\b", p_clean):
             return self._run_windows_tool("get_bluetooth_status", {}), ["get_bluetooth_status"]
@@ -2112,18 +2264,27 @@ class AIRouter:
                 if discover_application(target):
                     return self.tool_executor.execute("open_application", {"app_name": target}), ["open_application"]
 
-                # B. Known Windows folder
+                # B. Known Windows folder or drive ("open d drive", "open user temp", "open appdata")
                 special_folders = {
                     "downloads": "Downloads",
                     "documents": "Documents",
                     "desktop": "Desktop",
                     "pictures": "Pictures",
                     "videos": "Videos",
+                    "music": "Music",
                     "home": "Home",
                     "home folder": "Home",
+                    "user temp": "user temp",
+                    "temp": "temp",
+                    "appdata": "appdata",
+                    "localappdata": "localappdata",
                 }
                 if target_lower in special_folders:
                     return self._run_windows_tool("open_folder", {"path": special_folders[target_lower]}), ["open_folder"]
+
+                drive_open_m = re.fullmatch(r"([a-z])(?:\s+drive|:)", target_lower)
+                if drive_open_m:
+                    return self._run_windows_tool("open_in_explorer", {"path": f"{drive_open_m.group(1).upper()}:\\"}), ["open_in_explorer"]
 
                 # C. Existing path (File or Folder)
                 if os.path.exists(target):

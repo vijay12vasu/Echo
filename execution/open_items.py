@@ -84,7 +84,9 @@ def open_path_in_explorer(path: str) -> str:
     try:
         resolved, kind = _validate(path)
         pid = _launch_explorer(resolved, select_file=(kind == "file"))
+        folder_path = resolved if kind == "folder" else os.path.dirname(resolved)
         return json.dumps({"success": True, "operation": "open_path_in_explorer", "path": resolved,
+                           "primary_path": resolved, "folder_path": folder_path,
                            "path_type": kind, "process_id": pid}, ensure_ascii=False)
     except FileNotFoundError as exc:
         return _json_error("open_path_in_explorer", "stale_path", exc)
@@ -92,3 +94,28 @@ def open_path_in_explorer(path: str) -> str:
         return _json_error("open_path_in_explorer", "permission_denied", exc)
     except (OSError, ValueError) as exc:
         return _json_error("open_path_in_explorer", "launch_failed", exc)
+
+
+def open_in_explorer(path: str, select: bool = False) -> str:
+    """Open any existing folder in File Explorer or highlight an existing file."""
+    try:
+        resolved, kind = _validate(path)
+        use_select = bool(select) or (kind == "file")
+        pid = _launch_explorer(resolved, select_file=use_select)
+        folder_path = resolved if kind == "folder" else os.path.dirname(resolved)
+        return json.dumps({
+            "success": True,
+            "operation": "open_in_explorer",
+            "path": resolved,
+            "primary_path": resolved,
+            "folder_path": folder_path,
+            "path_type": kind,
+            "select": use_select,
+            "process_id": pid,
+        }, ensure_ascii=False)
+    except FileNotFoundError as exc:
+        return _json_error("open_in_explorer", "stale_path", exc)
+    except PermissionError as exc:
+        return _json_error("open_in_explorer", "permission_denied", exc)
+    except (OSError, ValueError) as exc:
+        return _json_error("open_in_explorer", "launch_failed", exc)

@@ -929,14 +929,39 @@ def inspect_environment_variables(query: str = "") -> str:
 
 def open_windows_settings(page: str = "home") -> str:
     """Open only a fixed allowlist of Windows Settings pages."""
-    pages = {"home": "ms-settings:", "bluetooth": "ms-settings:bluetooth",
-             "network": "ms-settings:network", "wifi": "ms-settings:network-wifi",
-             "windows update": "ms-settings:windowsupdate", "display": "ms-settings:display",
-             "sound": "ms-settings:sound", "apps": "ms-settings:appsfeatures"}
+    pages = {
+        "home": "ms-settings:",
+        "bluetooth": "ms-settings:bluetooth",
+        "network": "ms-settings:network",
+        "wifi": "ms-settings:network-wifi",
+        "wi-fi": "ms-settings:network-wifi",
+        "windows update": "ms-settings:windowsupdate",
+        "update": "ms-settings:windowsupdate",
+        "display": "ms-settings:display",
+        "sound": "ms-settings:sound",
+        "audio": "ms-settings:sound",
+        "apps": "ms-settings:appsfeatures",
+        "battery": "ms-settings:batterysaver",
+        "power": "ms-settings:powersleep",
+        "storage": "ms-settings:storagesense",
+        "personalization": "ms-settings:personalization",
+        "theme": "ms-settings:personalization",
+        "privacy": "ms-settings:privacy",
+        "default apps": "ms-settings:defaultapps",
+        "taskbar": "ms-settings:taskbar",
+        "notifications": "ms-settings:notifications",
+        "startup": "ms-settings:startupapps",
+        "about": "ms-settings:about",
+    }
     key = str(page or "home").strip().casefold()
     uri = pages.get(key)
     if uri is None:
-        return _error("open_windows_settings", "unsupported_page", "Supported pages: home, Bluetooth, network, Wi-Fi, Windows Update, display, sound, apps", recoverable=False)
+        return _error(
+            "open_windows_settings",
+            "unsupported_page",
+            "Supported pages: home, Bluetooth, network, Wi-Fi, Windows Update, display, sound, apps, battery, power, storage, personalization, privacy, default apps, taskbar, notifications, startup, about",
+            recoverable=False,
+        )
     if os.name != "nt":
         return _error("open_windows_settings", "unsupported_platform", "Windows Settings is available only on Windows")
     try:
@@ -1263,3 +1288,232 @@ def get_echo_self_status() -> str:
         )
     except Exception as exc:
         return _error("get_echo_self_status", "self_status_failed", str(exc))
+
+
+def list_drives() -> str:
+    """List all mounted local and external drives with label, type, and free/total GB."""
+    try:
+        drive_types = {0: "Unknown", 1: "No Root", 2: "Removable", 3: "Fixed", 4: "Network", 5: "CD-ROM", 6: "RAM Disk"}
+        drives = []
+        seen = set()
+        for part in psutil.disk_partitions(all=False):
+            mount = str(part.mountpoint or "").strip()
+            if not mount or mount.upper() in seen:
+                continue
+            seen.add(mount.upper())
+            label = ""
+            dtype = "Fixed"
+            if os.name == "nt":
+                try:
+                    dtype_code = int(ctypes.windll.kernel32.GetDriveTypeW(mount))
+                    dtype = drive_types.get(dtype_code, "Fixed")
+                except Exception:
+                    pass
+                try:
+                    vol_buf = ctypes.create_unicode_buffer(256)
+                    if ctypes.windll.kernel32.GetVolumeInformationW(mount, vol_buf, 256, None, None, None, None, 0):
+                        label = str(vol_buf.value or "").strip()
+                except Exception:
+                    pass
+            try:
+                usage = psutil.disk_usage(mount)
+                total_gb = round(usage.total / (1024 ** 3), 2)
+                used_gb = round(usage.used / (1024 ** 3), 2)
+                free_gb = round(usage.free / (1024 ** 3), 2)
+                percent_used = float(usage.percent)
+            except OSError:
+                continue
+            drives.append({
+                "drive": mount.rstrip("\\"),
+                "path": mount,
+                "label": label or ("Local Disk" if dtype == "Fixed" else dtype),
+                "type": dtype,
+                "fstype": str(part.fstype or ""),
+                "total_gb": total_gb,
+                "used_gb": used_gb,
+                "free_gb": free_gb,
+                "percent_used": percent_used,
+            })
+
+        lines = [f"Mounted drives ({len(drives)}):"]
+        for d in drives:
+            lines.append(
+                f"- **{d['drive']}** ({d['label']}, {d['type']}) — {d['free_gb']:.1f} GB free / {d['total_gb']:.1f} GB total ({d['percent_used']:.1f}% used)"
+            )
+        return _result("list_drives", drives=drives, count=len(drives), summary="\n".join(lines))
+    except Exception as exc:
+        return _error("list_drives", "inspection_failed", exc)
+
+
+def shutdown_pc(delay_seconds: int = 0) -> str:
+    """Shut down the Windows PC after optional delay (requires ToolExecutor confirmation)."""
+    if os.name != "nt":
+        return _error("shutdown_pc", "unsupported_platform", "PC power control is available only on Windows")
+    try:
+        delay = max(0, min(int(delay_seconds or 0), 86400))
+        res = subprocess.run(["shutdown", "/s", "/t", str(delay)], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            return _error("shutdown_pc", "power_failed", (res.stderr or res.stdout or f"exit {res.returncode}").strip())
+        msg = f"PC shutdown initiated ({delay}s delay)." if delay else "PC shutdown initiated."
+        return _result("shutdown_pc", delay_seconds=delay, message=msg)
+    except Exception as exc:
+        return _error("shutdown_pc", "power_failed", exc)
+
+
+def restart_pc(delay_seconds: int = 0) -> str:
+    """Restart the Windows PC after optional delay (requires ToolExecutor confirmation)."""
+    if os.name != "nt":
+        return _error("restart_pc", "unsupported_platform", "PC power control is available only on Windows")
+    try:
+        delay = max(0, min(int(delay_seconds or 0), 86400))
+        res = subprocess.run(["shutdown", "/r", "/t", str(delay)], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            return _error("restart_pc", "power_failed", (res.stderr or res.stdout or f"exit {res.returncode}").strip())
+        msg = f"PC restart initiated ({delay}s delay)." if delay else "PC restart initiated."
+        return _result("restart_pc", delay_seconds=delay, message=msg)
+    except Exception as exc:
+        return _error("restart_pc", "power_failed", exc)
+
+
+def cancel_scheduled_power() -> str:
+    """Cancel a pending Windows shutdown or restart."""
+    if os.name != "nt":
+        return _error("cancel_scheduled_power", "unsupported_platform", "PC power control is available only on Windows")
+    try:
+        res = subprocess.run(["shutdown", "/a"], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            if res.returncode == 1116 or "no shutdown" in detail.lower():
+                return _result("cancel_scheduled_power", cancelled=False, message="No shutdown or restart was currently scheduled.")
+            return _error("cancel_scheduled_power", "power_failed", detail or f"exit {res.returncode}")
+        return _result("cancel_scheduled_power", cancelled=True, message="Cancelled the scheduled shutdown/restart.")
+    except Exception as exc:
+        return _error("cancel_scheduled_power", "power_failed", exc)
+
+
+def sleep_pc() -> str:
+    """Put the Windows PC to sleep via powrprof SetSuspendState."""
+    if os.name != "nt":
+        return _error("sleep_pc", "unsupported_platform", "PC sleep is available only on Windows")
+    try:
+        ok = ctypes.windll.powrprof.SetSuspendState(0, 0, 0)
+        if not ok:
+            return _error("sleep_pc", "power_failed", "Windows rejected the sleep request.")
+        return _result("sleep_pc", message="Putting laptop to sleep.")
+    except Exception as exc:
+        return _error("sleep_pc", "power_failed", exc)
+
+
+def hibernate_pc() -> str:
+    """Hibernate the Windows PC cleanly, reporting honestly if disabled."""
+    if os.name != "nt":
+        return _error("hibernate_pc", "unsupported_platform", "PC hibernate is available only on Windows")
+    try:
+        res = subprocess.run(["shutdown", "/h"], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            return _error("hibernate_pc", "power_failed", detail or "Hibernation may be disabled on this device.")
+        return _result("hibernate_pc", message="Hibernating the PC.")
+    except Exception as exc:
+        return _error("hibernate_pc", "power_failed", exc)
+
+
+def lock_screen() -> str:
+    """Lock the Windows session immediately."""
+    if os.name != "nt":
+        return _error("lock_screen", "unsupported_platform", "Screen lock is available only on Windows")
+    try:
+        ok = ctypes.windll.user32.LockWorkStation()
+        if not ok:
+            return _error("lock_screen", "power_failed", "Could not lock the Windows screen.")
+        return _result("lock_screen", message="Screen locked.")
+    except Exception as exc:
+        return _error("lock_screen", "power_failed", exc)
+
+
+def turn_off_display() -> str:
+    """Turn off the Windows display monitor cleanly via SC_MONITORPOWER."""
+    if os.name != "nt":
+        return _error("turn_off_display", "unsupported_platform", "Display power control is available only on Windows")
+    try:
+        HWND_BROADCAST = 0xFFFF
+        WM_SYSCOMMAND = 0x0112
+        SC_MONITORPOWER = 0xF170
+        ctypes.windll.user32.SendMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2)
+        return _result("turn_off_display", message="Turned off the display.")
+    except Exception as exc:
+        return _error("turn_off_display", "power_failed", exc)
+
+
+def set_dark_mode(enabled: bool = True) -> str:
+    """Toggle Windows 11 App & System Light/Dark theme via Personalize registry and broadcast change."""
+    if os.name != "nt":
+        return _error("set_dark_mode", "unsupported_platform", "Windows theme control is available only on Windows")
+    try:
+        import winreg
+        val = 0 if bool(enabled) else 1
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "AppsUseLightTheme", 0, winreg.REG_DWORD, val)
+            winreg.SetValueEx(key, "SystemUsesLightTheme", 0, winreg.REG_DWORD, val)
+        # Notify shell/explorer of ImmersiveColorSet theme change (best-effort)
+        try:
+            HWND_BROADCAST = 0xFFFF
+            WM_SETTINGCHANGE = 0x001A
+            SMTO_ABORTIFHUNG = 0x0002
+            ctypes.windll.user32.SendMessageTimeoutW(
+                HWND_BROADCAST, WM_SETTINGCHANGE, 0, "ImmersiveColorSet", SMTO_ABORTIFHUNG, 500, None
+            )
+        except Exception:
+            pass
+        mode_name = "Dark mode" if bool(enabled) else "Light mode"
+        return _result("set_dark_mode", enabled=bool(enabled), message=f"Windows {mode_name} enabled.")
+    except Exception as exc:
+        return _error("set_dark_mode", "theme_failed", exc)
+
+
+def media_control(action: str = "play_pause") -> str:
+    """Send Windows virtual media key events (play_pause, next, previous, stop)."""
+    if os.name != "nt":
+        return _error("media_control", "unsupported_platform", "Media key controls are available only on Windows")
+    act = " ".join(str(action or "").strip().lower().split()).replace("-", "_")
+    aliases = {
+        "play": "play_pause", "pause": "play_pause", "play_pause": "play_pause", "toggle": "play_pause",
+        "next": "next", "next_track": "next", "skip": "next",
+        "prev": "previous", "previous": "previous", "previous_track": "previous", "back": "previous",
+        "stop": "stop",
+    }
+    norm_action = aliases.get(act)
+    vk_map = {"play_pause": 0xB3, "next": 0xB0, "previous": 0xB1, "stop": 0xB2}
+    if not norm_action:
+        return _error("media_control", "invalid_argument", "Supported actions: play_pause, next, previous, stop.", recoverable=False)
+    try:
+        vk = vk_map[norm_action]
+        KEYEVENTF_KEYUP = 0x0002
+        ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
+        ctypes.windll.user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+        return _result("media_control", action=norm_action, message=f"Sent media control: {norm_action.replace('_', '/')}.")
+    except Exception as exc:
+        return _error("media_control", "media_failed", exc)
+
+
+def empty_recycle_bin(drive: str = "") -> str:
+    """Empty the Windows Recycle Bin (requires explicit ToolExecutor confirmation)."""
+    if os.name != "nt":
+        return _error("empty_recycle_bin", "unsupported_platform", "Recycle Bin control is available only on Windows")
+    try:
+        flags = 0x0001 | 0x0002 | 0x0004  # NOCONFIRMATION | NOPROGRESSUI | NOSOUND
+        root = None
+        drive_label = "all drives"
+        if str(drive or "").strip():
+            letter = re.sub(r"[^a-zA-Z]", "", str(drive))[:1].upper()
+            if letter:
+                root = f"{letter}:\\"
+                drive_label = f"{letter}:"
+        hr = ctypes.windll.shell32.SHEmptyRecycleBinW(None, root, flags)
+        # S_OK (0) or E_UNEXPECTED/empty (-2147418113 when already empty on some Windows builds)
+        if hr not in (0, -2147418113):
+            return _error("empty_recycle_bin", "recycle_bin_failed", f"SHEmptyRecycleBinW returned code {hr}.")
+        return _result("empty_recycle_bin", drive=drive_label, message=f"Emptied Recycle Bin ({drive_label}).")
+    except Exception as exc:
+        return _error("empty_recycle_bin", "recycle_bin_failed", exc)

@@ -304,7 +304,11 @@ class Brain:
         active_task_count = len(active_runs)
         has_recent_file_result = False
         recent_file_count = 0
-        if re.match(r"^(?:open|show)\s+(?:it|that|this|the file)\b", str(user_message).strip().lower()):
+        msg_lower_check = str(user_message).strip().lower()
+        if re.match(r"^(?:open|show)\s+(?:it|that|this|the file)\b", msg_lower_check) and not re.search(
+            r"\b(?:path|folder|directory|explorer|list|names)\b",
+            msg_lower_check,
+        ):
             try:
                 latest = self.memory.conversation.latest_tool_result(list_result=None)
                 result = (latest or {}).get("result", {})

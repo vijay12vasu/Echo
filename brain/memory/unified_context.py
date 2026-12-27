@@ -510,7 +510,7 @@ class UnifiedMemoryContextBuilder:
             if not owner_name:
                 owner_name = "Vijay"
             creator_line = (
-                f"You were created and built by {owner_name} as his personal AI desktop companion. "
+                f"You were created by {owner_name} and built as his personal AI desktop companion. "
                 "Never use generic third-party phrasing like 'the developers behind this companion'. "
             )
             identity_core = identity_desc or (

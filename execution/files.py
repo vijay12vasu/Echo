@@ -49,28 +49,99 @@ def is_protected_system_path(path: str) -> bool:
     return False
 
 
+def is_protected_write_path(path: str) -> bool:
+    """Return True for protected Windows OS paths, special volume folders, or Echo internal data/models."""
+    if is_protected_system_path(path):
+        return True
+    norm = os.path.normcase(os.path.abspath(path)).rstrip("\\/")
+    drive, _ = os.path.splitdrive(norm)
+    if drive:
+        for sys_folder in ("$recycle.bin", "system volume information"):
+            prefix = os.path.normcase(os.path.join(drive + os.sep, sys_folder)).rstrip("\\/")
+            if norm == prefix or norm.startswith(prefix + os.sep):
+                return True
+    try:
+        from config.constants import BASE_DIR
+        echo_root = os.path.normcase(os.path.abspath(BASE_DIR)).rstrip("\\/")
+        parent_root = os.path.dirname(echo_root)
+        for protected_sub in (
+            os.path.join(echo_root, "database"),
+            os.path.join(echo_root, "models"),
+            os.path.join(echo_root, "llama_cpp"),
+            os.path.join(parent_root, "echo_runtime"),
+            os.path.join(parent_root, "echo_stable"),
+        ):
+            p_norm = os.path.normcase(os.path.abspath(protected_sub)).rstrip("\\/")
+            if norm == p_norm or norm.startswith(p_norm + os.sep):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def validate_writable_target_path(path: str) -> str:
-    """Resolve a path and block writes/deletions inside protected OS directories."""
+    """Resolve a path and block writes/deletions inside protected OS or Echo directories."""
     resolved = resolve_user_path(path)
-    if is_protected_system_path(resolved):
-        raise ValueError(f"Blocked: modifying or creating files inside protected OS directory '{resolved}' is not allowed.")
+    if is_protected_write_path(resolved):
+        raise ValueError(f"Blocked: modifying or creating files inside protected directory '{resolved}' is not allowed.")
     return resolved
 
 
+def _strip_natural_location_prefix(text: str) -> str:
+    cleaned = str(text or "").strip().strip('"').strip("'")
+    m = re.match(
+        r"^(?:in|inside|on|at)\s+(?:the\s+)?(.+)$",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m:
+        candidate = m.group(1).strip()
+        cand_low = candidate.lower()
+        if (
+            re.match(r"^[a-z]\s*(?::|drive)\b", cand_low)
+            or any(cand_low == k or cand_low.startswith(k + " ") or cand_low.startswith(k + "\\") or cand_low.startswith(k + "/")
+                   for k in ("desktop", "downloads", "documents", "pictures", "videos", "music", "home", "appdata", "localappdata", "user temp", "temp", "onedrive"))
+        ):
+            return candidate
+    return cleaned
+
+
 def resolve_user_path(path: str) -> str:
-    """Resolve common Windows user-folder names without guessing paths."""
+    """Resolve Windows drives, standard Explorer folders, env vars, and natural location phrases."""
     if not path:
         raise ValueError("A path is required.")
-    raw = os.path.expandvars(os.path.expanduser(str(path).strip().strip('"')))
+    raw = _strip_natural_location_prefix(str(path))
+    raw = os.path.expandvars(os.path.expanduser(raw.strip().strip('"')))
     if ".." in re.split(r"[\\/]", raw):
         raise ValueError("Parent-directory traversal segments are not allowed.")
+
+    temp_dir = os.environ.get("TEMP") or os.environ.get("TMP") or os.path.join(os.path.expanduser("~"), "AppData", "Local", "Temp")
+    local_appdata = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    roaming_appdata = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
+    onedrive_dir = os.environ.get("OneDrive") or os.path.join(os.path.expanduser("~"), "OneDrive")
+
+    normalized = raw.replace("/", os.sep).replace("\\", os.sep)
+    lowered = normalized.lower()
+
+    special_bases = (
+        ("user temp", temp_dir),
+        ("localappdata", local_appdata),
+        ("local appdata", local_appdata),
+        ("appdata", roaming_appdata),
+        ("roaming", roaming_appdata),
+        ("temp", temp_dir),
+        ("onedrive", onedrive_dir),
+    )
+    for alias, base in special_bases:
+        if lowered == alias or lowered.startswith(alias + os.sep):
+            suffix = normalized[len(alias):].lstrip(os.sep)
+            return os.path.abspath(os.path.join(base, suffix))
+
     aliases = {
         "desktop": "Desktop", "downloads": "Downloads", "documents": "Documents",
         "pictures": "Pictures", "videos": "Videos", "music": "Music", "home": "",
         "user home": "", "home folder": "",
     }
-    normalized = raw.replace("/", os.sep).replace("\\", os.sep)
-    lowered = normalized.lower()
     for alias, folder in aliases.items():
         if lowered == alias or lowered.startswith(alias + os.sep):
             suffix = normalized[len(alias):].lstrip(os.sep)
@@ -553,3 +624,323 @@ def get_file_info(path: str) -> str:
         return info
     except Exception as e:
         return f"Failed to get file info: {e}"
+
+
+def _format_bytes_compact(num_bytes: int) -> str:
+    value = float(max(0, int(num_bytes or 0)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return "0 B"
+
+
+def browse_folder(path: str = "Desktop", sort_by: str = "name", limit: int = 50) -> str:
+    """List subfolders and files with sizes and modified timestamps across any readable local drive/folder."""
+    import json
+    try:
+        resolved = resolve_user_path(path)
+        if not os.path.exists(resolved):
+            return json.dumps({
+                "success": False,
+                "operation": "browse_folder",
+                "path": resolved,
+                "message": f"Folder does not exist: {resolved}",
+            }, ensure_ascii=False)
+        if not os.path.isdir(resolved):
+            return json.dumps({
+                "success": False,
+                "operation": "browse_folder",
+                "path": resolved,
+                "message": f"Path is a file, not a folder: {resolved}",
+            }, ensure_ascii=False)
+
+        sort_key = str(sort_by or "name").strip().lower()
+        if sort_key not in {"name", "size", "modified"}:
+            sort_key = "name"
+        cap = max(1, min(int(limit or 50), 200))
+
+        folders = []
+        files = []
+        inaccessible = 0
+        with os.scandir(resolved) as it:
+            for entry in it:
+                try:
+                    stat = entry.stat(follow_symlinks=False)
+                    mod_iso = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
+                    if entry.is_dir(follow_symlinks=False):
+                        folders.append({
+                            "name": entry.name,
+                            "path": entry.path,
+                            "type": "folder",
+                            "size_bytes": 0,
+                            "modified": mod_iso,
+                            "_mtime": float(stat.st_mtime),
+                        })
+                    else:
+                        files.append({
+                            "name": entry.name,
+                            "path": entry.path,
+                            "type": "file",
+                            "size_bytes": int(stat.st_size),
+                            "modified": mod_iso,
+                            "_mtime": float(stat.st_mtime),
+                        })
+                except (OSError, PermissionError):
+                    inaccessible += 1
+
+        if sort_key == "size":
+            folders.sort(key=lambda x: x["name"].lower())
+            files.sort(key=lambda x: (-x["size_bytes"], x["name"].lower()))
+        elif sort_key == "modified":
+            folders.sort(key=lambda x: -x["_mtime"])
+            files.sort(key=lambda x: -x["_mtime"])
+        else:
+            folders.sort(key=lambda x: x["name"].lower())
+            files.sort(key=lambda x: x["name"].lower())
+
+        combined = (folders + files)[:cap]
+        for row in combined:
+            row.pop("_mtime", None)
+        out_folders = [{k: v for k, v in r.items() if k != "_mtime"} for r in folders[:cap]]
+        out_files = [{k: v for k, v in r.items() if k != "_mtime"} for r in files[:cap]]
+
+        lines = [f"**Folder:** `{resolved}` ({len(folders)} folder(s), {len(files)} file(s))"]
+        for item in combined[:30]:
+            if item["type"] == "folder":
+                lines.append(f"- 📁 `{item['name']}` ({item['modified']})")
+            else:
+                lines.append(f"- 📄 `{item['name']}` — {_format_bytes_compact(item['size_bytes'])} ({item['modified']})")
+        truncated = (len(folders) + len(files)) > cap
+        if truncated:
+            lines.append(f"Showing first {len(combined)} of {len(folders) + len(files)} items.")
+        if inaccessible:
+            lines.append(f"({inaccessible} inaccessible entries skipped.)")
+
+        return json.dumps({
+            "success": True,
+            "operation": "browse_folder",
+            "path": resolved,
+            "primary_path": resolved,
+            "folder_path": resolved,
+            "folders": out_folders,
+            "files": out_files,
+            "items": combined,
+            "total_folders": len(folders),
+            "total_files": len(files),
+            "count": len(folders) + len(files),
+            "truncated": truncated,
+            "summary": "\n".join(lines),
+        }, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({
+            "success": False,
+            "operation": "browse_folder",
+            "message": str(exc),
+        }, ensure_ascii=False)
+
+
+_SEARCH_SKIP_DIRS = frozenset({
+    "$recycle.bin", "system volume information", "windows", "program files",
+    "program files (x86)", "programdata", "winsxs", "node_modules", ".git",
+    ".venv", "__pycache__", ".mypy_cache", ".pytest_cache",
+})
+
+
+def _is_sensitive_search_name(name: str) -> bool:
+    low = str(name or "").lower()
+    return low == ".env" or low.startswith(".env.") or low in {"id_rsa", "id_ed25519", "credentials.json"}
+
+
+def search_files_anywhere(query: str, root: str = "all", max_results: int = 30) -> str:
+    """Fast bounded filename search across all user folders/non-system drives or a target root."""
+    import fnmatch
+    import json
+    import time
+
+    clean_query = str(query or "").strip()
+    if not clean_query:
+        return json.dumps({"success": False, "operation": "search_files_anywhere", "message": "A search query is required."}, ensure_ascii=False)
+
+    cap = max(1, min(int(max_results or 30), 100))
+    has_wildcard = any(ch in clean_query for ch in ("*", "?"))
+    q_low = clean_query.lower()
+    started = time.monotonic()
+    deadline = started + 4.5
+
+    search_roots = []
+    if str(root or "all").strip().lower() in {"all", "*", ""}:
+        for folder in ("Desktop", "Downloads", "Documents", "Pictures", "Videos", "Music"):
+            p = _known_user_folder(folder)
+            if os.path.isdir(p):
+                search_roots.append(p)
+        if os.name == "nt":
+            sys_drive = (os.environ.get("SystemDrive", "C:") or "C:").rstrip("\\/").upper()
+            for ch in "DEFGHIJKLMNOPQRSTUVWXYZ":
+                cand = f"{ch}:\\"
+                if f"{ch}:" != sys_drive and os.path.isdir(cand):
+                    search_roots.append(cand)
+    else:
+        resolved = resolve_user_path(root)
+        if not os.path.exists(resolved):
+            return json.dumps({"success": False, "operation": "search_files_anywhere", "message": f"Search root does not exist: {resolved}"}, ensure_ascii=False)
+        search_roots.append(resolved)
+
+    matches = []
+    seen = set()
+    truncated = False
+    max_entries = 25000
+    visited = 0
+
+    for root_dir in search_roots:
+        stack = [root_dir]
+        while stack:
+            if time.monotonic() >= deadline or visited >= max_entries or len(matches) >= cap:
+                truncated = True
+                break
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        visited += 1
+                        if time.monotonic() >= deadline or visited >= max_entries:
+                            truncated = True
+                            break
+                        if _is_sensitive_search_name(entry.name):
+                            continue
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            name_low = entry.name.lower()
+                            matched = fnmatch.fnmatch(name_low, q_low) if has_wildcard else (q_low in name_low)
+                            if entry.is_dir(follow_symlinks=False):
+                                if name_low in _SEARCH_SKIP_DIRS:
+                                    continue
+                                if matched:
+                                    norm = os.path.normcase(os.path.abspath(entry.path))
+                                    if norm not in seen:
+                                        seen.add(norm)
+                                        matches.append({"name": entry.name, "path": entry.path, "type": "folder", "size_bytes": 0})
+                                stack.append(entry.path)
+                            elif matched:
+                                norm = os.path.normcase(os.path.abspath(entry.path))
+                                if norm not in seen:
+                                    seen.add(norm)
+                                    size = int(entry.stat(follow_symlinks=False).st_size)
+                                    matches.append({"name": entry.name, "path": entry.path, "type": "file", "size_bytes": size})
+                        except (OSError, PermissionError):
+                            continue
+                        if len(matches) >= cap:
+                            truncated = True
+                            break
+            except (OSError, PermissionError):
+                continue
+        if len(matches) >= cap or time.monotonic() >= deadline:
+            break
+
+    lines = [f"Found {len(matches)} match(es) for `{clean_query}`:"]
+    for idx, m in enumerate(matches[:20], 1):
+        detail = "folder" if m["type"] == "folder" else _format_bytes_compact(m["size_bytes"])
+        lines.append(f"{idx}. `{m['name']}` ({detail}) — `{m['path']}`")
+    if not matches:
+        lines = [f"No matches found for `{clean_query}`."]
+
+    return json.dumps({
+        "success": True,
+        "operation": "search_files_anywhere",
+        "query": clean_query,
+        "root": root,
+        "primary_path": matches[0]["path"] if len(matches) == 1 else (search_roots[0] if len(search_roots) == 1 else ""),
+        "matches": matches,
+        "count": len(matches),
+        "truncated": truncated,
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "summary": "\n".join(lines),
+    }, ensure_ascii=False)
+
+
+def zip_path(source: str, destination: str = "") -> str:
+    """Create a zip archive from a file or folder safely (blocks protected paths)."""
+    import json
+    import zipfile
+    try:
+        src = resolve_user_path(source)
+        if not os.path.exists(src):
+            return json.dumps({"success": False, "operation": "zip_path", "message": f"Source does not exist: {src}"}, ensure_ascii=False)
+        dest_raw = destination.strip() if str(destination or "").strip() else (src.rstrip("\\/") + ".zip")
+        dest = validate_writable_target_path(dest_raw)
+        if os.path.isdir(dest):
+            dest = os.path.join(dest, os.path.basename(src.rstrip("\\/")) + ".zip")
+        elif not dest.lower().endswith(".zip"):
+            dest += ".zip"
+        dest = validate_writable_target_path(dest)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+
+        file_count = 0
+        with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if os.path.isfile(src):
+                zf.write(src, arcname=os.path.basename(src))
+                file_count = 1
+            else:
+                base_parent = os.path.dirname(src.rstrip("\\/"))
+                for dirpath, _dirs, filenames in os.walk(src):
+                    for fn in filenames:
+                        full = os.path.join(dirpath, fn)
+                        rel = os.path.relpath(full, base_parent)
+                        zf.write(full, arcname=rel)
+                        file_count += 1
+
+        return json.dumps({
+            "success": True,
+            "operation": "zip_path",
+            "source": src,
+            "destination": dest,
+            "primary_path": dest,
+            "file_count": file_count,
+            "summary": f"Created zip archive `{dest}` with {file_count} file(s).",
+        }, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"success": False, "operation": "zip_path", "message": str(exc)}, ensure_ascii=False)
+
+
+def unzip_archive(archive_path: str, destination: str = "") -> str:
+    """Extract a zip archive safely with Zip-Slip path traversal protection."""
+    import json
+    import zipfile
+    try:
+        src = resolve_user_path(archive_path)
+        if not os.path.isfile(src):
+            return json.dumps({"success": False, "operation": "unzip_archive", "message": f"Archive does not exist: {src}"}, ensure_ascii=False)
+        dest_raw = destination.strip() if str(destination or "").strip() else os.path.splitext(src)[0]
+        dest = validate_writable_target_path(dest_raw)
+        dest_abs = os.path.normcase(os.path.abspath(dest)).rstrip("\\/")
+
+        with zipfile.ZipFile(src, "r") as zf:
+            members = zf.infolist()
+            # Validate every archive member BEFORE writing anything to disk
+            for info in members:
+                name = info.filename.replace("\\", "/")
+                if name.startswith("/") or (len(name) >= 2 and name[1] == ":"):
+                    raise ValueError(f"Blocked unsafe absolute path in archive: {info.filename}")
+                if ".." in re.split(r"[\\/]", info.filename):
+                    raise ValueError(f"Blocked Zip-Slip path traversal in archive: {info.filename}")
+                target_norm = os.path.normcase(os.path.abspath(os.path.join(dest, info.filename))).rstrip("\\/")
+                if target_norm != dest_abs and not target_norm.startswith(dest_abs + os.sep):
+                    raise ValueError(f"Blocked archive entry escaping destination: {info.filename}")
+
+            os.makedirs(dest, exist_ok=True)
+            zf.extractall(dest)
+            extracted = sum(1 for m in members if not m.is_dir())
+
+        return json.dumps({
+            "success": True,
+            "operation": "unzip_archive",
+            "archive_path": src,
+            "destination": dest,
+            "primary_path": dest,
+            "folder_path": dest,
+            "extracted_count": extracted,
+            "summary": f"Extracted {extracted} file(s) from `{os.path.basename(src)}` into `{dest}`.",
+        }, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"success": False, "operation": "unzip_archive", "message": str(exc)}, ensure_ascii=False)
