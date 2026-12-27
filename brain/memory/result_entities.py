@@ -171,7 +171,7 @@ def build_tool_result_snapshot(tool_name, arguments, result, success=True, creat
                                         operation, created_at,
                                         {"pid": int(match.group(1)), "memory_bytes": int(float(match.group(2)) * 1024 * 1024)}))
 
-    if not entities and tool_name == "list_tabs":
+    if not entities and tool_name in {"list_tabs", "chrome_list_tabs"}:
         list_result = True
         for line in text.splitlines():
             match = re.search(r"ID:\s*(\d+)\s*-\s*(.*?)\s+\((https?://.+)\)\s*$", line)

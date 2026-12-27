@@ -28,7 +28,9 @@ from execution.knowledge_tools import search_knowledge
 from execution.chrome_native import (
     open_url, inspect_webpage, click_web_element, type_into_web_element,
     read_webpage, scroll_webpage, go_back, search_web,
-    new_tab, close_tab, list_tabs, activate_tab, get_browser_state
+    new_tab, close_tab, list_tabs, activate_tab, get_browser_state,
+    chrome_list_tabs, chrome_get_active_page, chrome_open_tab,
+    chrome_switch_tab, chrome_close_tab,
 )
 from execution.system import (
     get_hardware_profile, get_live_system_state, get_network_info,
@@ -103,6 +105,7 @@ AVAILABLE_TOOLS = [
     delete_folder,
     open_url, inspect_webpage, click_web_element, type_into_web_element, read_webpage, scroll_webpage, go_back, search_web,
     new_tab, close_tab, list_tabs, activate_tab,
+    chrome_list_tabs, chrome_get_active_page, chrome_open_tab, chrome_switch_tab, chrome_close_tab,
     inspect_active_window_ui, click_ui_element, type_into_ui_element,
     read_clipboard,
     write_clipboard,
@@ -306,6 +309,94 @@ CANONICAL_TOOL_SCHEMAS = [
                     }
                 },
                 "required": ["tab_id"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chrome_list_tabs",
+            "description": "Lists all open Chrome tabs with their IDs, titles, URLs, and active status.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chrome_get_active_page",
+            "description": "Gets the active Chrome tab's title, URL, and sanitized readable text content.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "include_content": {
+                        "type": "boolean",
+                        "description": "Whether to extract sanitized visible page text (capped at 12,000 chars)."
+                    }
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chrome_open_tab",
+            "description": "Opens a validated http:// or https:// URL in a new Chrome tab.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "The http:// or https:// URL to open."
+                    }
+                },
+                "required": ["url"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chrome_switch_tab",
+            "description": "Switches focus to an open Chrome tab by tab_id or title/URL query.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "Optional Chrome tab ID."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive title or URL substring."
+                    }
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "chrome_close_tab",
+            "description": "Closes a single Chrome tab by tab_id, title/URL query, or the active tab if omitted.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "Optional Chrome tab ID to close."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional title or URL query identifying the single tab to close."
+                    }
+                },
+                "required": []
             }
         }
     },

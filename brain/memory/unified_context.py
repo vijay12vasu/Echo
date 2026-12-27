@@ -578,9 +578,9 @@ class UnifiedMemoryContextBuilder:
         )
         guidance_lines = [
             "=== RESPONSE GUIDANCE ===",
-            "Answer ONLY === USER MESSAGE === directly. Resolve references ('it', 'that') naturally from memory above; never repeat prior Echo replies.",
-            f"- Trust any saved facts in {trust_target} as real prior user memory, NEVER claim they were a hallucination or that you have no record when they appear there.",
-            "- NEVER invent, fabricate, or assume facts not present in your saved memory; if unknown, honestly state that you don't recall in a natural first-person way without saying meta-phrases like 'from the context provided'.",
+            "Answer ONLY === USER MESSAGE === directly; resolve pronouns from memory and never repeat prior replies.",
+            f"- Trust {trust_target} as real user memory, NEVER claim they were a hallucination.",
+            "- NEVER invent, fabricate, or assume facts not in memory; if unknown, honestly state that you don't recall.",
         ]
         if include_tool_rules:
             guidance_lines.append(
@@ -590,7 +590,7 @@ class UnifiedMemoryContextBuilder:
         from config.settings import CONCISE_RESPONSES
         if CONCISE_RESPONSES and not self.is_detailed_request(user_message):
             guidance_lines.append(
-                "- Reply in 1-2 short sentences and stop. Do not add generic follow-up questions (e.g. 'How have you been using it?' or 'Is there anything else?') or unnecessary emojis."
+                "- Reply in 1-2 short sentences and stop; skip generic follow-up questions or extra emojis."
             )
         elif self.is_detailed_request(user_message):
             guidance_lines.append(

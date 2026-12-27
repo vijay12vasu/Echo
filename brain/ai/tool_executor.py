@@ -163,7 +163,7 @@ class ToolExecutor:
                 return
             except (TypeError, ValueError, AttributeError):
                 safe_result = "Terminal result could not be safely parsed; raw output omitted."
-        elif name in {"read_file", "read_document_text", "read_clipboard", "read_webpage", "inspect_webpage"}:
+        elif name in {"read_file", "read_document_text", "read_clipboard", "read_webpage", "inspect_webpage", "chrome_get_active_page"}:
             safe_result = f"{name} completed; output omitted from conversational memory."
         try:
             from brain.memory.result_entities import build_tool_result_snapshot

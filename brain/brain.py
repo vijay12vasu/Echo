@@ -82,8 +82,10 @@ class Brain:
 
         # Start Chrome IPC Server
         from brain.chrome.ipc_server import ChromeIPCServer
+        from execution.chrome_native import set_active_chrome_ipc
         import threading
         self.chrome_ipc = ChromeIPCServer()
+        set_active_chrome_ipc(self.chrome_ipc)
         self.chrome_ipc.start()
         self._chrome_token_thread = threading.Thread(target=self._rotate_chrome_token, daemon=True)
         self._chrome_token_thread.start()
@@ -227,6 +229,8 @@ class Brain:
         except Exception:
             pass
         try:
+            from execution.chrome_native import set_active_chrome_ipc
+            set_active_chrome_ipc(None)
             self.chrome_ipc.stop()
         except Exception:
             pass
@@ -447,6 +451,19 @@ class Brain:
             deterministic_response = self._try_deterministic_route(user_message, ephemeral=ephemeral)
             if deterministic_response is not None:
                 return deterministic_response
+
+        from brain.ai.router import parse_chrome_page_qa_intent
+        if parse_chrome_page_qa_intent(user_message):
+            chrome_qa_response = self._try_chrome_page_qa(
+                user_message,
+                assessment=assessment,
+                on_chunk=on_chunk,
+                on_reset=on_reset,
+                extra_context=extra_context,
+                ephemeral=ephemeral,
+            )
+            if chrome_qa_response is not None:
+                return chrome_qa_response
 
         from brain.ai.router import requires_internet, is_personal_or_private_query
         profile_mem = getattr(getattr(self, "memory", None), "profile", None)
@@ -936,6 +953,72 @@ class Brain:
             self._record_deterministic_topic(user_message, response, tools_used)
 
         return response
+
+    def _try_chrome_page_qa(
+        self,
+        user_message: str,
+        *,
+        assessment,
+        on_chunk=None,
+        on_reset=None,
+        extra_context: str = "",
+        ephemeral: bool = False,
+    ):
+        """Fetch active Chrome page content via ToolExecutor and answer concisely or report disconnect."""
+        import json
+
+        raw_page = self.tool_executor.execute("chrome_get_active_page", {"include_content": True})
+        page_data = None
+        if isinstance(raw_page, str):
+            try:
+                parsed = json.loads(raw_page)
+                if isinstance(parsed, dict) and parsed.get("success") is True:
+                    page_data = parsed
+            except (TypeError, ValueError):
+                page_data = None
+
+        if not page_data:
+            prefix = "Offline • " if getattr(self.ai, "online_provider_available", None) is False else ""
+            notify = getattr(self.ai, "_notify", None)
+            if callable(notify):
+                notify(f"{prefix}Local • Tools")
+            msg = str(raw_page or "Chrome bridge isn't connected right now. Open Chrome (or reload the Echo extension in chrome://extensions) and try again.")
+            if not ephemeral:
+                self._record_completed_turn(
+                    user_message,
+                    msg,
+                    active_project=None,
+                    intent="DETERMINISTIC",
+                    tools_used=["chrome_get_active_page"],
+                    update_state=False,
+                    consolidate=False,
+                )
+            return msg
+
+        is_online = (
+            getattr(self.ai, "online_provider_available", None) is True
+            and not getattr(self.ai, "force_local_mode", False)
+        )
+        max_chars = 12000 if is_online else 3200
+        page_text = str(page_data.get("text") or "").strip()[:max_chars]
+        if not page_text:
+            page_text = "(No readable body text was found on this page.)"
+        chrome_ctx = (
+            "=== ACTIVE CHROME PAGE ===\n"
+            f"Title: {page_data.get('title') or 'Untitled'}\n"
+            f"URL: {page_data.get('url') or ''}\n\n"
+            f"{page_text}\n\n"
+            "Use the active Chrome page content above to answer the user's request directly and concisely."
+        )
+        combined_extra = f"{extra_context}\n\n{chrome_ctx}".strip() if extra_context else chrome_ctx
+        return self._think_fast_conversation(
+            user_message,
+            assessment=assessment,
+            on_chunk=on_chunk,
+            on_reset=on_reset,
+            extra_context=combined_extra,
+            ephemeral=ephemeral,
+        )
 
     def _get_unified_context_builder(self):
         from brain.memory.unified_context import UnifiedMemoryContextBuilder

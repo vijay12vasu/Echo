@@ -512,6 +512,159 @@ def parse_memory_viewer_command(prompt: str) -> Optional[str]:
     return None
 
 
+_CHROME_SITE_URLS = {
+    "google": "https://www.google.com",
+    "github": "https://github.com",
+    "youtube": "https://www.youtube.com",
+    "reddit": "https://www.reddit.com",
+    "gmail": "https://mail.google.com",
+    "chatgpt": "https://chatgpt.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "stackoverflow": "https://stackoverflow.com",
+    "stack overflow": "https://stackoverflow.com",
+    "linkedin": "https://www.linkedin.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+    "claude": "https://claude.ai",
+    "gemini": "https://gemini.google.com",
+    "amazon": "https://www.amazon.com",
+}
+
+
+def _normalize_chrome_target_url(target: str) -> Optional[str]:
+    raw = str(target or "").strip().strip('"\'`<>').rstrip(".!?")
+    raw = re.sub(r"^(?:the\s+|a\s+|an\s+|website\s+|site\s+|page\s+|url\s+)+", "", raw, flags=re.I).strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if low in _CHROME_SITE_URLS:
+        return _CHROME_SITE_URLS[low]
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw):
+        return raw
+    if "." in raw and " " not in raw:
+        return f"https://{raw}"
+    return None
+
+
+def parse_chrome_intent(prompt: str) -> Optional[dict]:
+    """Parse explicit Chrome tab/page intents while preserving Echo box commands."""
+    raw_text = str(prompt or "").strip()
+    if not raw_text or "=== ATTACHMENTS ===" in raw_text:
+        return None
+    if parse_casual_box_request(raw_text) > 0 or parse_temp_box_leader_command(raw_text) is not None:
+        return None
+    if parse_memory_viewer_command(raw_text) is not None:
+        return None
+
+    cleaned = " ".join(raw_text.rstrip(".!?").split())
+    low = cleaned.lower()
+    low_clean = re.sub(r"[^\w\s]", "", low).strip()
+    if _is_conceptual_explanation_query(low_clean):
+        return None
+
+    low_norm = re.sub(r"^(?:(?:hey|hi|hello)\s+)?(?:echo\s+)?(?:please\s+|can you\s+|could you\s+)+", "", low).strip()
+    cleaned_norm = re.sub(r"^(?:(?:hey|hi|hello)\s+)?(?:echo\s+)?(?:please\s+|can you\s+|could you\s+)+", "", cleaned, flags=re.I).strip()
+
+    # 1. List Chrome tabs
+    if (
+        re.fullmatch(
+            r"(?:list|show|what(?:'s|s|\s+are)?|tell\s+me)\s+(?:all\s+|currently\s+|currently\s+open\s+)?(?:the\s+)?(?:open\s+)?chrome\s+tabs(?:\s+are\s+open)?",
+            low_norm,
+        )
+        or re.fullmatch(
+            r"(?:what|which)\s+(?:all\s+)?tabs\s+are\s+open\s+in\s+(?:chrome|the\s+browser|browser)",
+            low_norm,
+        )
+        or re.fullmatch(
+            r"(?:list|show)\s+(?:all\s+)?(?:open\s+)?tabs\s+in\s+(?:chrome|the\s+browser|browser)",
+            low_norm,
+        )
+    ):
+        return {"action": "chrome_list_tabs", "args": {}}
+
+    # 2. Active Chrome page metadata (title + URL only)
+    if (
+        re.fullmatch(
+            r"(?:what|which)\s+(?:page|website|webpage|site|url|chrome\s+tab|tab)\s+(?:am\s+i\s+on(?:\s+in\s+chrome)?|is\s+open(?:\s+in\s+chrome)?|is\s+active(?:\s+in\s+chrome)?)",
+            low_norm,
+        )
+        or re.fullmatch(
+            r"(?:what(?:'s|s|\s+is)|show|tell\s+me)\s+(?:the\s+|my\s+)?(?:current|active)\s+(?:chrome\s+)?(?:tab|page|website|webpage|url)",
+            low_norm,
+        )
+    ):
+        return {"action": "chrome_get_active_page", "args": {"include_content": False}}
+
+    # 3. Switch Chrome tab (check BEFORE open_tab so "go to <site> tab in chrome" doesn't open a new tab)
+    m_switch = (
+        re.fullmatch(r"(?:switch|go|focus|activate)\s+(?:to\s+)?(?:the\s+)?chrome\s+tab\s+(.+)", cleaned_norm, re.I)
+        or re.fullmatch(r"switch\s+chrome\s+tab\s+to\s+(.+)", cleaned_norm, re.I)
+        or re.fullmatch(r"(?:switch|go)\s+to\s+(?:the\s+)?(.+?)\s+chrome\s+tab", cleaned_norm, re.I)
+        or re.fullmatch(r"(?:switch\s+to|go\s+to|focus|activate|open)\s+(?:the\s+)?(.+?)\s+tab\s+in\s+chrome", cleaned_norm, re.I)
+    )
+    if m_switch:
+        q = m_switch.group(1).strip().strip('"\'`')
+        m_id = re.fullmatch(r"(?:id\s*|#)(\d+)", q, re.I)
+        if m_id:
+            return {"action": "chrome_switch_tab", "args": {"tab_id": int(m_id.group(1))}}
+        return {"action": "chrome_switch_tab", "args": {"query": q}}
+
+    # 4. Close single Chrome tab (active tab or single query-matched tab)
+    if re.fullmatch(r"close\s+(?:the\s+)?(?:current|active|this)\s+(?:chrome\s+tab|tab\s+in\s+chrome)|close\s+chrome\s+tab", low_norm):
+        return {"action": "chrome_close_tab", "args": {}}
+
+    m_close = (
+        re.fullmatch(r"close\s+(?:the\s+)?chrome\s+tab\s+(?:for\s+|matching\s+)?(.+)", cleaned_norm, re.I)
+        or re.fullmatch(r"close\s+(?:the\s+)?(.+?)\s+chrome\s+tab", cleaned_norm, re.I)
+        or re.fullmatch(r"close\s+(?:the\s+)?(.+?)\s+tab\s+in\s+chrome", cleaned_norm, re.I)
+    )
+    if m_close:
+        q = m_close.group(1).strip().strip('"\'`')
+        m_id = re.fullmatch(r"(?:id\s*|#)(\d+)", q, re.I)
+        if m_id:
+            return {"action": "chrome_close_tab", "args": {"tab_id": int(m_id.group(1))}}
+        return {"action": "chrome_close_tab", "args": {"query": q}}
+
+    # 5. Open URL/site in new Chrome tab
+    m_open = (
+        re.fullmatch(r"(?:open|visit|launch|load|go\s+to)\s+(?:a\s+new\s+chrome\s+tab\s+(?:for|to|at|with)?\s*)?(.+?)\s+in\s+(?:a\s+new\s+)?chrome(?:\s+tab)?", cleaned_norm, re.I)
+        or re.fullmatch(r"open\s+(?:a\s+)?(?:new\s+)?chrome\s+tab\s+(?:for|to|at|with\s+)?(.+)", cleaned_norm, re.I)
+    )
+    if m_open:
+        target = m_open.group(1).strip()
+        if not re.search(r"\btab\s*$", target, re.I):
+            normalized_url = _normalize_chrome_target_url(target)
+            if normalized_url:
+                return {"action": "chrome_open_tab", "args": {"url": normalized_url}}
+
+    return None
+
+
+def parse_chrome_page_qa_intent(prompt: str) -> bool:
+    """Return True when the user asks Echo to read, explain, or summarize the active Chrome page."""
+    raw_text = str(prompt or "").strip()
+    if not raw_text or "=== ATTACHMENTS ===" in raw_text:
+        return False
+    if parse_casual_box_request(raw_text) > 0 or parse_temp_box_leader_command(raw_text) is not None:
+        return False
+    low = " ".join(raw_text.lower().rstrip(".!?").split())
+    if any(tok in low for tok in ("attached", "attachment", ".pdf", ".docx", ".txt", "word doc", "this file", "that file")):
+        return False
+    low = re.sub(r"^(?:(?:hey|hi|hello)\s+)?(?:echo\s+)?(?:please\s+|can you\s+|could you\s+)+", "", low).strip()
+    return bool(
+        re.match(
+            r"^(?:summarize|explain|read|review|describe)\s+(?:the\s+|this\s+|my\s+)?(?:active\s+|current\s+)?(?:chrome\s+(?:tab|page)|(?:web)?page|website|site)(?:\b|$)",
+            low,
+        )
+        or re.match(
+            r"^(?:what(?:'s|s|\s+is)\s+(?:written\s+)?on\s+(?:this|the)\s+(?:chrome\s+)?(?:page|tab|website)|"
+            r"what\s+does\s+(?:this|the)\s+(?:chrome\s+)?(?:page|tab|website)\s+say|"
+            r"what\s+is\s+(?:this|the)\s+(?:chrome\s+)?(?:page|tab|website)\s+about)\b",
+            low,
+        )
+    )
+
+
 def _extract_drive_analysis_target(prompt_clean: str, raw_prompt: str = "") -> Optional[str]:
     """Detect read-only drive/junk storage analysis queries without hijacking single deletes or capacity-only checks."""
     clean = " ".join(str(prompt_clean or "").lower().split())
@@ -2160,6 +2313,12 @@ class AIRouter:
         leader_cmd = parse_temp_box_leader_command(prompt)
         if leader_cmd is not None and not leader_cmd.get("requires_open_boxes"):
             return "No extra boxes are open.", ["temp_box_leader"]
+
+        chrome_cmd = parse_chrome_intent(prompt)
+        if chrome_cmd is not None:
+            action = chrome_cmd["action"]
+            args = chrome_cmd.get("args", {})
+            return self._run_windows_tool(action, args), [action]
 
         clear_storage_result = self._resolve_storage_clear_followup(prompt)
         if clear_storage_result:
