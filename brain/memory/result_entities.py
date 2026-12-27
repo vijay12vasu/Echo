@@ -79,6 +79,61 @@ def build_tool_result_snapshot(tool_name, arguments, result, success=True, creat
                 else:
                     continue
                 entities.append(_entity(kind, name, item_path, index, operation, created_at, metadata))
+        if not list_result and operation == "analyze_drive_storage":
+            list_result = True
+            for bucket, kind in (
+                ("safe_to_clean", "storage_category"),
+                ("large_folders", "folder"),
+                ("large_files", "file"),
+                ("large_downloads", "file"),
+            ):
+                for item in (data.get(bucket) or [])[:25]:
+                    if not isinstance(item, dict):
+                        continue
+                    item_name = str(item.get("label") or item.get("name") or "")
+                    item_path = str(item.get("path") or "")
+                    if not item_name and not item_path:
+                        continue
+                    entities.append(
+                        _entity(
+                            kind,
+                            item_name or os.path.basename(item_path),
+                            item_path,
+                            len(entities) + 1,
+                            operation,
+                            created_at,
+                            {"size_bytes": item.get("size_bytes", 0), "bucket": bucket},
+                        )
+                    )
+        if not list_result and operation == "inspect_storage_category":
+            top_items = data.get("top_items") or []
+            list_result = bool(top_items)
+            for item in top_items[:25]:
+                if not isinstance(item, dict):
+                    continue
+                entities.append(
+                    _entity(
+                        "file",
+                        str(item.get("name") or os.path.basename(str(item.get("path", "")))),
+                        str(item.get("path") or ""),
+                        len(entities) + 1,
+                        operation,
+                        created_at,
+                        {"size_bytes": item.get("size_bytes", 0), "category": data.get("category", "")},
+                    )
+                )
+            if not entities and data.get("path"):
+                entities.append(
+                    _entity(
+                        "storage_category",
+                        str(data.get("category") or "Storage Category"),
+                        str(data.get("path") or ""),
+                        1,
+                        operation,
+                        created_at,
+                        {"size_bytes": data.get("total_bytes", 0)},
+                    )
+                )
         if not list_result and operation in {"get_drive_info", "get_wifi_info", "get_network_info"}:
             list_result = operation in {"get_wifi_info", "get_network_info"}
             if operation == "get_drive_info":

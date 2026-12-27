@@ -278,7 +278,15 @@ class Brain:
         except Exception:
             return []
 
-    def think(self, user_message, on_chunk=None, on_reset=None):
+    def think(
+        self,
+        user_message,
+        on_chunk=None,
+        on_reset=None,
+        *,
+        extra_context: str = "",
+        ephemeral: bool = False,
+    ):
 
         # Isolate tool result capture to this worker turn. The executor uses
         # thread-local storage so background workflows cannot mix results.
@@ -417,7 +425,7 @@ class Brain:
             return proactive_history
 
         if assessment.intent not in {Intent.GREETING, Intent.EMOTIONAL_EXPRESSION}:
-            deterministic_response = self._try_deterministic_route(user_message)
+            deterministic_response = self._try_deterministic_route(user_message, ephemeral=ephemeral)
             if deterministic_response is not None:
                 return deterministic_response
 
@@ -433,7 +441,14 @@ class Brain:
                 Intent.REQUEST_FOR_ADVICE,
             }
         ) and not internet_request and assessment.intent != Intent.TASK_CONTINUATION:
-            return self._think_fast_conversation(user_message, assessment=assessment, on_chunk=on_chunk, on_reset=on_reset)
+            return self._think_fast_conversation(
+                user_message,
+                assessment=assessment,
+                on_chunk=on_chunk,
+                on_reset=on_reset,
+                extra_context=extra_context,
+                ephemeral=ephemeral,
+            )
 
         # --------------------------------------------------
         # Cancellation check - runs before anything else.
@@ -645,6 +660,7 @@ class Brain:
             system_context=system_ctx_str,
             recent_events=events_str,
             internal_signals=signals_str,
+            extra_context=extra_context,
             include_tool_rules=True,
         )
         print(f"[Brain Profiling] Prompt construction took: {time.perf_counter() - t_prompt_start:.3f}s")
@@ -754,15 +770,16 @@ class Brain:
         if vscode:
             active_project = vscode.get("project")
 
-        self._record_completed_turn(
-            user_message,
-            response,
-            active_project=active_project,
-            intent=intent,
-            tools_used=tools_used,
-            update_state=True,
-            consolidate=True,
-        )
+        if not ephemeral:
+            self._record_completed_turn(
+                user_message,
+                response,
+                active_project=active_project,
+                intent=intent,
+                tools_used=tools_used,
+                update_state=True,
+                consolidate=True,
+            )
 
         return response
 
@@ -837,7 +854,28 @@ class Brain:
             )
         )
 
-    def _try_deterministic_route(self, user_message: str):
+    def _record_deterministic_topic(self, user_message: str, response: str, tools_used):
+        """Record substantive deterministic storage inspection topics without LLM calls."""
+        if not tools_used or not (set(tools_used) & {"analyze_drive_storage", "inspect_storage_category"}):
+            return
+        conv_state = getattr(self, "conversation_state", None)
+        if not conv_state or not callable(getattr(conv_state, "_upsert_topic_stack", None)):
+            return
+        try:
+            drive_match = re.search(r"\b([A-Z]):", str(response or ""))
+            drive_label = f"{drive_match.group(1)}:" if drive_match else "C:"
+            topic_name = f"{drive_label} Drive Storage"
+            conv_state._upsert_topic_stack(topic_name, user_message, response, time.time())
+            conv_state.state["last_action"] = str((tools_used or ["analyze_drive_storage"])[0])
+            conv_state.state["last_result"] = str(response or "")[:240]
+            conv_state.state["last_interaction_time"] = time.time()
+            save_fn = getattr(conv_state, "_save_state", None)
+            if callable(save_fn):
+                save_fn()
+        except Exception:
+            pass
+
+    def _try_deterministic_route(self, user_message: str, *, ephemeral: bool = False):
         """Execute deterministic local routing, persisting tool/confirmation state."""
         t_fast_start = time.perf_counter()
         fast_result = self.ai._deterministic_route(user_message)
@@ -866,15 +904,17 @@ class Brain:
         t_fast_end = time.perf_counter()
         print(f"[Brain Profiling] Fast Path routed in {t_fast_end - t_fast_start:.3f}s")
 
-        self._record_completed_turn(
-            user_message,
-            response,
-            active_project=None,
-            intent="DETERMINISTIC",
-            tools_used=tools_used,
-            update_state=False,
-            consolidate=False,
-        )
+        if not ephemeral:
+            self._record_completed_turn(
+                user_message,
+                response,
+                active_project=None,
+                intent="DETERMINISTIC",
+                tools_used=tools_used,
+                update_state=False,
+                consolidate=False,
+            )
+            self._record_deterministic_topic(user_message, response, tools_used)
 
         return response
 
@@ -1026,7 +1066,16 @@ class Brain:
             query, include_sensitive_personal=True
         )["preferences"]
 
-    def _think_fast_conversation(self, user_message: str, assessment=None, on_chunk=None, on_reset=None):
+    def _think_fast_conversation(
+        self,
+        user_message: str,
+        assessment=None,
+        on_chunk=None,
+        on_reset=None,
+        *,
+        extra_context: str = "",
+        ephemeral: bool = False,
+    ):
         """Answer chat/question intents without observing or injecting stale task context."""
         from brain.cognition.executive import ExecutiveGate
         from brain.cognition.intent_classifier import Intent, IntentAssessment
@@ -1076,6 +1125,7 @@ class Brain:
             is_standalone_greeting=is_standalone_greeting,
             personal_query=personal_query,
             active_project=None,
+            extra_context=extra_context,
             include_tool_rules=False,
         )
         t_prompt_end = time.perf_counter()
@@ -1089,15 +1139,16 @@ class Brain:
         print(f"[Brain Profiling] LLM routing and generation took: {t_llm_end - t_llm_start:.3f}s")
 
         t_persist_start = time.perf_counter()
-        self._record_completed_turn(
-            user_message,
-            response,
-            active_project=None,
-            intent="FAST_CONVERSATION" if assessment.intent == Intent.GREETING else assessment.intent.value,
-            tools_used=tools_used,
-            update_state=True,
-            consolidate=not is_standalone_greeting,
-        )
+        if not ephemeral:
+            self._record_completed_turn(
+                user_message,
+                response,
+                active_project=None,
+                intent="FAST_CONVERSATION" if assessment.intent == Intent.GREETING else assessment.intent.value,
+                tools_used=tools_used,
+                update_state=True,
+                consolidate=not is_standalone_greeting,
+            )
         print(f"[Brain Profiling] Response persistence and state enqueue took: {time.perf_counter() - t_persist_start:.3f}s")
         return response
 

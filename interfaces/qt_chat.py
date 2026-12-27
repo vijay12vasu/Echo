@@ -9,6 +9,7 @@ import json
 import os
 import re
 import time
+import uuid
 
 import psutil
 
@@ -27,6 +28,17 @@ MIN_CHAT_HEIGHT = 70 # Just enough for input field
 _MARKDOWN_INLINE_RE = re.compile(r"\*\*[^*\n]+?\*\*|__[^_\n]+?__|`[^`\n]+`")
 
 
+def _format_code_span(match) -> str:
+    content = match.group(1)
+    if len(content) > 22:
+        content = re.sub(r"([\\/_.-])", r"\1<wbr>", content)
+    return (
+        '<code style="background-color: rgba(255, 255, 255, 0.08); padding: 1px 4px; '
+        'border-radius: 4px; word-wrap: break-word; overflow-wrap: anywhere;">'
+        f"{content}</code>"
+    )
+
+
 def format_bubble_text(text: str):
     """Render inline Markdown (**bold**, __bold__, `code`) cleanly as Qt rich text.
 
@@ -38,15 +50,11 @@ def format_bubble_text(text: str):
         return raw, Qt.PlainText
 
     escaped = html.escape(raw)
-    escaped = re.sub(
-        r"`([^`\n]+)`",
-        r'<code style="background-color: rgba(255, 255, 255, 0.08); padding: 1px 4px; border-radius: 4px;">\1</code>',
-        escaped,
-    )
+    escaped = re.sub(r"`([^`\n]+)`", _format_code_span, escaped)
     escaped = re.sub(r"\*\*([^*\n]+?)\*\*", r"<b>\1</b>", escaped)
     escaped = re.sub(r"__([^_\n]+?)__", r"<b>\1</b>", escaped)
     escaped = escaped.replace("\n", "<br>")
-    return escaped, Qt.RichText
+    return f"<div style='word-wrap: break-word; overflow-wrap: anywhere;'>{escaped}</div>", Qt.RichText
 
 class MessageBubble(QFrame):
     def __init__(self, text, is_user=False, is_system=False, is_proactive=False):
@@ -77,6 +85,7 @@ class MessageBubble(QFrame):
         # unlike QTextEdit.setHtml() which renders in HTML-default black.
         self.text_label = QLabel()
         self.text_label.setWordWrap(True)
+        self.text_label.setMaximumWidth(CHAT_WIDTH - 64)
         self.text_label.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
         self.set_text(self._text)
 
@@ -202,6 +211,7 @@ class ChatWindow(QWidget):
             }
         """)
         self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         
         self.messages_container = QWidget()
         self.messages_container.setStyleSheet("background: transparent;")
@@ -254,7 +264,7 @@ class ChatWindow(QWidget):
         if event.button() == Qt.LeftButton:
             # We only drag if clicking on the window itself, not on active children like QLineEdit
             child = self.childAt(event.position().toPoint())
-            if not child or child.objectName() == "container" or child == self:
+            if not child or child.objectName() in {"container", "temp_header", "temp_badge"} or child == self:
                 self.drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
                 event.accept()
 
@@ -400,8 +410,11 @@ class ChatWindow(QWidget):
 
         self.append_message(visual_text, is_user=True)
         self.record_interaction()
-        self.message_sent.emit(full_message)
+        self._emit_user_submission(full_message)
         self.user_typing.emit(False)
+
+    def _emit_user_submission(self, full_message: str):
+        self.message_sent.emit(full_message)
 
     def _on_user_text_edited(self, _text):
         self.user_typing.emit(True)
@@ -844,3 +857,140 @@ class ChatWindow(QWidget):
             except Exception as e:
                 # If invalid, show a system error bubble
                 self.append_message(f"Error: {str(e)}", is_system=True)
+
+
+def _shorten_temp_title(title: str) -> str:
+    clean = " ".join(str(title or "Note").strip().split())
+    if not clean:
+        return "Note"
+    return clean if len(clean) <= 28 else clean[:25].rstrip() + "..."
+
+
+class TempChatWindow(ChatWindow):
+    """Ephemeral, simultaneous pop-out chatbox for pinned lists, scans, and scoped Q&A."""
+
+    temp_message_sent = Signal(object, str)
+    temp_closed = Signal(object)
+
+    def __init__(
+        self,
+        brain=None,
+        *,
+        title: str = "Note",
+        initial_body: str = "",
+        tool_result=None,
+        window_id: str = "",
+    ):
+        self.is_temp_window = True
+        self.window_id = window_id or f"temp-{uuid.uuid4().hex[:8]}"
+        self.temp_context_title = _shorten_temp_title(title)
+        self.temp_context_body = str(initial_body or "")
+        self.temp_context_tool_result = tool_result
+        self._temp_turns = []
+
+        super().__init__(brain=brain)
+        self._history_loaded = True
+        self.setWindowTitle(f"Temp • {self.temp_context_title}")
+
+        # Visually distinguish temp boxes (cool teal/cyan accent vs Main purple/slate)
+        self.container.setStyleSheet("""
+            QWidget#container {
+                background-color: rgba(14, 24, 34, 242);
+                border-radius: 20px;
+                border: 1px solid rgba(34, 211, 238, 130);
+            }
+        """)
+        self.container_layout.setContentsMargins(15, 12, 15, 15)
+
+        # Compact draggable header bar with badge and close button
+        self.temp_header = QWidget(self.container)
+        self.temp_header.setObjectName("temp_header")
+        header_layout = QHBoxLayout(self.temp_header)
+        header_layout.setContentsMargins(2, 0, 2, 6)
+        header_layout.setSpacing(8)
+
+        self.temp_badge = QLabel(f"Temp • {self.temp_context_title}", self.temp_header)
+        self.temp_badge.setObjectName("temp_badge")
+        self.temp_badge.setStyleSheet("""
+            color: #67e8f9;
+            background-color: rgba(34, 211, 238, 28);
+            border: 1px solid rgba(34, 211, 238, 90);
+            border-radius: 8px;
+            padding: 2px 8px;
+            font-size: 11px;
+            font-weight: bold;
+        """)
+        header_layout.addWidget(self.temp_badge)
+        header_layout.addStretch()
+
+        self.temp_close_btn = QPushButton("✕", self.temp_header)
+        self.temp_close_btn.setObjectName("temp_close_btn")
+        self.temp_close_btn.setToolTip("Close temporary chatbox")
+        self.temp_close_btn.setFixedSize(24, 24)
+        self.temp_close_btn.setCursor(Qt.PointingHandCursor)
+        self.temp_close_btn.setStyleSheet("""
+            QPushButton#temp_close_btn {
+                color: #94a3b8;
+                background-color: rgba(255, 255, 255, 10);
+                border: 1px solid rgba(255, 255, 255, 20);
+                border-radius: 12px;
+                font-size: 12px;
+                font-weight: bold;
+            }
+            QPushButton#temp_close_btn:hover {
+                color: #ffffff;
+                background-color: rgba(239, 68, 68, 160);
+                border-color: rgba(239, 68, 68, 200);
+            }
+        """)
+        self.temp_close_btn.clicked.connect(self.close_temp_window)
+        header_layout.addWidget(self.temp_close_btn)
+
+        self.container_layout.insertWidget(0, self.temp_header)
+        self.close_requested.connect(self.close_temp_window)
+
+        if self.temp_context_body:
+            self.append_message(self.temp_context_body, is_user=False)
+
+    def _ensure_latest_exchange_loaded(self):
+        self._history_loaded = True
+
+    def _load_interaction_state(self) -> tuple[float | None, float | None]:
+        return None, None
+
+    def _save_interaction_state(self):
+        return
+
+    def _emit_user_submission(self, full_message: str):
+        self.temp_message_sent.emit(self, full_message)
+
+    def record_temp_turn(self, user_msg: str, reply_text: str):
+        self._temp_turns.append((str(user_msg or ""), str(reply_text or "")))
+        if len(self._temp_turns) > 4:
+            self._temp_turns = self._temp_turns[-4:]
+
+    def animate_to_height(self, h):
+        if hasattr(self, 'anim') and self.anim and self.anim.state() == QPropertyAnimation.State.Running:
+            self.anim.stop()
+        self.anim = QPropertyAnimation(self, b"geometry")
+        self.anim.setDuration(180)
+        self.anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        screen = self.screen().availableGeometry()
+        max_x = max(screen.x(), screen.x() + screen.width() - CHAT_WIDTH)
+        max_y = max(screen.y(), screen.y() + screen.height() - h)
+        x = max(screen.x(), min(self.x(), max_x))
+        y = max(screen.y(), min(self.y(), max_y))
+        self.anim.setEndValue(QRect(x, y, CHAT_WIDTH, h))
+        self.anim.finished.connect(self._adjust_scroll_position)
+        self.anim.start()
+
+    @Slot()
+    def close_temp_window(self):
+        if getattr(self, "_temp_closing", False):
+            return
+        self._temp_closing = True
+        self._idle_check_timer.stop()
+        self.hide()
+        self.temp_closed.emit(self)
+        self.deleteLater()

@@ -16,9 +16,10 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
 from PySide6.QtGui import QIcon, QAction, QPixmap, QPainter, QColor, QFont
 from PySide6.QtCore import QObject, Signal, Slot, Qt, QTimer, QRect, QThread
 
-from interfaces.qt_chat import ChatWindow
+from interfaces.qt_chat import ChatWindow, TempChatWindow, CHAT_WIDTH
 from interfaces.hotkeys import GlobalHotkey, HOTKEY_LABEL, configure_hotkey_logger
 from brain.brain import Brain
+from brain.ai.router import parse_popout_box_request
 from brain.presence.engine import PresenceEngine
 from brain.presence.event_bus import PresenceEvent
 from brain.presence.proactive_policy import EventType
@@ -76,6 +77,11 @@ class BrainBridge(QObject):
     proactive_signal = Signal(object, str)
     proactive_chat_signal = Signal(object, str)
     toast_activation_signal = Signal(dict)
+    popout_signal = Signal(dict)
+    temp_chunk_signal = Signal(str, str, int)
+    temp_reset_stream_signal = Signal(str, int)
+    temp_response_signal = Signal(str, str, int)
+    temp_status_signal = Signal(str, str, int)
 
     def __init__(self, chat):
         super().__init__()
@@ -93,6 +99,11 @@ class BrainBridge(QObject):
         self.proactive_signal.connect(self._on_proactive_message, Qt.QueuedConnection)
         self.proactive_chat_signal.connect(self._on_proactive_chat_message, Qt.QueuedConnection)
         self.toast_activation_signal.connect(self._on_toast_activation, Qt.QueuedConnection)
+        self.popout_signal.connect(self._on_popout_requested, Qt.QueuedConnection)
+        self.temp_chunk_signal.connect(self._on_temp_chunk, Qt.QueuedConnection)
+        self.temp_reset_stream_signal.connect(self._on_temp_reset_stream, Qt.QueuedConnection)
+        self.temp_response_signal.connect(self._on_temp_response, Qt.QueuedConnection)
+        self.temp_status_signal.connect(self._on_temp_status, Qt.QueuedConnection)
         # Explicit QueuedConnection: emitters are background threads
         self.response_signal.connect(self.chat.receive_response, Qt.QueuedConnection)
         if callable(getattr(self.chat, "receive_chunk", None)):
@@ -234,6 +245,36 @@ class BrainBridge(QObject):
         if controller:
             controller(payload)
 
+    @Slot(dict)
+    def _on_popout_requested(self, spec):
+        handler = getattr(self, "popout_handler", None)
+        if handler:
+            handler(spec)
+
+    @Slot(str, str, int)
+    def _on_temp_chunk(self, window_id, chunk, generation):
+        handler = getattr(self, "temp_chunk_handler", None)
+        if handler:
+            handler(window_id, chunk, generation)
+
+    @Slot(str, int)
+    def _on_temp_reset_stream(self, window_id, generation):
+        handler = getattr(self, "temp_reset_stream_handler", None)
+        if handler:
+            handler(window_id, generation)
+
+    @Slot(str, str, int)
+    def _on_temp_response(self, window_id, response, generation):
+        handler = getattr(self, "temp_response_handler", None)
+        if handler:
+            handler(window_id, response, generation)
+
+    @Slot(str, str, int)
+    def _on_temp_status(self, window_id, text, generation):
+        handler = getattr(self, "temp_status_handler", None)
+        if handler:
+            handler(window_id, text, generation)
+
 
 def _queue_chat_status_clear_if_current(bridge, chat, generation: int):
     """Clear the current request status through Qt instead of calling a QWidget from a worker."""
@@ -364,6 +405,7 @@ class EchoUIController(QObject):
         
         # UI Windows
         self.chat = ChatWindow(self.brain)
+        self.temp_windows = []
         self.self_state_window = SelfStateWindow()
         
         # Setup Bridge
@@ -372,6 +414,11 @@ class EchoUIController(QObject):
         self.bridge.self_state_signal.connect(self.self_state_window.update_state, Qt.QueuedConnection)
         self.bridge.toast_activation_handler = self._on_toast_activation
         self.bridge.proactive_chat_handler = self._on_proactive_chat_message
+        self.bridge.popout_handler = self.open_temp_chatbox
+        self.bridge.temp_chunk_handler = self._deliver_temp_chunk
+        self.bridge.temp_reset_stream_handler = self._deliver_temp_reset_stream
+        self.bridge.temp_response_handler = self._deliver_temp_response
+        self.bridge.temp_status_handler = self._deliver_temp_status
         
         # Connect Brain callbacks to Qt Signals
         self.brain.ai.on_status = self.bridge.publish_status
@@ -739,7 +786,8 @@ class EchoUIController(QObject):
         # the generation will have advanced and the stale response will
         # be silently dropped by ChatWindow.receive_response().
         request_started_at = self.chat._request_started_at.get(gen, time.perf_counter())
-        
+        is_popout, inner_query = parse_popout_box_request(message)
+
         def task():
             self.bridge.set_request_generation(gen)
             worker_started_at = time.perf_counter()
@@ -760,6 +808,16 @@ class EchoUIController(QObject):
                 self.bridge.reset_stream_signal.emit(gen)
 
             try:
+                if is_popout:
+                    spec = self._prepare_popout_spec(inner_query, message)
+                    self.bridge.popout_signal.emit(spec)
+                    self.chat._response_emitted_at[gen] = time.perf_counter()
+                    self.bridge.response_signal.emit(
+                        f"Opened in a new temporary chatbox: **{spec['title']}**",
+                        gen,
+                    )
+                    return
+
                 res = self.brain.think(message, on_chunk=on_chunk, on_reset=on_reset)
                 text = self._normalize_response_text(res)
                 self.chat._response_emitted_at[gen] = time.perf_counter()
@@ -784,6 +842,198 @@ class EchoUIController(QObject):
                 self.bridge.clear_request_generation()
                 
         scheduler.submit(Priority.HIGH, task)
+
+    @staticmethod
+    def _derive_temp_box_title(inner_query: str, body: str, tool_result=None) -> str:
+        import re
+        if isinstance(tool_result, dict):
+            op = str(tool_result.get("operation") or "")
+            structured = tool_result.get("structured_data")
+            if op == "inspect_storage_category" and isinstance(structured, dict) and structured.get("category"):
+                return str(structured["category"])
+            if op == "analyze_drive_storage" and isinstance(structured, dict) and structured.get("drive"):
+                return f"Drive {structured['drive']} Scan"
+        low = str(inner_query or "").lower()
+        if "user temp" in low:
+            return "User Temp"
+        if "windows temp" in low:
+            return "Windows Temp"
+        if "list" in low and ("again" in low or "that" in low or "the" in low):
+            return "Saved List"
+        m = re.search(r"\b([a-z])\s*(?::|drive)\b", low)
+        if m and ("drive" in low or "scan" in low or "analy" in low):
+            return f"Drive {m.group(1).upper()}: Scan"
+        cleaned = re.sub(r"^(?:show|open|explain|tell me about|display|repeat)\s+(?:me\s+)?", "", str(inner_query or "").strip(), flags=re.I)
+        words = [w for w in cleaned.split() if w.lower() not in {"this", "that", "it", "details", "about"}]
+        if words:
+            return " ".join(words[:4]).strip().title()
+        first_line = next((ln.strip("*# -") for ln in str(body or "").splitlines() if ln.strip()), "Echo Note")
+        return " ".join(first_line.split()[:4]) or "Echo Note"
+
+    def _prepare_popout_spec(self, inner_query: str, raw_message: str) -> dict:
+        import re
+        mem = getattr(self.brain, "memory", None)
+        conv = getattr(mem, "conversation", None) if mem else None
+        low_inner = " ".join(str(inner_query or "").lower().split())
+        generic_refs = {"", "this", "that", "it", "show this", "show that", "show it", "open", "open this", "open that", "show", "put this", "keep this"}
+
+        body = ""
+        tool_snapshot = None
+        if low_inner in generic_refs:
+            if conv:
+                latest = conv.latest_tool_result(list_result=None)
+                if isinstance(latest, dict):
+                    snap = latest.get("result") or {}
+                    structured = snap.get("structured_data")
+                    if isinstance(structured, dict) and structured.get("summary"):
+                        body = str(structured["summary"])
+                    elif snap.get("result"):
+                        body = str(snap["result"])
+                    tool_snapshot = snap
+                if not body:
+                    try:
+                        recent = conv.load() or []
+                        for item in reversed(recent):
+                            if isinstance(item, dict) and str(item.get("assistant") or "").strip():
+                                body = str(item["assistant"])
+                                break
+                    except Exception:
+                        pass
+            if not body:
+                body = "No previous output is available yet."
+        else:
+            res = self.brain.think(inner_query)
+            body = self._normalize_response_text(res)
+            if conv:
+                try:
+                    latest = conv.latest_tool_result(list_result=None)
+                    if isinstance(latest, dict):
+                        tool_snapshot = latest.get("result")
+                except Exception:
+                    pass
+
+        title = self._derive_temp_box_title(inner_query, body, tool_snapshot)
+        return {
+            "title": title,
+            "body": body,
+            "tool_result": tool_snapshot,
+            "prompt": inner_query or raw_message,
+        }
+
+    def open_temp_chatbox(self, spec: dict) -> TempChatWindow:
+        """Create and show an interactive TempChatWindow cascaded neatly on screen."""
+        if not isinstance(spec, dict):
+            spec = {}
+        temp_win = TempChatWindow(
+            brain=self.brain,
+            title=str(spec.get("title") or "Note"),
+            initial_body=str(spec.get("body") or ""),
+            tool_result=spec.get("tool_result"),
+        )
+        temp_win.temp_message_sent.connect(self.handle_temp_user_message)
+        temp_win.temp_closed.connect(self._on_temp_window_closed)
+
+        # Position cleanly without overlapping existing TempChatWindows or Main ChatWindow identically
+        idx = len(self.temp_windows)
+        screen_widget = self.chat if (self.chat and self.chat.screen()) else temp_win
+        screen = screen_widget.screen().availableGeometry()
+        temp_win.recalculate_geometry()
+        base_x = self.chat.x() + CHAT_WIDTH + 18 if self.chat else screen.x() + 40
+        if base_x + CHAT_WIDTH > screen.x() + screen.width():
+            base_x = screen.x() + 40
+        offset_step = (idx % 6) * 32
+        x = base_x + offset_step
+        y = (self.chat.y() if self.chat else screen.y() + 80) + offset_step
+        max_x = max(screen.x(), screen.x() + screen.width() - CHAT_WIDTH)
+        max_y = max(screen.y(), screen.y() + screen.height() - max(temp_win.height(), 240))
+        x = max(screen.x(), min(x, max_x))
+        y = max(screen.y(), min(y, max_y))
+        temp_win.move(x, y)
+
+        self.temp_windows.append(temp_win)
+        temp_win.show()
+        temp_win.raise_()
+        temp_win.activateWindow()
+        temp_win.input_field.setFocus()
+        return temp_win
+
+    def _find_temp_window(self, window_id: str):
+        for w in list(self.temp_windows):
+            if getattr(w, "window_id", None) == window_id:
+                return w
+        return None
+
+    @Slot(object)
+    def _on_temp_window_closed(self, temp_win):
+        try:
+            self.temp_windows.remove(temp_win)
+        except ValueError:
+            pass
+
+    def _deliver_temp_chunk(self, window_id: str, chunk: str, gen: int):
+        w = self._find_temp_window(window_id)
+        if w is not None and w._conversation_gen == gen:
+            w.receive_chunk(chunk, gen)
+
+    def _deliver_temp_reset_stream(self, window_id: str, gen: int):
+        w = self._find_temp_window(window_id)
+        if w is not None and w._conversation_gen == gen:
+            w.reset_stream(gen)
+
+    def _deliver_temp_response(self, window_id: str, response: str, gen: int):
+        w = self._find_temp_window(window_id)
+        if w is not None and w._conversation_gen == gen:
+            pending_prompt = getattr(w, "_pending_temp_prompt", "")
+            w.record_temp_turn(pending_prompt, response)
+            w.receive_response(response, gen)
+
+    def _deliver_temp_status(self, window_id: str, text: str, gen: int):
+        w = self._find_temp_window(window_id)
+        if w is not None and w._conversation_gen == gen:
+            w.set_status(text)
+
+    def handle_temp_user_message(self, temp_win, message: str):
+        """Route Q&A inside a TempChatWindow with pinned box context, leaving Main ChatWindow untouched."""
+        window_id = temp_win.window_id
+        gen = temp_win._conversation_gen
+        temp_win._pending_temp_prompt = message
+        title = temp_win.temp_context_title
+        body = temp_win.temp_context_body
+        turns_snapshot = list(getattr(temp_win, "_temp_turns", [])[-3:])
+
+        self.bridge.temp_status_signal.emit(window_id, "Thinking...", gen)
+
+        extra_parts = [f"=== TEMPORARY CHATBOX CONTEXT ({title}) ===\n{body[:2400]}"]
+        if turns_snapshot:
+            turn_lines = [f"User: {u[:180]}\nEcho: {a[:260]}" for u, a in turns_snapshot]
+            extra_parts.append("=== TEMPORARY BOX RECENT Q&A ===\n" + "\n".join(turn_lines))
+        extra_context = "\n\n".join(extra_parts)
+
+        def temp_task():
+            def on_chunk(chunk: str):
+                if chunk and temp_win._conversation_gen == gen:
+                    self.bridge.temp_chunk_signal.emit(window_id, chunk, gen)
+
+            def on_reset():
+                if temp_win._conversation_gen == gen:
+                    self.bridge.temp_reset_stream_signal.emit(window_id, gen)
+
+            try:
+                res = self.brain.think(
+                    message,
+                    on_chunk=on_chunk,
+                    on_reset=on_reset,
+                    extra_context=extra_context,
+                    ephemeral=True,
+                )
+                text = self._normalize_response_text(res)
+                self.bridge.temp_response_signal.emit(window_id, text, gen)
+            except Exception as exc:
+                self.bridge.temp_response_signal.emit(window_id, f"Error: {str(exc)}", gen)
+            finally:
+                self.bridge.temp_status_signal.emit(window_id, "", gen)
+
+        scheduler.submit(Priority.HIGH, temp_task)
 
 
 
@@ -926,6 +1176,11 @@ class EchoUIController(QObject):
         self._shutdown_started = True
         print("[Echo startup] Shutdown started", flush=True)
         status_manager.set_stopping()
+        try:
+            for w in list(getattr(self, "temp_windows", [])):
+                w.close_temp_window()
+        except Exception:
+            pass
         try:
             if hasattr(self, "brain") and self.brain:
                 self.brain.shutdown()

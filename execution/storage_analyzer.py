@@ -443,3 +443,328 @@ def analyze_drive_storage(
         "timed_out": any_timed_out,
         "summary": "\n".join(lines),
     }
+
+
+def _resolve_category_spec(
+    category: str,
+    drive: str,
+    *,
+    home_dir: str,
+    sys_drive: str,
+    user_temp: str,
+    local_appdata: str,
+) -> Dict:
+    """Map a storage category name or alias to its read-only path and explanation."""
+    raw = " ".join(str(category or "").strip().split())
+    low = raw.lower()
+    letter = _normalize_drive_letter(drive)
+
+    if any(tok in low for tok in ("windows temp", "windows\\temp", "windows_temp")):
+        return {
+            "label": "Windows Temp",
+            "path": os.path.join(f"{sys_drive}:\\", "Windows", "Temp"),
+            "kind": "directory",
+            "allow_windows_temp": True,
+            "explanation": (
+                "Windows Temp (`C:\\Windows\\Temp`) holds temporary files created by Windows services, "
+                "updaters, and system installers."
+            ),
+            "safety": (
+                "Generally safe to delete old files with Administrator access; skip any files currently locked in use."
+            ),
+        }
+
+    if any(tok in low for tok in ("user temp", "%temp%", "user_temp")) or low in {"temp", "temp files", "temp folder"}:
+        return {
+            "label": "User Temp",
+            "path": user_temp,
+            "kind": "directory",
+            "allow_windows_temp": False,
+            "explanation": (
+                "User Temp (`%TEMP%`) holds temporary scratch files, extracted installers, and app caches "
+                "created by programs running under your Windows account."
+            ),
+            "safety": (
+                "Safe to clear old files when apps/installers using them are closed (skip any files currently locked in use)."
+            ),
+        }
+
+    if "crash" in low or "dump" in low:
+        return {
+            "label": "Crash Dumps",
+            "path": os.path.join(local_appdata, "CrashDumps"),
+            "kind": "directory",
+            "allow_windows_temp": False,
+            "explanation": (
+                "Crash Dumps stores memory dump files written after Windows applications crash, useful only for debugging."
+            ),
+            "safety": "Safe to delete unless you are actively debugging a recent app crash.",
+        }
+
+    if "pip" in low:
+        return {
+            "label": "pip Cache",
+            "path": os.path.join(local_appdata, "pip", "Cache"),
+            "kind": "directory",
+            "allow_windows_temp": False,
+            "explanation": (
+                "pip Cache stores downloaded Python wheel/source archives so `pip install` can reuse packages locally."
+            ),
+            "safety": "Safe to clear (packages will simply re-download later if needed).",
+        }
+
+    if "npm" in low:
+        return {
+            "label": "npm Cache",
+            "path": os.path.join(local_appdata, "npm-cache"),
+            "kind": "directory",
+            "allow_windows_temp": False,
+            "explanation": (
+                "npm Cache stores downloaded Node.js/npm package archives and HTTP registry metadata."
+            ),
+            "safety": "Safe to clear if you don't need offline npm package reuse (`npm cache clean --force`).",
+        }
+
+    if re.search(r"\buv\b", low) or "uv cache" in low:
+        return {
+            "label": "uv Cache",
+            "path": os.path.join(local_appdata, "uv", "cache"),
+            "kind": "directory",
+            "allow_windows_temp": False,
+            "explanation": (
+                "uv Cache holds cached Python packages and wheels downloaded by the `uv` package manager."
+            ),
+            "safety": "Safe to clear anytime (packages re-download if reinstalled).",
+        }
+
+    if "recycle" in low or "trash" in low:
+        return {
+            "label": "Recycle Bin",
+            "path": f"{letter}:\\$Recycle.Bin",
+            "kind": "recycle_bin",
+            "allow_windows_temp": False,
+            "explanation": (
+                f"Recycle Bin on {letter}: holds recently deleted files waiting for restore or permanent removal."
+            ),
+            "safety": "Safe to empty only after verifying nothing deleted by mistake needs to be recovered.",
+        }
+
+    if "installer" in low or "large download" in low:
+        return {
+            "label": "Large Downloads Installers/Archives",
+            "path": os.path.join(home_dir, "Downloads"),
+            "kind": "large_downloads",
+            "allow_windows_temp": False,
+            "explanation": (
+                "Large Downloads Installers/Archives lists old setup `.exe`/`.msi`/`.iso`/`.zip` files "
+                "(>= 50 MB) sitting in your Downloads folder."
+            ),
+            "safety": "Safe to delete installers you already finished installing or no longer need.",
+        }
+
+    for folder_name in _SAFE_USER_FOLDERS:
+        if folder_name.lower() in low:
+            return {
+                "label": folder_name,
+                "path": os.path.join(home_dir, folder_name),
+                "kind": "directory",
+                "allow_windows_temp": False,
+                "explanation": f"Your personal `{folder_name}` folder (`~\\{folder_name}`).",
+                "safety": "Review items manually — only delete files you personally no longer need.",
+            }
+
+    candidate = os.path.join(f"{letter}:\\", raw.strip("\\/")) if raw else ""
+    if candidate and os.path.isdir(candidate) and not _is_protected_recommendation_path(candidate):
+        return {
+            "label": raw,
+            "path": candidate,
+            "kind": "directory",
+            "allow_windows_temp": False,
+            "explanation": f"User folder `{raw}` on drive {letter}:.",
+            "safety": "Review items carefully before deleting anything inside this folder.",
+        }
+
+    return {
+        "label": raw or "User Temp",
+        "path": user_temp,
+        "kind": "directory",
+        "allow_windows_temp": False,
+        "explanation": "Local temporary/storage folder checked read-only.",
+        "safety": "Review items before deleting; nothing was removed automatically.",
+    }
+
+
+def _inspect_directory_contents(
+    root: str,
+    *,
+    deadline: float,
+    max_entries: int = 6000,
+    allow_windows_temp: bool = False,
+) -> Tuple[int, int, int, List[Dict], bool, int]:
+    """Bounded read-only breakdown returning (bytes, files, subfolders, top_items, timed_out, inaccessible)."""
+    total_bytes = 0
+    file_count = 0
+    subfolder_count = 0
+    inaccessible = 0
+    timed_out = False
+    top_items: List[Dict] = []
+    stack = [root]
+    visited = 0
+
+    while stack:
+        if time.monotonic() >= deadline or visited >= max_entries:
+            timed_out = True
+            break
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    visited += 1
+                    if time.monotonic() >= deadline or visited >= max_entries:
+                        timed_out = True
+                        break
+                    if _is_reparse_or_symlink(entry):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if _is_protected_recommendation_path(entry.path, allow_windows_temp=allow_windows_temp):
+                                continue
+                            subfolder_count += 1
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            size = int(entry.stat(follow_symlinks=False).st_size)
+                            total_bytes += size
+                            file_count += 1
+                            top_items.append({"name": entry.name, "path": entry.path, "size_bytes": size})
+                            if len(top_items) > 40:
+                                top_items.sort(key=lambda item: item["size_bytes"], reverse=True)
+                                top_items = top_items[:10]
+                    except (OSError, PermissionError):
+                        inaccessible += 1
+        except (OSError, PermissionError):
+            inaccessible += 1
+
+    top_items.sort(key=lambda item: item["size_bytes"], reverse=True)
+    return total_bytes, file_count, subfolder_count, top_items[:5], timed_out, inaccessible
+
+
+def inspect_storage_category(
+    category: str,
+    drive: str = "C",
+    *,
+    home_dir: Optional[str] = None,
+    system_drive: Optional[str] = None,
+    temp_dir: Optional[str] = None,
+    local_appdata_dir: Optional[str] = None,
+    time_budget_seconds: float = 2.0,
+) -> Dict:
+    """Read-only, bounded drill-down into a specific storage/junk category from a drive scan."""
+    started = time.monotonic()
+    letter = _normalize_drive_letter(drive)
+    home = os.path.abspath(home_dir) if home_dir else os.path.expanduser("~")
+    sys_drive = _normalize_drive_letter(system_drive or os.environ.get("SystemDrive", "C"))
+    user_temp = temp_dir or os.environ.get("TEMP") or os.environ.get("TMP") or os.path.join(home, "AppData", "Local", "Temp")
+    local_appdata = local_appdata_dir or os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+
+    spec = _resolve_category_spec(
+        category,
+        letter,
+        home_dir=home,
+        sys_drive=sys_drive,
+        user_temp=user_temp,
+        local_appdata=local_appdata,
+    )
+    target_path = spec["path"]
+    deadline = started + max(0.3, float(time_budget_seconds))
+
+    total_bytes = 0
+    file_count = 0
+    subfolder_count = 0
+    top_items: List[Dict] = []
+    timed_out = False
+    inaccessible = 0
+    exists = True
+
+    if spec["kind"] == "recycle_bin":
+        total_bytes = _query_recycle_bin_bytes(f"{letter}:\\")
+        exists = os.path.exists(target_path) or total_bytes > 0
+    elif spec["kind"] == "large_downloads":
+        exists = os.path.isdir(target_path)
+        if exists:
+            try:
+                with os.scandir(target_path) as it:
+                    for entry in it:
+                        if time.monotonic() >= deadline:
+                            timed_out = True
+                            break
+                        if _is_reparse_or_symlink(entry):
+                            continue
+                        try:
+                            if entry.is_file(follow_symlinks=False):
+                                ext = os.path.splitext(entry.name)[1].lower()
+                                size = int(entry.stat(follow_symlinks=False).st_size)
+                                if ext in _DOWNLOAD_INSTALLER_EXTS and size >= _LARGE_DOWNLOAD_BYTES:
+                                    total_bytes += size
+                                    file_count += 1
+                                    top_items.append({"name": entry.name, "path": entry.path, "size_bytes": size})
+                        except (OSError, PermissionError):
+                            inaccessible += 1
+            except (OSError, PermissionError):
+                inaccessible += 1
+            top_items.sort(key=lambda item: item["size_bytes"], reverse=True)
+            top_items = top_items[:5]
+    else:
+        exists = os.path.isdir(target_path)
+        if exists:
+            (
+                total_bytes,
+                file_count,
+                subfolder_count,
+                top_items,
+                timed_out,
+                inaccessible,
+            ) = _inspect_directory_contents(
+                target_path,
+                deadline=deadline,
+                allow_windows_temp=bool(spec.get("allow_windows_temp")),
+            )
+
+    elapsed = round(time.monotonic() - started, 3)
+    lines = [
+        f"**{spec['label']} ({_format_size(total_bytes)})**",
+        f"Path: `{target_path}`",
+        spec["explanation"],
+        f"**Safe to delete?** {spec['safety']}",
+    ]
+    if spec["kind"] != "recycle_bin":
+        lines.append(f"Contents inspected: {file_count} file(s) across {subfolder_count} subfolder(s).")
+    if top_items:
+        lines.append("Largest items:")
+        for item in top_items[:5]:
+            lines.append(f"- `{item['name']}` — {_format_size(item['size_bytes'])}")
+    elif exists and spec["kind"] != "recycle_bin":
+        lines.append("No files were found inside this folder.")
+    elif not exists:
+        lines.append("This folder does not currently exist or is empty.")
+    if inaccessible:
+        lines.append(f"({inaccessible} locked or protected entries were skipped.)")
+    lines.append("Read-only check — nothing was modified or deleted.")
+
+    return {
+        "success": True,
+        "operation": "inspect_storage_category",
+        "drive": f"{letter}:",
+        "category": spec["label"],
+        "path": target_path,
+        "exists": bool(exists),
+        "total_bytes": int(total_bytes),
+        "file_count": int(file_count),
+        "subfolder_count": int(subfolder_count),
+        "explanation": spec["explanation"],
+        "safety_advice": spec["safety"],
+        "top_items": top_items,
+        "inaccessible_entries": int(inaccessible),
+        "elapsed_seconds": elapsed,
+        "truncated": bool(timed_out),
+        "summary": "\n".join(lines),
+    }

@@ -282,7 +282,7 @@ class CapabilityRegistry:
             name="Windows Local Inspection",
             category=CapabilityCategory.SYSTEM,
             description="Inspect and control local drive storage, files, processes, network adapters, Bluetooth, audio volume, brightness, Wi-Fi, and Echo's own resource usage without internet access.",
-            tools=["get_drive_info", "analyze_drive_storage", "get_storage_overview", "find_largest_files", "search_files_by_extension",
+            tools=["get_drive_info", "analyze_drive_storage", "inspect_storage_category", "get_storage_overview", "find_largest_files", "search_files_by_extension",
                    "get_top_memory_processes", "get_wifi_info", "get_bluetooth_status", "get_audio_status",
                    "get_brightness_status", "set_brightness", "set_volume", "set_mute",
                    "set_bluetooth_state", "set_wifi_state", "get_echo_self_status",
