@@ -144,22 +144,32 @@ def test_casual_confirmation_cancellations_clear_pending_without_llm():
 
 def test_native_pro_temp_ui_casual_boxes_unified_hotkey_and_leader_controls():
     assert parse_casual_box_request("create a new box") == 1
+    assert parse_casual_box_request("create box") == 1
+    assert parse_casual_box_request("create 3 box") == 3
+    assert parse_casual_box_request("open 2 box") == 2
     assert parse_casual_box_request("open 2 new boxes") == 2
     assert parse_casual_box_request("make a temp box") == 1
     assert parse_casual_box_request("open a new tab") == 1
-    assert parse_casual_box_request("open a new tab in chrome") == 0
+    assert parse_casual_box_request("open a new chrome tab") == 0
+    assert parse_casual_box_request("create folder downloads") == 0
 
     assert parse_temp_box_leader_command("list open boxes") == {"action": "list"}
-    assert parse_temp_box_leader_command("close all tabs") == {"action": "close_all"}
+    assert parse_temp_box_leader_command("close all box") == {"action": "close_all"}
+    assert parse_temp_box_leader_command("close all boxes") == {"action": "close_all"}
+    assert parse_temp_box_leader_command("close box") == {"action": "close_one", "selector": "last"}
     assert parse_temp_box_leader_command("close box 2") == {"action": "close_one", "box_number": 2}
     assert parse_temp_box_leader_command("close the user temp box") == {"action": "close_one", "query": "user temp"}
+    assert parse_temp_box_leader_command("close all chrome tabs") is None
+    assert parse_temp_box_leader_command("close chrome tab") is None
 
     mem = Memory()
     main_win = ChatWindow(brain=MagicMock(memory=mem))
     ctrl = EchoUIController.__new__(EchoUIController)
     ctrl.chat = main_win
     ctrl.chat_state = ChatState.HIDDEN
-    ctrl.brain = MagicMock(memory=mem)
+    ctrl.brain = _make_brain_local(mem)
+    ctrl.brain.think = MagicMock(side_effect=AssertionError("Brain.think must NOT be called for box controls!"))
+    ctrl.brain.orchestrator = MagicMock()
     ctrl.temp_windows = []
     ctrl._next_box_number = 1
     ctrl.presence = MagicMock()
@@ -167,7 +177,7 @@ def test_native_pro_temp_ui_casual_boxes_unified_hotkey_and_leader_controls():
     ctrl._typing = False
     ctrl.bridge = MagicMock()
 
-    # Casual creation spawns numbered native pro windows (zero cyan border, flat close, hairline divider)
+    # Secondary windows: minimal developer surface, zero TEMP/Box badges, flat X button, distinct from Main Echo
     w1 = ctrl.open_temp_chatbox({"title": "User Temp", "body": "Details"})
     spawned_blank = ctrl.create_blank_temp_boxes(2)
     assert len(ctrl.temp_windows) == 3
@@ -175,19 +185,24 @@ def test_native_pro_temp_ui_casual_boxes_unified_hotkey_and_leader_controls():
 
     css = w1.container.styleSheet()
     assert "34, 211, 238" not in css
-    assert "rgba(20, 20, 24, 246)" in css
-    assert "rgba(255, 255, 255, 0.11)" in css
-    assert "border-radius: 12px" in css
-    assert w1.temp_header.height() == 36
-    assert "rgba(255, 255, 255, 0.07)" in w1.temp_header.styleSheet()
-    assert w1.temp_badge.text() == "Box 1 • User Temp"
-    assert w1.temp_kind_label.text() == "TEMP"
-    assert w2.temp_badge.text() == "Box 2"
-    assert w3.temp_badge.text() == "Box 3"
+    assert "rgba(25, 25, 31, 242)" in css
+    assert "rgba(255, 255, 255, 0.08)" in css
+    assert "rgba(139, 92, 246, 0.30)" in main_win.container.styleSheet()
+    assert "rgba(15, 15, 20, 248)" in main_win.container.styleSheet()
+    assert not hasattr(w1, "temp_badge")
+    assert not hasattr(w1, "temp_kind_label")
+    assert not hasattr(w1, "temp_dot")
+    assert w1.temp_header.height() == 28
+    assert "border: none" in w1.temp_header.styleSheet()
+    assert w1.temp_close_btn.text() == "✕"
+    # Verify NO QLabel inside TempChatWindow header renders visible "TEMP" or "Box 1"
+    from PySide6.QtWidgets import QLabel
+    header_labels = [lbl.text() for lbl in w1.temp_header.findChildren(QLabel)]
+    assert header_labels == []
 
-    # Viewport top padding keeps user bubble unclipped below divider
+    # Viewport top padding keeps user bubble unclipped below top strip
     w2.append_message("hello", is_user=True)
-    assert w2.messages_layout.contentsMargins().top() >= 12
+    assert w2.messages_layout.contentsMargins().top() >= 8
 
     # Unified Ctrl+Shift+Space toggle hides Main + all Temp boxes together, then restores them!
     ctrl.request_chat_show()
@@ -198,7 +213,7 @@ def test_native_pro_temp_ui_casual_boxes_unified_hotkey_and_leader_controls():
     ctrl.request_chat_toggle()  # restore all
     assert ctrl.chat.isVisible() and w1.isVisible() and w2.isVisible() and w3.isVisible()
 
-    # Clicking X on Box 2 permanently removes ONLY Box 2; hotkey only restores remaining boxes
+    # Clicking X on w2 permanently removes ONLY w2; hotkey only restores remaining boxes
     w2.close_temp_window()
     assert w2 not in ctrl.temp_windows
     assert len(ctrl.temp_windows) == 2
@@ -206,25 +221,37 @@ def test_native_pro_temp_ui_casual_boxes_unified_hotkey_and_leader_controls():
     ctrl.request_chat_toggle()  # restore remaining
     assert w1.isVisible() and w3.isVisible() and not w2.isVisible()
 
-    # Main Echo leader commands: list, close by name, close all
-    list_reply = ctrl.execute_temp_leader_command(parse_temp_box_leader_command("list open boxes"))
-    assert "Box 1 • User Temp" in list_reply
-    assert "Box 3" in list_reply
+    # Main Echo leader commands via handle_user_message (0 Brain/Orchestrator calls)
+    ctrl.handle_user_message("list open boxes")
+    list_reply = ctrl.bridge.response_signal.emit.call_args[0][0]
+    assert "User Temp" in list_reply
+    assert "Blank box" in list_reply
 
-    close_named = ctrl.execute_temp_leader_command(parse_temp_box_leader_command("close the user temp box"))
-    assert "Box 1 • User Temp" in close_named
+    ctrl.handle_user_message("close the user temp box")
     assert len(ctrl.temp_windows) == 1
 
-    close_all = ctrl.execute_temp_leader_command(parse_temp_box_leader_command("close all tabs"))
-    assert "Closed 1 temporary chatbox" in close_all
+    # "close all box" (singular!) closes remaining Echo box safely and never touches Brain/Chrome
+    ctrl.handle_user_message("close all box")
     assert len(ctrl.temp_windows) == 0
+    assert ctrl.bridge.response_signal.emit.call_args[0][0] == "Closed 1 box."
 
+    # Closing when 0 boxes open still stays inside EchoUIController and reports cleanly
+    ctrl.handle_user_message("close all box")
+    assert ctrl.bridge.response_signal.emit.call_args[0][0] == "No extra boxes are open."
+    ctrl.handle_user_message("close box")
+    assert ctrl.bridge.response_signal.emit.call_args[0][0] == "No extra boxes are open."
+
+    ctrl.brain.think.assert_not_called()
+    ctrl.brain.orchestrator.execute.assert_not_called()
     main_win.close()
 
 
 def test_flexible_casual_box_typos_and_direct_ui_dispatch():
     assert parse_casual_box_request("open new 3 box") == 3
     assert parse_casual_box_request("open 3 new boxes") == 3
+    assert parse_casual_box_request("create box") == 1
+    assert parse_casual_box_request("create 3 box") == 3
+    assert parse_casual_box_request("open 2 box") == 2
     assert parse_casual_box_request("open one new echo chatboox") == 1
     assert parse_casual_box_request("create 2 temp box") == 2
     assert parse_casual_box_request("give me 2 boxes") == 2
@@ -237,27 +264,40 @@ def test_flexible_casual_box_typos_and_direct_ui_dispatch():
     ctrl.chat = main_win
     ctrl.chat_state = ChatState.VISIBLE
     ctrl.brain = _make_brain_local(mem)
+    ctrl.brain.think = MagicMock(side_effect=AssertionError("Brain.think must NOT be called for box creation!"))
     ctrl.brain.orchestrator = MagicMock()
     ctrl.temp_windows = []
     ctrl._next_box_number = 1
     ctrl.bridge = MagicMock()
     ctrl.bridge.response_signal = MagicMock()
 
-    # Dispatch "open new 3 box" directly in controller without touching Brain/AgentOrchestrator
-    ctrl.handle_user_message("open new 3 box")
-    assert len(ctrl.temp_windows) == 3
-    assert [w.box_number for w in ctrl.temp_windows] == [1, 2, 3]
-    ctrl.brain.orchestrator.execute.assert_not_called()
-    ctrl.bridge.response_signal.emit.assert_called()
+    # Dispatch "create box" -> synchronously creates 1 visible TempChatWindow
+    ctrl.handle_user_message("create box")
+    assert len(ctrl.temp_windows) == 1
+    assert ctrl.temp_windows[0].isVisible()
 
-    # Dispatch "open one new echo chatboox" directly too
-    ctrl.handle_user_message("open one new echo chatboox")
+    # Dispatch "create 3 box" -> synchronously creates & shows 3 visible TempChatWindows
+    ctrl.handle_user_message("create 3 box")
     assert len(ctrl.temp_windows) == 4
-    assert ctrl.temp_windows[-1].box_number == 4
+    assert all(w.isVisible() for w in ctrl.temp_windows)
+
+    # Dispatch "open 2 box" and "open new 3 box"
+    ctrl.handle_user_message("open 2 box")
+    assert len(ctrl.temp_windows) == 6
+    ctrl.handle_user_message("open new 3 box")
+    assert len(ctrl.temp_windows) == 9
+    ctrl.handle_user_message("open one new echo chatboox")
+    assert len(ctrl.temp_windows) == 10
+
+    ctrl.brain.think.assert_not_called()
     ctrl.brain.orchestrator.execute.assert_not_called()
 
-    for w in list(ctrl.temp_windows):
-        w.close_temp_window()
+    # Dispatch "close all boxes" -> permanently closes all 10 synchronously without touching Brain/Chrome
+    ctrl.handle_user_message("close all boxes")
+    assert len(ctrl.temp_windows) == 0
+    assert ctrl.bridge.response_signal.emit.call_args[0][0] == "Closed 10 boxes."
+    ctrl.brain.think.assert_not_called()
+    ctrl.brain.orchestrator.execute.assert_not_called()
     main_win.close()
 
 

@@ -167,18 +167,18 @@ class ChatWindow(QWidget):
         self.main_layout = QVBoxLayout(self)
         self.main_layout.setContentsMargins(0, 0, 0, 0)
         
-        # The rounded container
+        # Deeper obsidian signature container for Primary Main Echo window
         self.container = QWidget()
         self.container.setStyleSheet("""
             QWidget#container {
-                background-color: rgba(20, 18, 28, 240);
-                border-radius: 20px;
-                border: 1px solid rgba(255, 255, 255, 30);
+                background-color: rgba(15, 15, 20, 248);
+                border-radius: 16px;
+                border: 1px solid rgba(139, 92, 246, 0.30);
             }
         """)
         self.container.setObjectName("container")
         self.container_layout = QVBoxLayout(self.container)
-        self.container_layout.setContentsMargins(15, 20, 15, 15)
+        self.container_layout.setContentsMargins(15, 18, 15, 15)
         
         # Scroll area for messages
         self.scroll_area = QScrollArea()
@@ -216,7 +216,7 @@ class ChatWindow(QWidget):
         self.messages_container = QWidget()
         self.messages_container.setStyleSheet("background: transparent;")
         self.messages_layout = QVBoxLayout(self.messages_container)
-        self.messages_layout.setContentsMargins(0, 12, 0, 8)
+        self.messages_layout.setContentsMargins(0, 8, 0, 8)
         self.messages_layout.setAlignment(Qt.AlignTop)
         self.messages_layout.setSpacing(10)
         
@@ -265,7 +265,7 @@ class ChatWindow(QWidget):
         if event.button() == Qt.LeftButton:
             # We only drag if clicking on the window itself, not on active children like QLineEdit
             child = self.childAt(event.position().toPoint())
-            if not child or child.objectName() in {"container", "temp_header", "temp_badge", "temp_kind_label", "temp_dot"} or child == self:
+            if not child or child.objectName() in {"container", "temp_header"} or child == self:
                 self.drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
                 event.accept()
 
@@ -655,7 +655,7 @@ class ChatWindow(QWidget):
         status_h = (self.status_label.sizeHint().height() + 6) if self.status_label.isVisible() else 0
         header_h = 0
         if hasattr(self, "temp_header") and self.temp_header is not None and not self.temp_header.isHidden():
-            header_h = max(36, self.temp_header.sizeHint().height()) + 12
+            header_h = max(28, self.temp_header.sizeHint().height()) + 6
         target_h = content_h + composer_h + status_h + header_h + 38
         return max(MIN_CHAT_HEIGHT, min(target_h, MAX_CHAT_HEIGHT))
 
@@ -887,7 +887,7 @@ def _shorten_temp_title(title: str) -> str:
 
 
 class TempChatWindow(ChatWindow):
-    """Native, distraction-free temporary chatbox for parallel chats, scans, and notes."""
+    """Minimal, native developer secondary chatbox with zero badge clutter."""
 
     temp_message_sent = Signal(object, str)
     temp_closed = Signal(object)
@@ -912,76 +912,42 @@ class TempChatWindow(ChatWindow):
 
         super().__init__(brain=brain)
         self._history_loaded = True
-        display_title = f"Box {self.box_number} • {self.temp_context_title}" if self.temp_context_title else f"Box {self.box_number}"
-        self.setWindowTitle(f"{display_title} — TEMP")
+        self.setWindowTitle(self.temp_context_title or "Echo")
 
-        # Restrained Windows 11 / pro dark surface with subtle 1px hairline border
+        # Clean matte dark slate-charcoal surface with subtle 1px neutral hairline border
         self.container.setStyleSheet("""
             QWidget#container {
-                background-color: rgba(20, 20, 24, 246);
-                border-radius: 12px;
-                border: 1px solid rgba(255, 255, 255, 0.11);
+                background-color: rgba(25, 25, 31, 242);
+                border-radius: 16px;
+                border: 1px solid rgba(255, 255, 255, 0.08);
             }
         """)
-        self.container_layout.setContentsMargins(14, 0, 14, 14)
-        self.container_layout.setSpacing(0)
+        self.container_layout.setContentsMargins(15, 6, 15, 15)
+        self.container_layout.setSpacing(4)
 
-        # Slim 36px integrated draggable titlebar with bottom hairline divider
+        # Ultra-slim seamless 28px draggable strip with ONLY a quiet flat top-right X button
         self.temp_header = QWidget(self.container)
         self.temp_header.setObjectName("temp_header")
-        self.temp_header.setFixedHeight(36)
+        self.temp_header.setFixedHeight(28)
         self.temp_header.setStyleSheet("""
             QWidget#temp_header {
                 background: transparent;
-                border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+                border: none;
             }
         """)
         header_layout = QHBoxLayout(self.temp_header)
-        header_layout.setContentsMargins(2, 0, 0, 0)
-        header_layout.setSpacing(8)
-
-        self.temp_dot = QLabel(self.temp_header)
-        self.temp_dot.setObjectName("temp_dot")
-        self.temp_dot.setFixedSize(6, 6)
-        self.temp_dot.setStyleSheet("""
-            background-color: #818cf8;
-            border-radius: 3px;
-            border: none;
-        """)
-        header_layout.addWidget(self.temp_dot)
-
-        self.temp_badge = QLabel(display_title, self.temp_header)
-        self.temp_badge.setObjectName("temp_badge")
-        self.temp_badge.setStyleSheet("""
-            color: #E4E4EA;
-            background: transparent;
-            border: none;
-            font-size: 12px;
-            font-weight: 500;
-        """)
-        header_layout.addWidget(self.temp_badge)
-
-        self.temp_kind_label = QLabel("TEMP", self.temp_header)
-        self.temp_kind_label.setObjectName("temp_kind_label")
-        self.temp_kind_label.setStyleSheet("""
-            color: #7A7A88;
-            background: transparent;
-            border: none;
-            font-size: 10px;
-            font-weight: 600;
-            letter-spacing: 0.6px;
-        """)
-        header_layout.addWidget(self.temp_kind_label)
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setSpacing(0)
         header_layout.addStretch()
 
         self.temp_close_btn = QPushButton("✕", self.temp_header)
         self.temp_close_btn.setObjectName("temp_close_btn")
-        self.temp_close_btn.setToolTip("Close temporary chatbox")
-        self.temp_close_btn.setFixedSize(28, 28)
+        self.temp_close_btn.setToolTip("Close box")
+        self.temp_close_btn.setFixedSize(24, 24)
         self.temp_close_btn.setCursor(Qt.PointingHandCursor)
         self.temp_close_btn.setStyleSheet("""
             QPushButton#temp_close_btn {
-                color: #9A9AA8;
+                color: #787886;
                 background: transparent;
                 border: none;
                 border-radius: 6px;
@@ -989,8 +955,8 @@ class TempChatWindow(ChatWindow):
                 font-weight: normal;
             }
             QPushButton#temp_close_btn:hover {
-                color: #FCA5A5;
-                background-color: rgba(239, 68, 68, 0.22);
+                color: #F4F4F6;
+                background-color: rgba(255, 255, 255, 0.09);
             }
         """)
         self.temp_close_btn.clicked.connect(self.close_temp_window)

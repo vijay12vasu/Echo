@@ -179,12 +179,13 @@ def test_temp_chat_window_isolation_cascade_and_scoped_qa(tmp_path):
     temp1 = TempChatWindow(brain=MagicMock(memory=mem), title="Drive C: Scan", initial_body="User Temp: 20 MB")
     temp2 = TempChatWindow(brain=MagicMock(memory=mem), title="User Temp", initial_body="Temp details")
 
-    # Distinct visual appearance + header controls
+    # Distinct minimal visual appearance + flat close control (zero TEMP / Box badges)
     assert temp1.window_id != temp2.window_id
-    assert temp1.temp_badge.text() == "Box 1 • Drive C: Scan"
-    assert temp1.temp_kind_label.text() == "TEMP"
+    assert not hasattr(temp1, "temp_badge")
+    assert not hasattr(temp1, "temp_kind_label")
     assert temp1.temp_close_btn.text() == "✕"
-    assert "rgba(255, 255, 255, 0.11)" in temp1.container.styleSheet()
+    assert "rgba(255, 255, 255, 0.08)" in temp1.container.styleSheet()
+    assert "rgba(139, 92, 246, 0.30)" in main_win.container.styleSheet()
 
     # Temp window never loads Main ConversationMemory[-1] or writes ui_state.json
     temp1._ensure_latest_exchange_loaded()
