@@ -412,49 +412,59 @@ def parse_casual_box_request(prompt: str) -> int:
 
 
 def parse_temp_box_leader_command(prompt: str) -> Optional[dict]:
-    """Parse Main Echo leader commands for listing or closing TempChatWindows."""
+    """Parse Main Echo leader commands for listing or closing TempChatWindows safely (Chrome-safe)."""
     raw = " ".join(str(prompt or "").lower().strip().rstrip(".!?").split())
     if not raw:
         return None
-    if "chrome" in raw or "browser" in raw:
+    if any(b in raw for b in ("chrome", "edge", "firefox", "browser")):
         return None
 
-    noun_pat = r"(?:chat\s*box(?:es)?|chatboox(?:es)?|box(?:es)?|boox(?:es)?|tabs?)"
+    box_noun_pat = r"(?:chat\s*box(?:es)?|chatboox(?:es)?|box(?:es)?|boox(?:es)?|boxx(?:es)?)"
+    tab_noun_pat = r"(?:tabs?)"
+
     if re.fullmatch(
-        rf"(?:list|show|what(?:'s|s|\s+are)?)\s+(?:all\s+|currently\s+)?(?:open\s+)?(?:temp(?:orary)?\s+)?{noun_pat}(?:\s+(?:are\s+)?open)?",
+        rf"(?:list|show|what(?:'s|s|\s+are)?)\s+(?:all\s+|currently\s+)?(?:open\s+)?(?:temp(?:orary)?\s+|extra\s+|echo\s+)?(?:{box_noun_pat}|{tab_noun_pat})(?:\s+(?:are\s+)?open)?",
         raw,
     ) or raw in {"what boxes are open", "which boxes are open", "what tabs are open"}:
         return {"action": "list"}
 
-    if re.fullmatch(
-        rf"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:all\s+|every\s+)(?:the\s+|open\s+)?(?:extra\s+|temp(?:orary)?\s+)?{noun_pat}",
-        raw,
-    ):
-        return {"action": "close_all"}
-
-    m_num = re.fullmatch(
-        rf"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:the\s+)?(?:temp(?:orary)?\s+)?{noun_pat}\s+#?(\d+)",
-        raw,
-    )
-    if m_num:
-        return {"action": "close_one", "box_number": int(m_num.group(1))}
-
-    if re.fullmatch(
-        rf"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:the\s+)?(?:last|latest|newest)\s+(?:temp(?:orary)?\s+)?{noun_pat}",
-        raw,
-    ):
+    # Hard-lock ANY "close ... box/chatbox/boox" phrasing to Echo Temp boxes only
+    close_verb = r"(?:please\s+)?(?:close|dismiss|remove|shut)"
+    if re.search(rf"^{close_verb}\b.*\b{box_noun_pat}\b", raw):
+        if re.search(r"\b(?:all|every)\b", raw):
+            return {"action": "close_all"}
+        m_num = re.search(rf"\b(?:box|chatbox|boox|tab)\s+#?(\d+)\b", raw) or re.search(rf"\b(\d+)\s+{box_noun_pat}\b", raw)
+        if m_num:
+            num = int(m_num.group(1))
+            if re.search(rf"\b\d+\s+(?:boxes|booxes|boxxes|chatboxes)\b", raw):
+                return {"action": "close_many", "count": num}
+            return {"action": "close_one", "box_number": num}
+        m_named = re.fullmatch(
+            rf"{close_verb}\s+(?:the\s+|my\s+)?(.+?)\s+{box_noun_pat}",
+            raw,
+        )
+        if m_named:
+            q = m_named.group(1).strip()
+            if q.endswith((" temporary", " temp")) and not q.endswith(("user temp", "windows temp")):
+                q = re.sub(r"\s+(?:temporary|temp)$", "", q).strip()
+            if not q or q in {"this", "that", "the", "a", "an", "extra", "last", "latest", "newest", "temp", "temporary", "echo", "other"}:
+                return {"action": "close_one", "selector": "last"}
+            return {"action": "close_one", "query": q}
         return {"action": "close_one", "selector": "last"}
 
-    m_named = re.fullmatch(
-        rf"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:the\s+)?(.+?)\s+{noun_pat}",
+    # Non-box "tabs" leader commands (never matched if chrome/browser present; controller checks active boxes > 0)
+    if re.fullmatch(
+        rf"{close_verb}\s+(?:all\s+|every\s+)(?:the\s+|open\s+)?(?:extra\s+|temp(?:orary)?\s+)?{tab_noun_pat}",
+        raw,
+    ):
+        return {"action": "close_all", "requires_open_boxes": True}
+
+    m_tab_num = re.fullmatch(
+        rf"{close_verb}\s+(?:the\s+)?(?:temp(?:orary)?\s+)?tab\s+#?(\d+)",
         raw,
     )
-    if m_named:
-        q = m_named.group(1).strip()
-        if q.endswith((" temporary", " temp")) and not q.endswith(("user temp", "windows temp")):
-            q = re.sub(r"\s+(?:temporary|temp)$", "", q).strip()
-        if q and q not in {"this", "that", "the", "a", "my"}:
-            return {"action": "close_one", "query": q}
+    if m_tab_num:
+        return {"action": "close_one", "box_number": int(m_tab_num.group(1)), "requires_open_boxes": True}
 
     return None
 
@@ -2103,6 +2113,10 @@ class AIRouter:
         failure_result = self._resolve_task_failure_question(prompt)
         if failure_result:
             return failure_result
+
+        leader_cmd = parse_temp_box_leader_command(prompt)
+        if leader_cmd is not None and not leader_cmd.get("requires_open_boxes"):
+            return "No extra boxes are open.", ["temp_box_leader"]
 
         clear_storage_result = self._resolve_storage_clear_followup(prompt)
         if clear_storage_result:

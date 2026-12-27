@@ -804,7 +804,25 @@ class EchoUIController(QObject):
         return "Task completed." if isinstance(res, dict) else str(res)
 
     def handle_user_message(self, message):
-        """Dispatches message to the Brain scheduler."""
+        """Dispatches message to EchoUIController shortcuts or Brain scheduler."""
+        gen = self.chat._conversation_gen
+
+        # 1. Instant synchronous Temp box leader commands (close / list) — NEVER touch Chrome/Brain
+        leader_cmd = parse_temp_box_leader_command(message)
+        if leader_cmd is not None:
+            if not leader_cmd.get("requires_open_boxes") or len(getattr(self, "temp_windows", [])) > 0:
+                reply = self.execute_temp_leader_command(leader_cmd)
+                self.bridge.response_signal.emit(reply, gen)
+                return
+
+        # 2. Instant synchronous casual box creation (<50 ms, zero BrainWorker/LLM/Orchestrator)
+        casual_count = parse_casual_box_request(message)
+        if casual_count > 0:
+            spawned = self.create_blank_temp_boxes(casual_count)
+            reply = "Opened a new box." if len(spawned) == 1 else f"Opened {len(spawned)} boxes."
+            self.bridge.response_signal.emit(reply, gen)
+            return
+
         proactive_engine = getattr(getattr(self, "brain", None), "proactive_engine", None)
         if proactive_engine:
             try:
@@ -825,24 +843,6 @@ class EchoUIController(QObject):
             else:
                 self.bridge.response_signal.emit("Nothing is currently running.", self.chat._conversation_gen)
                 return
-
-        gen = self.chat._conversation_gen
-        leader_cmd = parse_temp_box_leader_command(message)
-        if leader_cmd is not None:
-            reply = self.execute_temp_leader_command(leader_cmd)
-            self.bridge.response_signal.emit(reply, gen)
-            return
-
-        casual_count = parse_casual_box_request(message)
-        if casual_count > 0:
-            spawned = self.create_blank_temp_boxes(casual_count)
-            if len(spawned) == 1:
-                reply = f"Opened **Box {spawned[0].box_number}**."
-            else:
-                nums = ", ".join(f"Box {w.box_number}" for w in spawned)
-                reply = f"Opened {len(spawned)} new temp boxes ({nums})."
-            self.bridge.response_signal.emit(reply, gen)
-            return
 
         # Immediately reflect thinking status in taskbar and UI
         status_manager.begin_request(gen)
@@ -1004,29 +1004,38 @@ class EchoUIController(QObject):
         return created
 
     def execute_temp_leader_command(self, cmd: dict) -> str:
-        """Execute Main Echo leader commands (list / close_one / close_all) over TempChatWindows."""
+        """Execute Main Echo leader commands (list / close_one / close_many / close_all) over TempChatWindows."""
         action = str((cmd or {}).get("action") or "")
         active = list(getattr(self, "temp_windows", []))
 
         if action == "list":
             if not active:
-                return "No temporary chatboxes are currently open."
-            lines = [f"Open temporary chatboxes ({len(active)}):"]
-            for w in active:
-                label = f"Box {w.box_number} • {w.temp_context_title}" if w.temp_context_title else f"Box {w.box_number}"
-                lines.append(f"- {label}")
+                return "No extra boxes are open."
+            lines = [f"Open extra boxes ({len(active)}):"]
+            for idx, w in enumerate(active, 1):
+                title = str(getattr(w, "temp_context_title", "") or "").strip()
+                label = f"{idx}. {title}" if title else f"{idx}. Blank box (Box {getattr(w, 'box_number', idx)})"
+                lines.append(label)
             return "\n".join(lines)
 
         if action == "close_all":
             if not active:
-                return "No temporary chatboxes are currently open."
+                return "No extra boxes are open."
             for w in active:
                 w.close_temp_window()
-            return f"Closed {len(active)} temporary chatbox(es)."
+            return "Closed 1 box." if len(active) == 1 else f"Closed {len(active)} boxes."
+
+        if action == "close_many":
+            if not active:
+                return "No extra boxes are open."
+            cnt = max(1, min(len(active), int(cmd.get("count") or 1)))
+            for w in active[-cnt:]:
+                w.close_temp_window()
+            return "Closed 1 box." if cnt == 1 else f"Closed {cnt} boxes."
 
         if action == "close_one":
             if not active:
-                return "No temporary chatboxes are currently open."
+                return "No extra boxes are open."
             target = None
             if "box_number" in cmd:
                 num = int(cmd["box_number"])
@@ -1046,12 +1055,12 @@ class EchoUIController(QObject):
                         target = w
                         break
             if target is None:
-                return "I couldn't find an open temporary chatbox matching that."
-            label = f"Box {target.box_number} • {target.temp_context_title}" if target.temp_context_title else f"Box {target.box_number}"
+                return "No matching extra box is open."
+            title = str(getattr(target, "temp_context_title", "") or "").strip()
             target.close_temp_window()
-            return f"Closed {label}."
+            return f"Closed '{title}' box." if title else "Closed extra box."
 
-        return "No matching box command."
+        return "No extra boxes are open."
 
     def open_temp_chatbox(self, spec: dict) -> TempChatWindow:
         """Create and show an interactive TempChatWindow cascaded neatly on screen."""
