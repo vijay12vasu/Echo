@@ -1018,6 +1018,16 @@ class EchoUIController(QObject):
                 lines.append(label)
             return "\n".join(lines)
 
+        if action == "close_unused":
+            if not active:
+                return "No unused boxes are open."
+            unused = [w for w in active if callable(getattr(w, "is_unused", None)) and w.is_unused()]
+            if not unused:
+                return "No unused boxes are open."
+            for w in unused:
+                w.close_temp_window()
+            return "Closed 1 unused box." if len(unused) == 1 else f"Closed {len(unused)} unused boxes."
+
         if action == "close_all":
             if not active:
                 return "No extra boxes are open."
