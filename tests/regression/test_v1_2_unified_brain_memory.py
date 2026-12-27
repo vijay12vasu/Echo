@@ -368,3 +368,59 @@ def test_personal_queries_force_local_even_when_online_and_cloud_strips_private_
     reply_general, _ = router.generate_with_tools(general_prompt, tools=[])
     assert "superposition" in reply_general
     groq.chat_with_tools.assert_called_once()
+
+
+def test_echo_main_ai_identity_and_empty_profile_natural_recall(tmp_path, monkeypatch):
+    from brain.brain import Brain
+    from brain.memory.identity_memory import IdentityMemory
+
+    monkeypatch.setattr("brain.memory.profile_memory.PROFILE_FILE", str(tmp_path / "profile.json"))
+    monkeypatch.setattr("brain.memory.conversation_memory.CONVERSATIONS_FILE", str(tmp_path / "conversations.json"))
+    monkeypatch.setattr("brain.memory.knowledge_base.DATABASE_DIR", str(tmp_path))
+    monkeypatch.setattr("brain.cognition.conversation_state.DATABASE_DIR", str(tmp_path))
+
+    empty_pm = ProfileMemory()
+    id_mem = IdentityMemory(file_path=str(tmp_path / "identity.json"))
+    assert "NOT separate AIs" in id_mem.core_identity_summary()
+
+    mem = SimpleNamespace(
+        profile=empty_pm,
+        conversation=ConversationMemory(file_path=str(tmp_path / "conversations.json"), archive=False),
+        knowledge=None,
+        events=MagicMock(),
+        identity=id_mem,
+    )
+    pe = PersonalityEngine(mem)
+    assert "NOT separate AIs" in pe.core_voice_guidance()
+    assert "from the context provided" in pe.core_voice_guidance()
+
+    # Both Brain and UnifiedMemoryContextBuilder detect model-identity questions
+    for q in ("Who are you?", "Are you Groq?", "Are you Gemini or Qwen?", "What models do you use?"):
+        assert UnifiedMemoryContextBuilder.is_identity_question(q) is True
+        assert Brain._is_identity_question(q) is True
+
+    builder = UnifiedMemoryContextBuilder(memory=mem, personality=pe)
+    for use_guidance in (pe.get_fast_guidance(Intent.GENERAL_QUESTION), ""):
+        model_q_prompt = builder.build_prompt(
+            "Are you Groq or Gemini?",
+            intent_label="GENERAL_QUESTION",
+            guidance=use_guidance,
+        )
+        assert "single main" in model_q_prompt
+        assert "NOT separate AIs" in model_q_prompt
+        assert "internal knowledge and reasoning tools" in model_q_prompt
+        assert "=== ECHO IDENTITY ===" in model_q_prompt
+        assert "from the context provided" in model_q_prompt
+        assert "from the supplied context" not in model_q_prompt
+
+    # Empty profile + "What do you know about me?" gives natural warm guidance locally
+    assert is_personal_or_private_query("What do you know about me?", empty_pm) is True
+    empty_personal_prompt = builder.build_prompt(
+        "What do you know about me?",
+        intent_label="GENERAL_QUESTION",
+        guidance=pe.get_fast_guidance(Intent.GENERAL_QUESTION),
+        personal_query=True,
+    )
+    assert "No personal user facts or preferences are saved yet" in empty_personal_prompt
+    assert "from the supplied context" not in empty_personal_prompt
+

@@ -57,6 +57,9 @@ class UnifiedMemoryContextBuilder:
         return bool(
             re.match(
                 r"^(?:who are you|who r u|what are you|who is echo|tell me about yourself|introduce yourself|what can you do|"
+                r"are you (?:groq|gemini|qwen|cerebras|ollama|phi4|gpt|chatgpt|claude|an?\s+ai(?:\s+language\s+model)?|a\s+bot)|"
+                r"(?:what|which)\s+(?:models?|llms?)\s+(?:do\s+you\s+use|are\s+you(?:\s+using)?)|"
+                r"what\s+model\s+are\s+you|"
                 r"who (?:created|made|built|developed|programmed|designed) (?:you|echo)|"
                 r"who(?:'s|s| is) your (?:creator|maker|developer|author))\b",
                 text,
@@ -187,7 +190,8 @@ class UnifiedMemoryContextBuilder:
             get_summary = getattr(profile_mem, "get_memory_summary", None)
             if callable(get_summary):
                 try:
-                    about_user = str(get_summary() or "").strip()
+                    raw_summary = get_summary()
+                    about_user = raw_summary.strip() if isinstance(raw_summary, str) else ""
                 except Exception:
                     about_user = ""
 
@@ -447,17 +451,29 @@ class UnifiedMemoryContextBuilder:
 
         topic_sections = {"thread": "", "stack": ""} if skip_memory_history else self.format_active_topics()
 
+        from brain.cognition.personality_engine import PersonalityEngine
+
         parts: List[str] = []
         if guidance:
+            if "NOT separate AIs" not in guidance:
+                guidance = f"{guidance}\n- {PersonalityEngine.MAIN_AI_IDENTITY_RULE}"
             parts.append(f"=== ECHO PERSONALITY ===\n{guidance}")
         else:
             parts.append(
                 "=== ECHO PERSONALITY ===\n"
-                "You are Echo, an intelligent, direct, grounded offline-first personal AI desktop companion."
+                f"- {PersonalityEngine.MAIN_AI_IDENTITY_RULE}\n"
+                f"- {PersonalityEngine.NATURAL_RECALL_RULE}"
             )
 
         if personal_query:
-            parts.append("=== ECHO PERSONAL CONTEXT (LOCAL-ONLY) ===\nAnswering private user query strictly locally.")
+            if not profile_sections["about_user"] and not profile_sections["preferences"] and not retrieved_history:
+                parts.append(
+                    "=== ECHO PERSONAL CONTEXT (LOCAL-ONLY) ===\n"
+                    "Handled locally. No personal user facts or preferences are saved yet — answer warmly as Echo "
+                    "(e.g., 'I don't know much about you yet — tell me a bit about yourself and I'll remember it!')."
+                )
+            else:
+                parts.append("=== ECHO PERSONAL CONTEXT (LOCAL-ONLY) ===\nHandled locally using Echo's saved memory.")
 
         if profile_sections["about_user"]:
             parts.append(f"=== ABOUT THIS USER ===\n{profile_sections['about_user']}")
@@ -467,11 +483,17 @@ class UnifiedMemoryContextBuilder:
 
         if is_identity:
             owner_name = ""
+            identity_desc = ""
             try:
                 id_mem = getattr(self.memory, "identity", None) if self.memory else None
                 id_data = id_mem.load() if id_mem else None
                 if isinstance(id_data, dict):
                     owner_name = str(id_data.get("creator") or "").strip()
+                elif id_data is not None:
+                    owner_name = str(getattr(id_data, "creator", "") or "").strip()
+                    describe_fn = getattr(id_data, "describe_self", None)
+                    if callable(describe_fn):
+                        identity_desc = str(describe_fn() or "").strip()
             except Exception:
                 owner_name = ""
             if not owner_name:
@@ -488,13 +510,17 @@ class UnifiedMemoryContextBuilder:
                 if owner_name
                 else ""
             )
+            identity_core = identity_desc or (
+                "You are Echo, the user's single main offline-first personal AI desktop companion for Windows 11. "
+                "Local and cloud language models (Qwen, Ollama, Groq, Cerebras, Gemini) are strictly internal knowledge "
+                "and reasoning tools that you use behind the scenes — they are NOT separate AIs."
+            )
             parts.append(
                 "=== ECHO IDENTITY ===\n"
-                "You are Echo, the user's offline-first personal AI desktop companion for Windows 11. "
+                + identity_core + " "
                 + creator_line
-                + "You run locally, manage local Windows tasks/files/system info with explicit user confirmation before sensitive actions, "
-                "remember preferences and conversations locally, and can optionally use online AI when connected. "
-                "Answer the user's question about who you are or who created you directly and naturally rather than replying with only a greeting."
+                + "You manage local Windows tasks, files, and memory locally with confirmation before sensitive actions. "
+                "Answer directly in first person as Echo."
             )
 
         if topic_sections["thread"]:
@@ -526,7 +552,7 @@ class UnifiedMemoryContextBuilder:
                 total_turns = len(recent_chat)
                 for idx, item in enumerate(recent_chat):
                     from_end = total_turns - 1 - idx
-                    tu_cap, ta_cap = (125, 145) if from_end < 2 else (65, 85)
+                    tu_cap, ta_cap = (105, 120) if from_end < 2 else (55, 70)
                     rendered_turns.append(
                         f"User: {str(item.get('user', ''))[:tu_cap]}\nEcho: {str(item.get('assistant', ''))[:ta_cap]}"
                     )
@@ -546,9 +572,9 @@ class UnifiedMemoryContextBuilder:
         )
         guidance_lines = [
             "=== RESPONSE GUIDANCE ===",
-            "Answer ONLY === USER MESSAGE === directly. Resolve references ('it', 'that') from context above; never repeat prior Echo replies.",
-            f"- Trust any saved facts in {trust_target} as real prior user context, NEVER claim they were a hallucination or that you have no record when they appear there.",
-            "- NEVER invent, fabricate, or assume facts not present in the supplied context; if unknown, honestly state that you don't recall.",
+            "Answer ONLY === USER MESSAGE === directly. Resolve references ('it', 'that') naturally from memory above; never repeat prior Echo replies.",
+            f"- Trust any saved facts in {trust_target} as real prior user memory, NEVER claim they were a hallucination or that you have no record when they appear there.",
+            "- NEVER invent, fabricate, or assume facts not present in your saved memory; if unknown, honestly state that you don't recall in a natural first-person way without saying meta-phrases like 'from the context provided'.",
         ]
         if include_tool_rules:
             guidance_lines.append(
