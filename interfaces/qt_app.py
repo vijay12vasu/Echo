@@ -224,6 +224,25 @@ class BrainBridge(QObject):
         elif event == "task_failed":
             status_text = "Task failed"
             presence_state = "attention"
+            raw_err = str(event_data.get("error") or event_data.get("result_summary") or "").strip()
+            if not raw_err:
+                for step in event_data.get("steps") or []:
+                    st_text = str(step.get("text") or "")
+                    if "(Failed:" in st_text:
+                        raw_err = st_text.split("(Failed:", 1)[1].rstrip(") .").strip()
+                        break
+            clean_err = raw_err or "The background task did not complete."
+            display_err = clean_err if clean_err.lower().startswith("task failed") else f"Task failed: {clean_err}"
+            if callable(getattr(self.chat, "replace_latest_working_bubble", None)):
+                self.chat.replace_latest_working_bubble(display_err)
+            else:
+                self.chat.append_message(display_err)
+            failure_handler = getattr(self, "task_failure_handler", None)
+            if callable(failure_handler):
+                try:
+                    failure_handler(task, clean_err, task_id)
+                except Exception as exc:
+                    print(f"[EchoUI] Task failure recording failed: {exc}")
         elif event == "task_cancelled":
             status_text = "Ready"
             presence_state = "idle"
@@ -420,6 +439,7 @@ class EchoUIController(QObject):
         self.bridge.self_state_signal.connect(self.self_state_window.update_state, Qt.QueuedConnection)
         self.bridge.toast_activation_handler = self._on_toast_activation
         self.bridge.proactive_chat_handler = self._on_proactive_chat_message
+        self.bridge.task_failure_handler = self._on_task_failure
         self.bridge.popout_handler = self.open_temp_chatbox
         self.bridge.temp_chunk_handler = self._deliver_temp_chunk
         self.bridge.temp_reset_stream_handler = self._deliver_temp_reset_stream
@@ -820,7 +840,7 @@ class EchoUIController(QObject):
                 reply = f"Opened **Box {spawned[0].box_number}**."
             else:
                 nums = ", ".join(f"Box {w.box_number}" for w in spawned)
-                reply = f"Opened {len(spawned)} temporary chatboxes ({nums})."
+                reply = f"Opened {len(spawned)} new temp boxes ({nums})."
             self.bridge.response_signal.emit(reply, gen)
             return
 
@@ -967,6 +987,13 @@ class EchoUIController(QObject):
             "tool_result": tool_snapshot,
             "prompt": inner_query or raw_message,
         }
+
+    def _on_task_failure(self, task: str, error: str, task_id: str = ""):
+        """Persist background task failures cleanly so follow-ups ('why failed?') recall the exact cause."""
+        conv = getattr(getattr(self.brain, "memory", None), "conversation", None)
+        rec = getattr(conv, "record_task_failure", None) if conv else None
+        if callable(rec):
+            rec(task, error, task_id=task_id)
 
     def create_blank_temp_boxes(self, count: int = 1) -> list:
         """Spawn 1..6 clean blank TempChatWindows cascaded neatly."""

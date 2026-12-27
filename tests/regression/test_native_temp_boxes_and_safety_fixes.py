@@ -220,3 +220,89 @@ def test_native_pro_temp_ui_casual_boxes_unified_hotkey_and_leader_controls():
     assert len(ctrl.temp_windows) == 0
 
     main_win.close()
+
+
+def test_flexible_casual_box_typos_and_direct_ui_dispatch():
+    assert parse_casual_box_request("open new 3 box") == 3
+    assert parse_casual_box_request("open 3 new boxes") == 3
+    assert parse_casual_box_request("open one new echo chatboox") == 1
+    assert parse_casual_box_request("create 2 temp box") == 2
+    assert parse_casual_box_request("give me 2 boxes") == 2
+    assert parse_casual_box_request("open another echo box") == 1
+    assert parse_casual_box_request("open a new chrome tab") == 0
+
+    mem = Memory()
+    main_win = ChatWindow(brain=MagicMock(memory=mem))
+    ctrl = EchoUIController.__new__(EchoUIController)
+    ctrl.chat = main_win
+    ctrl.chat_state = ChatState.VISIBLE
+    ctrl.brain = _make_brain_local(mem)
+    ctrl.brain.orchestrator = MagicMock()
+    ctrl.temp_windows = []
+    ctrl._next_box_number = 1
+    ctrl.bridge = MagicMock()
+    ctrl.bridge.response_signal = MagicMock()
+
+    # Dispatch "open new 3 box" directly in controller without touching Brain/AgentOrchestrator
+    ctrl.handle_user_message("open new 3 box")
+    assert len(ctrl.temp_windows) == 3
+    assert [w.box_number for w in ctrl.temp_windows] == [1, 2, 3]
+    ctrl.brain.orchestrator.execute.assert_not_called()
+    ctrl.bridge.response_signal.emit.assert_called()
+
+    # Dispatch "open one new echo chatboox" directly too
+    ctrl.handle_user_message("open one new echo chatboox")
+    assert len(ctrl.temp_windows) == 4
+    assert ctrl.temp_windows[-1].box_number == 4
+    ctrl.brain.orchestrator.execute.assert_not_called()
+
+    for w in list(ctrl.temp_windows):
+        w.close_temp_window()
+    main_win.close()
+
+
+def test_task_failure_updates_bubble_and_why_failed_memory():
+    from interfaces.qt_app import BrainBridge
+
+    mem = Memory()
+    mem.conversation.save("earlier docker chat", "Docker runs containers.")
+    brain = _make_brain_local(mem)
+
+    main_win = ChatWindow(brain=brain)
+    main_win.append_message("open 3 box", is_user=True)
+    main_win.append_message("🔄 Echo is working on your task...", is_user=False)
+
+    bridge = BrainBridge(main_win)
+    bridge.task_failure_handler = lambda task, err, tid="": mem.conversation.record_task_failure(task, err, task_id=tid)
+
+    bridge._on_progress({
+        "event": "task_failed",
+        "task_id": "t-123",
+        "task": "open 3 box",
+        "error": "Couldn't find '3 box' installed.",
+    })
+
+    # Bubble should now reflect failure instead of staying stuck on "working on your task..."
+    assert main_win._last_assistant_bubble is not None
+    assert "working on your task" not in main_win._last_assistant_bubble._text.lower()
+    assert "Couldn't find '3 box' installed." in main_win._last_assistant_bubble._text
+
+    # Asking "why failed?" deterministically recalls the actual task error
+    why_reply = brain.think("why failed?")
+    assert "Couldn't find '3 box' installed." in why_reply
+    assert "Docker" not in why_reply
+    main_win.close()
+
+
+def test_typo_tolerant_pending_confirmation_cancellation():
+    for phrase in ("no nneed", "no need", "noo", "dontt"):
+        brain = _make_brain_local()
+        with patch("subprocess.run") as mock_sub:
+            prompt = brain.think("restart my laptop")
+            assert "Confirm restarting your laptop?" in prompt
+            assert brain._pending_action is not None
+
+            reply = brain.think(phrase)
+            assert "Cancelled restarting your laptop" in reply
+            assert brain._pending_action is None
+            mock_sub.assert_not_called()

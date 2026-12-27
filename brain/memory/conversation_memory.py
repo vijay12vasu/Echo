@@ -27,6 +27,7 @@ class ConversationMemory:
         
         # Local state for deterministic selection
         self.pending_selection = None
+        self._latest_task_failure = None
         from brain.memory.intention_memory import ProactiveIntentionMemory
         self.intentions = ProactiveIntentionMemory()
 
@@ -160,6 +161,77 @@ class ConversationMemory:
                 snap_drive = str(snap["path"])[:2].upper()
             if snap_drive == drive_norm:
                 return item
+        return None
+
+    def record_task_failure(self, task: str, error: str, *, task_id: str = "") -> dict:
+        """Persist the latest background task failure cleanly in memory and conversations.json."""
+        clean_task = _sanitize_message(str(task or "background task"))
+        clean_error = _sanitize_message(str(error or "The task failed."))
+        record = {
+            "task": clean_task,
+            "error": clean_error,
+            "task_id": str(task_id or ""),
+            "time": datetime.now(timezone.utc).isoformat(),
+        }
+        self._latest_task_failure = record
+        assistant_msg = (
+            clean_error if clean_error.lower().startswith("task failed")
+            else f"Task failed: {clean_error}"
+        )
+        with self._lock:
+            try:
+                with open(self.file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                data = []
+            session_id = data[-1].get("session_id") if data else datetime.now().strftime("%Y%m%d_%H%M%S")
+            exchange = {
+                "user": clean_task,
+                "assistant": assistant_msg,
+                "time": datetime.now().isoformat(),
+                "session_id": session_id,
+                "intent": "TASK_FAILURE",
+                "task_failure": record,
+            }
+            data.append(exchange)
+            data = data[-self.MAX_CONVERSATION_HISTORY:]
+            try:
+                with open(self.file, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=4)
+            except OSError:
+                pass
+        return record
+
+    def latest_task_failure(self, max_age_hours: int = 6):
+        """Return the latest recorded background task failure within max_age_hours, if any."""
+        now = datetime.now(timezone.utc)
+        rec = getattr(self, "_latest_task_failure", None)
+        if isinstance(rec, dict) and rec.get("error"):
+            try:
+                ts = datetime.fromisoformat(str(rec.get("time") or ""))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                if now - ts <= timedelta(hours=max_age_hours):
+                    return rec
+            except (TypeError, ValueError):
+                return rec
+        with self._lock:
+            try:
+                with open(self.file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                return None
+        for exchange in reversed(data[-20:]):
+            tf = exchange.get("task_failure")
+            if isinstance(tf, dict) and tf.get("error"):
+                try:
+                    ts = datetime.fromisoformat(str(tf.get("time") or exchange.get("time") or ""))
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    if now - ts <= timedelta(hours=max_age_hours):
+                        return tf
+                except (TypeError, ValueError):
+                    return tf
         return None
 
     def latest_tool_result(self, list_result=None, max_age_hours=6):
