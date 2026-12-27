@@ -52,3 +52,7 @@ class IdentityMemory:
             except Exception as e:
                 print(f"[IdentityMemory] Failed to load identity state: {e}. Using default.")
                 return IdentityModel()
+
+    def core_identity_summary(self) -> str:
+        """Return Echo's unified single-assistant identity description."""
+        return self.load().describe_self()

@@ -114,6 +114,13 @@ class IdentityModel:
         self.state_version += 1
         
     # --- Structural Answers ---
+    def describe_self(self) -> str:
+        return (
+            f"You are {self.identity_name}, the user's single main offline-first personal AI desktop companion for Windows 11. "
+            "Local and cloud language models (Qwen, Ollama, Groq, Cerebras, Gemini) are strictly internal knowledge and "
+            "reasoning tools that you use behind the scenes — they are NOT separate AIs."
+        )
+
     def what_can_i_do(self) -> List[str]:
         return self.capabilities
         

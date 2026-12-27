@@ -819,17 +819,9 @@ class Brain:
 
     @staticmethod
     def _is_identity_question(user_message: str) -> bool:
-        """Detect direct self-identity and creator questions, even after a greeting vocative."""
-        text = " ".join(str(user_message or "").lower().strip().rstrip(".!?").split())
-        text = re.sub(r"^(?:hey|hi|hello)(?:\s+echo)?(?:\s*[,:-]+\s*|\s+)", "", text)
-        return bool(
-            re.match(
-                r"^(?:who are you|who r u|what are you|who is echo|tell me about yourself|introduce yourself|what can you do|"
-                r"who (?:created|made|built|developed|programmed|designed) (?:you|echo)|"
-                r"who(?:'s|s| is) your (?:creator|maker|developer|author))\b",
-                text,
-            )
-        )
+        """Detect direct self-identity, model-tool, and creator questions cleanly."""
+        from brain.memory.unified_context import UnifiedMemoryContextBuilder
+        return UnifiedMemoryContextBuilder.is_identity_question(user_message)
 
     @staticmethod
     def _is_live_system_or_math_question(user_message: str) -> bool:
