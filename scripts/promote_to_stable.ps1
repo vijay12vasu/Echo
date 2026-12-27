@@ -123,9 +123,12 @@ if ($NoRestart) {
 }
 
 # 5. Restart live Echo cleanly from echo_stable\main.py
+$RuntimeVenvPythonw = Join-Path $StructureRoot "echo_runtime\venv\Scripts\pythonw.exe"
 $StableVenvPythonw = Join-Path $StableRoot ".venv\Scripts\pythonw.exe"
 $DevVenvPythonw = Join-Path $DevRoot ".venv\Scripts\pythonw.exe"
-if (Test-Path $StableVenvPythonw) {
+if (Test-Path $RuntimeVenvPythonw) {
+    $PythonwPath = $RuntimeVenvPythonw
+} elseif (Test-Path $StableVenvPythonw) {
     $PythonwPath = $StableVenvPythonw
 } elseif (Test-Path $DevVenvPythonw) {
     $PythonwPath = $DevVenvPythonw
