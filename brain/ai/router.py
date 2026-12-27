@@ -489,6 +489,29 @@ def parse_temp_box_leader_command(prompt: str) -> Optional[dict]:
     return None
 
 
+def parse_memory_viewer_command(prompt: str) -> Optional[str]:
+    """Detect direct UI commands to open or close Echo's Memory Viewer without hijacking memory Q&A."""
+    raw = " ".join(str(prompt or "").lower().strip().rstrip(".!?").split())
+    if not raw:
+        return None
+    raw = re.sub(r"^(?:(?:hey|hi|hello)\s+)?(?:echo\s+)?(?:please\s+|can you\s+|could you\s+)+", "", raw).strip()
+
+    if re.fullmatch(
+        r"(?:open|show|launch|view|edit|manage|inspect)\s+(?:my\s+|echo(?:'s|s)?\s+)?(?:memor(?:y|ies)|saved\s+memor(?:y|ies)|memory\s+(?:viewer|editor|manager|panel|window))|"
+        r"memory\s+(?:viewer|editor)",
+        raw,
+    ):
+        return "open"
+
+    if re.fullmatch(
+        r"(?:close|hide|dismiss|exit)\s+(?:the\s+)?(?:my\s+)?(?:memor(?:y|ies)\s+(?:viewer|editor|manager|panel|window)|memory)",
+        raw,
+    ):
+        return "close"
+
+    return None
+
+
 def _extract_drive_analysis_target(prompt_clean: str, raw_prompt: str = "") -> Optional[str]:
     """Detect read-only drive/junk storage analysis queries without hijacking single deletes or capacity-only checks."""
     clean = " ".join(str(prompt_clean or "").lower().split())

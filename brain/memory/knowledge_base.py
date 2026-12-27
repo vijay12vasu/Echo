@@ -930,6 +930,156 @@ class KnowledgeBase:
         except Exception:
             return 0
 
+    def list_recent_memories(self, query: str = "", limit: int = 50) -> List[Dict[str, Any]]:
+        """List or filter conversation history and session summary entries with pin metadata."""
+        if not self.enabled:
+            return []
+        cap = max(1, min(int(limit or 50), 200))
+        q = " ".join(str(query or "").strip().lower().split())
+        q_tokens = [tok for tok in re.findall(r"[a-z0-9_+#.-]{2,}", q)] if q else []
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+
+                entries: List[Dict[str, Any]] = []
+                # Fetch up to 200 latest history & 60 latest summary rows to filter & sort accurately
+                cursor.execute(
+                    """
+                    SELECT rowid, session_id, project, user_msg, ai_reply, timestamp
+                    FROM conversation_history
+                    ORDER BY rowid DESC
+                    LIMIT 250
+                    """
+                )
+                for row in cursor.fetchall():
+                    user_msg = str(row["user_msg"] or "").strip()
+                    ai_reply = str(row["ai_reply"] or "").strip()
+                    full_text = f"You: {user_msg}\nEcho: {ai_reply}".strip()
+                    project = str(row["project"] or "")
+                    if q:
+                        hay = f"{full_text} {project}".lower()
+                        if q not in hay and not (q_tokens and all(tok in hay for tok in q_tokens)):
+                            continue
+                    preview = f"{user_msg[:90]} -> {ai_reply[:110]}" if ai_reply else user_msg[:180]
+                    entries.append({
+                        "ref_id": int(row["rowid"]),
+                        "ref_key": f"history:{int(row['rowid'])}",
+                        "source_type": "history",
+                        "session_id": str(row["session_id"] or ""),
+                        "project": project,
+                        "timestamp": str(row["timestamp"] or ""),
+                        "title": user_msg[:80] or "Conversation turn",
+                        "text": full_text,
+                        "preview": preview,
+                        "pinned": False,
+                        "importance": 0.45,
+                    })
+
+                cursor.execute(
+                    """
+                    SELECT rowid, session_id, project, summary_text, timestamp
+                    FROM conversation_summaries
+                    ORDER BY rowid DESC
+                    LIMIT 100
+                    """
+                )
+                for row in cursor.fetchall():
+                    summary_text = str(row["summary_text"] or "").strip()
+                    project = str(row["project"] or "")
+                    if q:
+                        hay = f"{summary_text} {project}".lower()
+                        if q not in hay and not (q_tokens and all(tok in hay for tok in q_tokens)):
+                            continue
+                    entries.append({
+                        "ref_id": int(row["rowid"]),
+                        "ref_key": f"summary:{int(row['rowid'])}",
+                        "source_type": "summary",
+                        "session_id": str(row["session_id"] or ""),
+                        "project": project,
+                        "timestamp": str(row["timestamp"] or ""),
+                        "title": "Session summary",
+                        "text": summary_text,
+                        "preview": summary_text[:200],
+                        "pinned": False,
+                        "importance": 0.65,
+                    })
+
+                if not entries:
+                    return []
+
+                ref_keys = [e["ref_key"] for e in entries]
+                placeholders = ",".join("?" for _ in ref_keys)
+                cursor.execute(
+                    f"SELECT ref_key, importance, pinned FROM memory_metadata WHERE ref_key IN ({placeholders})",
+                    ref_keys,
+                )
+                meta_map = {
+                    str(r["ref_key"]): (bool(r["pinned"]), float(r["importance"] or 0.45))
+                    for r in cursor.fetchall()
+                }
+                for e in entries:
+                    if e["ref_key"] in meta_map:
+                        e["pinned"], e["importance"] = meta_map[e["ref_key"]]
+
+                entries.sort(key=lambda item: (item["timestamp"] or "", item["ref_id"]), reverse=True)
+                return entries[:cap]
+        except Exception:
+            return []
+
+    def set_memory_pinned(self, source_type: str, ref_id: int, pinned: bool) -> bool:
+        """Toggle or set memory_metadata.pinned for a specific history or summary row."""
+        if not self.enabled or source_type not in {"history", "summary"}:
+            return False
+        table = "conversation_history" if source_type == "history" else "conversation_summaries"
+        ref_key = f"{source_type}:{int(ref_id)}"
+        pin_val = 1 if bool(pinned) else 0
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(f"SELECT timestamp FROM {table} WHERE rowid = ?", (int(ref_id),))
+                row = cursor.fetchone()
+                if row is None:
+                    return False
+                ts = str(row[0] or datetime.now().isoformat())
+                cursor.execute("SELECT ref_key FROM memory_metadata WHERE ref_key = ?", (ref_key,))
+                if cursor.fetchone() is not None:
+                    cursor.execute(
+                        "UPDATE memory_metadata SET pinned = ? WHERE ref_key = ?",
+                        (pin_val, ref_key),
+                    )
+                else:
+                    default_imp = 0.65 if source_type == "summary" else 0.45
+                    cursor.execute(
+                        """
+                        INSERT INTO memory_metadata
+                            (ref_key, memory_type, importance, reinforcement_count, last_accessed_at, created_at, pinned)
+                        VALUES (?, ?, ?, 0, ?, ?, ?)
+                        """,
+                        (ref_key, source_type, default_imp, ts, ts, pin_val),
+                    )
+                conn.commit()
+                return True
+        except Exception:
+            return False
+
+    def delete_memory_entry(self, source_type: str, ref_id: int) -> bool:
+        """Delete one conversation_history or conversation_summaries entry and its metadata."""
+        if not self.enabled or source_type not in {"history", "summary"}:
+            return False
+        table = "conversation_history" if source_type == "history" else "conversation_summaries"
+        ref_key = f"{source_type}:{int(ref_id)}"
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(f"DELETE FROM {table} WHERE rowid = ?", (int(ref_id),))
+                deleted = cursor.rowcount > 0
+                cursor.execute("DELETE FROM memory_metadata WHERE ref_key = ?", (ref_key,))
+                conn.commit()
+                return deleted
+        except Exception:
+            return False
+
     # ---------------------------------------------------------
     # Phase 4: Experience Memory
     # ---------------------------------------------------------

@@ -11,6 +11,7 @@ class ProjectMemory:
         self.file = PROJECTS_FILE
 
         print(f"[ProjectMemory] Using file: {self.file}")
+        os.makedirs(os.path.dirname(os.path.abspath(self.file)), exist_ok=True)
 
         if not os.path.exists(self.file):
 
@@ -82,6 +83,20 @@ class ProjectMemory:
                 json.dump(data, f, indent=4)
 
     def load(self):
+        try:
+            with open(self.file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
 
-        with open(self.file, "r") as f:
-            return json.load(f)
+    def remove_project(self, project: str) -> bool:
+        """Delete a tracked project entry cleanly."""
+        data = self.load()
+        target = str(project or "").strip()
+        if target in data:
+            data.pop(target, None)
+            with open(self.file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4)
+            return True
+        return False
