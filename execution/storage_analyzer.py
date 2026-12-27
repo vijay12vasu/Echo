@@ -1,0 +1,445 @@
+"""Read-only, bounded local drive and junk storage analyzer for Windows."""
+
+import ctypes
+import os
+import re
+import time
+from typing import Dict, List, Optional, Tuple
+
+import psutil
+
+
+_REPARSE_POINT_ATTR = 0x0400
+_INSTALLER_EXTS = frozenset({".exe", ".msi", ".msix", ".iso", ".zip"})
+_LARGE_INSTALLER_BYTES = 50 * 1024 * 1024
+_LARGE_FILE_BYTES = 100 * 1024 * 1024
+
+_SKIP_TREE_NAMES = frozenset({
+    "node_modules",
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "winsxs",
+    "$recycle.bin",
+    "system volume information",
+    "config.msi",
+    "windowsapps",
+    "recovery",
+    "perflogs",
+    "echo_runtime",
+    "models",
+    "database",
+    "llama_cpp",
+})
+
+_PROTECTED_ECHO_DIRS = frozenset({"models", "database", "llama_cpp", "echo_runtime"})
+_PROTECTED_OS_DIRS = ("windows", "program files", "program files (x86)", "programdata", "system volume information")
+
+
+class _SHQUERYRBINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_ulong),
+        ("i64Size", ctypes.c_int64),
+        ("i64NumItems", ctypes.c_int64),
+    ]
+
+
+def _format_size(num_bytes: int) -> str:
+    val = float(max(0, int(num_bytes)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            if unit in ("B", "KB"):
+                return f"{val:.0f} {unit}"
+            return f"{val:.2f} {unit}" if unit == "GB" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return "0 B"
+
+
+def _normalize_drive_letter(drive: str) -> str:
+    raw = str(drive or "C").strip()
+    m = re.search(r"\b([a-zA-Z])\b", raw) if len(raw) > 2 else None
+    m_colon = re.match(r"^\s*([a-zA-Z])\s*(?::|drive\b)", raw, re.IGNORECASE)
+    if m_colon:
+        return m_colon.group(1).upper()
+    if len(raw) == 1 and raw.isalpha():
+        return raw.upper()
+    if m:
+        return m.group(1).upper()
+    return "C"
+
+
+def _is_reparse_or_symlink(entry: os.DirEntry) -> bool:
+    try:
+        if entry.is_symlink():
+            return True
+        st = entry.stat(follow_symlinks=False)
+        attrs = getattr(st, "st_file_attributes", 0)
+        return bool(attrs & _REPARSE_POINT_ATTR)
+    except OSError:
+        return True
+
+
+def _is_protected_recommendation_path(path: str, *, allow_windows_temp: bool = False) -> bool:
+    """Block OS core folders and Echo's protected dirs from ever being recommended."""
+    norm = os.path.normcase(os.path.normpath(str(path or "")))
+    if not norm:
+        return True
+    parts = [p for p in re.split(r"[\\/]+", norm) if p]
+    # Check Echo protected dir names anywhere in the path segments
+    if any(seg in _PROTECTED_ECHO_DIRS for seg in parts):
+        return True
+    # Allow C:\Windows\Temp only when explicitly inspecting the Windows Temp folder itself
+    win_temp_suffix = os.path.normcase(os.path.join("windows", "temp"))
+    if allow_windows_temp and norm.endswith(win_temp_suffix):
+        return False
+    # Block protected OS subtrees (first dir segment after drive root, e.g. c:\windows)
+    for seg in parts[1:3]:
+        if seg in _PROTECTED_OS_DIRS:
+            return True
+    return False
+
+
+def _query_recycle_bin_bytes(drive_root: str) -> int:
+    if os.name != "nt":
+        return 0
+    try:
+        shell32 = ctypes.windll.shell32
+        info = _SHQUERYRBINFO()
+        info.cbSize = ctypes.sizeof(_SHQUERYRBINFO)
+        hr = shell32.SHQueryRecycleBinW(ctypes.c_wchar_p(drive_root), ctypes.byref(info))
+        if hr == 0 and info.i64Size > 0:
+            return int(info.i64Size)
+    except Exception:
+        pass
+    return 0
+
+
+def _scan_tree_bounded(
+    root: str,
+    *,
+    deadline: float,
+    max_entries: int = 12000,
+    large_file_threshold: Optional[int] = None,
+    allow_windows_temp: bool = False,
+) -> Tuple[int, List[Dict], bool]:
+    """Sum file bytes beneath `root` and optionally collect large files within budget."""
+    if not root or not os.path.isdir(root):
+        return 0, [], False
+
+    total_bytes = 0
+    large_files: List[Dict] = []
+    visited = 0
+    timed_out = False
+    stack = [root]
+
+    while stack:
+        if time.monotonic() >= deadline or visited >= max_entries:
+            timed_out = True
+            break
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    if time.monotonic() >= deadline or visited >= max_entries:
+                        timed_out = True
+                        break
+                    visited += 1
+                    try:
+                        if _is_reparse_or_symlink(entry):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            name_lower = entry.name.lower()
+                            if name_lower in _SKIP_TREE_NAMES:
+                                continue
+                            if _is_protected_recommendation_path(entry.path, allow_windows_temp=allow_windows_temp):
+                                continue
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            size = int(entry.stat(follow_symlinks=False).st_size)
+                            total_bytes += size
+                            if (
+                                large_file_threshold is not None
+                                and size >= large_file_threshold
+                                and not _is_protected_recommendation_path(entry.path, allow_windows_temp=allow_windows_temp)
+                            ):
+                                large_files.append({
+                                    "name": entry.name,
+                                    "path": entry.path,
+                                    "size_bytes": size,
+                                })
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    large_files.sort(key=lambda item: item["size_bytes"], reverse=True)
+    return total_bytes, large_files[:15], timed_out
+
+
+def _scan_downloads_installers(downloads_dir: str, *, deadline: float) -> Tuple[int, List[Dict], bool]:
+    """Scan Downloads cleanly for large installers/archives >= 50 MB without deleting anything."""
+    if not downloads_dir or not os.path.isdir(downloads_dir):
+        return 0, [], False
+    total = 0
+    matches: List[Dict] = []
+    timed_out = False
+    try:
+        with os.scandir(downloads_dir) as it:
+            for entry in it:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                try:
+                    if _is_reparse_or_symlink(entry) or not entry.is_file(follow_symlinks=False):
+                        continue
+                    ext = os.path.splitext(entry.name)[1].lower()
+                    if ext not in _INSTALLER_EXTS:
+                        continue
+                    size = int(entry.stat(follow_symlinks=False).st_size)
+                    if size >= _LARGE_INSTALLER_BYTES:
+                        total += size
+                        matches.append({"name": entry.name, "path": entry.path, "size_bytes": size})
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    matches.sort(key=lambda x: x["size_bytes"], reverse=True)
+    return total, matches[:10], timed_out
+
+
+def analyze_drive_storage(
+    drive: str = "C",
+    *,
+    home_dir: Optional[str] = None,
+    system_drive: Optional[str] = None,
+    temp_dir: Optional[str] = None,
+    local_appdata_dir: Optional[str] = None,
+    time_budget_seconds: float = 4.5,
+    include_recycle_bin: bool = True,
+) -> Dict:
+    """
+    Perform a fast, 100% read-only local analysis of drive usage, safe cleanup
+    candidates (Temp, Recycle Bin, CrashDumps, dev caches, large installers),
+    and top user folders/files under a strict time budget.
+    """
+    started = time.monotonic()
+    budget = max(0.5, min(float(time_budget_seconds), 6.0))
+    deadline = started + budget
+
+    letter = _normalize_drive_letter(drive)
+    drive_root = f"{letter}:\\"
+    if not os.path.exists(drive_root):
+        return {
+            "success": False,
+            "operation": "analyze_drive_storage",
+            "drive": f"{letter}:",
+            "message": f"Drive {letter}: does not exist or is not accessible.",
+        }
+
+    usage = psutil.disk_usage(drive_root)
+    sys_drive_raw = system_drive or os.path.splitdrive(os.environ.get("SystemRoot") or r"C:\Windows")[0] or "C:"
+    sys_letter = _normalize_drive_letter(sys_drive_raw)
+    is_system_drive = letter == sys_letter
+
+    resolved_home = os.path.abspath(home_dir or os.path.expanduser("~"))
+    resolved_local_appdata = os.path.abspath(
+        local_appdata_dir or os.environ.get("LOCALAPPDATA") or os.path.join(resolved_home, "AppData", "Local")
+    )
+    resolved_temp = os.path.abspath(
+        temp_dir or os.environ.get("TEMP") or os.path.join(resolved_local_appdata, "Temp")
+    )
+
+    safe_to_clean: List[Dict] = []
+    large_folders: List[Dict] = []
+    large_files: List[Dict] = []
+    large_downloads: List[Dict] = []
+    any_timed_out = False
+
+    # 1. Recycle Bin (fast Win32 API query)
+    if include_recycle_bin:
+        rb_bytes = _query_recycle_bin_bytes(drive_root)
+        if rb_bytes > 0:
+            safe_to_clean.append({
+                "label": f"Recycle Bin ({letter}:)",
+                "path": f"{drive_root}$Recycle.Bin",
+                "size_bytes": rb_bytes,
+            })
+
+    # 2. Safe junk & dev caches on target drive
+    cache_targets: List[Tuple[str, str, bool]] = []
+    if os.path.splitdrive(resolved_temp)[0].rstrip(":").upper() == letter:
+        cache_targets.append(("User Temp", resolved_temp, False))
+
+    if is_system_drive:
+        win_root = os.environ.get("SystemRoot") or r"C:\Windows"
+        if _normalize_drive_letter(win_root) == letter:
+            cache_targets.append(("Windows Temp", os.path.join(win_root, "Temp"), True))
+
+        if _normalize_drive_letter(resolved_local_appdata) == letter:
+            cache_targets.extend([
+                ("Crash Dumps", os.path.join(resolved_local_appdata, "CrashDumps"), False),
+                ("pip Cache", os.path.join(resolved_local_appdata, "pip", "Cache"), False),
+                ("npm Cache", os.path.join(resolved_local_appdata, "npm-cache"), False),
+                ("uv Cache", os.path.join(resolved_local_appdata, "uv", "cache"), False),
+            ])
+
+    seen_cache_paths = set()
+    for label, target_path, allow_win_temp in cache_targets:
+        if time.monotonic() >= deadline:
+            any_timed_out = True
+            break
+        norm_target = os.path.normcase(os.path.abspath(target_path))
+        if norm_target in seen_cache_paths or not os.path.isdir(target_path):
+            continue
+        seen_cache_paths.add(norm_target)
+        sub_deadline = min(deadline, time.monotonic() + 0.8)
+        sz, _, timed_out = _scan_tree_bounded(
+            target_path,
+            deadline=sub_deadline,
+            max_entries=8000,
+            allow_windows_temp=allow_win_temp,
+        )
+        any_timed_out = any_timed_out or timed_out
+        if sz > 0:
+            safe_to_clean.append({"label": label, "path": target_path, "size_bytes": sz})
+
+    # Downloads installers/archives >= 50 MB (only if user's Downloads sits on this drive)
+    downloads_path = os.path.join(resolved_home, "Downloads")
+    if (
+        os.path.isdir(downloads_path)
+        and os.path.splitdrive(downloads_path)[0].rstrip(":").upper() == letter
+        and time.monotonic() < deadline
+    ):
+        dl_bytes, dl_items, dl_timed = _scan_downloads_installers(downloads_path, deadline=deadline)
+        any_timed_out = any_timed_out or dl_timed
+        if dl_bytes > 0:
+            safe_to_clean.append({
+                "label": "Large Downloads Installers/Archives (>=50 MB)",
+                "path": downloads_path,
+                "size_bytes": dl_bytes,
+            })
+            large_downloads = dl_items
+
+    # 3. Large User Folders & Large Files (>= 100 MB)
+    folder_candidates: List[Tuple[str, str]] = []
+    if is_system_drive:
+        for folder_name in ("Downloads", "Videos", "Desktop", "Documents", "Pictures", "Music"):
+            cand = os.path.join(resolved_home, folder_name)
+            if os.path.isdir(cand) and os.path.splitdrive(cand)[0].rstrip(":").upper() == letter:
+                folder_candidates.append((folder_name, cand))
+    else:
+        try:
+            with os.scandir(drive_root) as it:
+                for entry in it:
+                    if time.monotonic() >= deadline:
+                        any_timed_out = True
+                        break
+                    try:
+                        if _is_reparse_or_symlink(entry):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name.lower() in _SKIP_TREE_NAMES:
+                                continue
+                            if _is_protected_recommendation_path(entry.path):
+                                continue
+                            folder_candidates.append((entry.name, entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            fsize = int(entry.stat(follow_symlinks=False).st_size)
+                            if fsize >= _LARGE_FILE_BYTES:
+                                large_files.append({"name": entry.name, "path": entry.path, "size_bytes": fsize})
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    if folder_candidates and time.monotonic() < deadline:
+        remaining = max(0.3, deadline - time.monotonic())
+        per_folder = max(0.25, remaining / max(1, len(folder_candidates)))
+        for label, folder_path in folder_candidates:
+            if time.monotonic() >= deadline:
+                any_timed_out = True
+                break
+            sub_deadline = min(deadline, time.monotonic() + per_folder)
+            fbytes, flarge, timed_out = _scan_tree_bounded(
+                folder_path,
+                deadline=sub_deadline,
+                max_entries=10000,
+                large_file_threshold=_LARGE_FILE_BYTES,
+            )
+            any_timed_out = any_timed_out or timed_out
+            if fbytes > 0:
+                large_folders.append({"name": label, "path": folder_path, "size_bytes": fbytes})
+            if flarge:
+                large_files.extend(flarge)
+
+    safe_to_clean.sort(key=lambda item: item["size_bytes"], reverse=True)
+    large_folders.sort(key=lambda item: item["size_bytes"], reverse=True)
+    # Deduplicate & sort large files descending
+    dedup_files = {item["path"]: item for item in large_files if not _is_protected_recommendation_path(item["path"])}
+    top_large_files = sorted(dedup_files.values(), key=lambda x: x["size_bytes"], reverse=True)[:8]
+
+    total_reclaimable = sum(item["size_bytes"] for item in safe_to_clean)
+    elapsed = round(time.monotonic() - started, 3)
+
+    total_gb = round(usage.total / (1024 ** 3), 2)
+    used_gb = round(usage.used / (1024 ** 3), 2)
+    free_gb = round(usage.free / (1024 ** 3), 2)
+
+    lines = [
+        f"**Drive {letter}: Usage**: {used_gb:.1f} GB used / {total_gb:.1f} GB total • {free_gb:.1f} GB free ({usage.percent:.1f}%)",
+        "",
+        "**Safe to Clean (Junk & Caches)**",
+    ]
+    if safe_to_clean:
+        for item in safe_to_clean[:6]:
+            lines.append(f"- {item['label']}: {_format_size(item['size_bytes'])}")
+        lines.append(f"- **Total reclaimable:** {_format_size(total_reclaimable)}")
+    else:
+        lines.append("- No significant junk or cache buildup detected.")
+
+    lines.append("")
+    lines.append("**Large Items to Review**")
+    if large_folders:
+        for folder in large_folders[:5]:
+            lines.append(f"- Folder `{folder['name']}`: {_format_size(folder['size_bytes'])}")
+    if top_large_files:
+        for fitem in top_large_files[:5]:
+            lines.append(f"- File `{fitem['name']}`: {_format_size(fitem['size_bytes'])}")
+    if large_downloads and not top_large_files:
+        for ditem in large_downloads[:3]:
+            lines.append(f"- Download `{ditem['name']}`: {_format_size(ditem['size_bytes'])}")
+    if not large_folders and not top_large_files and not large_downloads:
+        lines.append("- No large user folders or files (>=100 MB) stood out within scan bounds.")
+
+    lines.append("")
+    lines.append(
+        "Nothing was deleted automatically; protected Windows system directories and Echo folders "
+        "(models, database, llama_cpp, echo_runtime) were skipped."
+    )
+
+    return {
+        "success": True,
+        "operation": "analyze_drive_storage",
+        "drive": f"{letter}:",
+        "total_bytes": int(usage.total),
+        "used_bytes": int(usage.used),
+        "free_bytes": int(usage.free),
+        "total_gb": total_gb,
+        "used_gb": used_gb,
+        "free_gb": free_gb,
+        "percent_used": float(usage.percent),
+        "safe_to_clean": safe_to_clean,
+        "total_reclaimable_bytes": total_reclaimable,
+        "large_folders": large_folders[:8],
+        "large_files": top_large_files,
+        "large_downloads": large_downloads[:5],
+        "protected_skipped": sorted(_PROTECTED_ECHO_DIRS | set(_PROTECTED_OS_DIRS)),
+        "elapsed_seconds": elapsed,
+        "timed_out": any_timed_out,
+        "summary": "\n".join(lines),
+    }

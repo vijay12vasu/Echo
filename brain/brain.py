@@ -852,7 +852,11 @@ class Brain:
         response = fast_result[0] if isinstance(fast_result, tuple) else fast_result
         tools_used = fast_result[1] if isinstance(fast_result, tuple) and len(fast_result) > 1 else []
 
-        if getattr(self.ai, "online_provider_available", None) is False or getattr(self.ai, "force_local_mode", False):
+        if (
+            tools_used
+            or getattr(self.ai, "online_provider_available", None) is False
+            or getattr(self.ai, "force_local_mode", False)
+        ):
             prefix = "Offline • " if getattr(self.ai, "online_provider_available", None) is False else ""
             route_label = f"{prefix}Local • Tools" if tools_used else f"{prefix}Local • Deterministic"
             notify = getattr(self.ai, "_notify", None)
