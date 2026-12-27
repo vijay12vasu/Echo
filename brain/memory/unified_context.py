@@ -60,8 +60,9 @@ class UnifiedMemoryContextBuilder:
                 r"are you (?:groq|gemini|qwen|cerebras|ollama|phi4|gpt|chatgpt|claude|an?\s+ai(?:\s+language\s+model)?|a\s+bot)|"
                 r"(?:what|which)\s+(?:models?|llms?)\s+(?:do\s+you\s+use|are\s+you(?:\s+using)?)|"
                 r"what\s+model\s+are\s+you|"
-                r"who (?:created|made|built|developed|programmed|designed) (?:you|echo)|"
-                r"who(?:'s|s| is) your (?:creator|maker|developer|author))\b",
+                r"who (?:created|made|built|developed|programmed|designed|owns) (?:you|echo)|"
+                r"who (?:do you belong|are you owned) to|"
+                r"who(?:'s|s| is) your (?:creator|maker|developer|author|owner|boss))\b",
                 text,
             )
         )
@@ -409,6 +410,7 @@ class UnifiedMemoryContextBuilder:
         system_context: str = "",
         recent_events: str = "",
         internal_signals: str = "",
+        extra_context: str = "",
         include_tool_rules: bool = False,
     ) -> str:
         """Build a unified, model-agnostic prompt containing persona, summary, topics, chat, and recall."""
@@ -505,10 +507,11 @@ class UnifiedMemoryContextBuilder:
                         owner_name = raw_owner.title() if raw_owner and raw_owner.islower() else raw_owner
                 except Exception:
                     owner_name = ""
+            if not owner_name:
+                owner_name = "Vijay"
             creator_line = (
-                f"You were created by {owner_name} as his personal AI desktop companion. "
-                if owner_name
-                else ""
+                f"You were created and built by {owner_name} as his personal AI desktop companion. "
+                "Never use generic third-party phrasing like 'the developers behind this companion'. "
             )
             identity_core = identity_desc or (
                 "You are Echo, the user's single main offline-first personal AI desktop companion for Windows 11. "
@@ -561,6 +564,9 @@ class UnifiedMemoryContextBuilder:
 
         if retrieved_history:
             parts.append(f"=== RELEVANT PAST CONVERSATIONS (RETRIEVED) ===\n" + "\n".join(retrieved_history))
+
+        if extra_context:
+            parts.append(str(extra_context).strip())
 
         parts.append(f"=== USER MESSAGE ===\n{user_message}")
         parts.append(f"=== INTENT ===\n{intent_label}")

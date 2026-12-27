@@ -318,6 +318,33 @@ def _evaluate_math_prompt(prompt: str) -> Optional[str]:
     return str(value)
 
 
+_POPOUT_TARGET_RE = re.compile(
+    r"\b(?:in|into)\s+(?:a\s+)?(?:new|separate)\s+(?:chat\s*box|box|window)\b",
+    re.IGNORECASE,
+)
+
+
+def parse_popout_box_request(prompt: str) -> tuple:
+    """Detect whether the user wants output shown in a separate TempChatWindow.
+
+    Returns ``(is_popout, inner_query)`` with the pop-out suffix stripped cleanly.
+    """
+    raw = " ".join(str(prompt or "").strip().split())
+    if not raw:
+        return False, ""
+    if not _POPOUT_TARGET_RE.search(raw):
+        return False, raw
+    lowered = raw.lower()
+    # Ignore general coding/CSS questions like "how do i put a div in a new box in css?"
+    if re.match(r"^(?:how\s+(?:do|can)\s+i|why\s+does|explain\s+how\s+to|write\s+(?:html|css|code))\b", lowered):
+        if "chatbox" not in lowered and "chat box" not in lowered:
+            return False, raw
+
+    inner = _POPOUT_TARGET_RE.sub("", raw)
+    inner = re.sub(r"\s+", " ", inner).strip(" ,.-!?")
+    return True, inner
+
+
 def _extract_drive_analysis_target(prompt_clean: str, raw_prompt: str = "") -> Optional[str]:
     """Detect read-only drive/junk storage analysis queries without hijacking single deletes or capacity-only checks."""
     clean = " ".join(str(prompt_clean or "").lower().split())
@@ -1074,6 +1101,8 @@ class AIRouter:
         ordinal = r"(?:first|second|third|fourth|fifth|largest|last|[1-9](?:st|nd|rd|th)?)"
         return bool(re.fullmatch(
             rf"(?:say those names|show those again|how many(?: are there| were there)?|"
+            rf"(?:show(?:\s+me)?|repeat|display|open)\s+(?:that|the)\s+list(?:\s+again)?|"
+            rf"what(?:'s|s|\s+was)\s+(?:in\s+)?(?:that|the)\s+list|"
             rf"run that again|show me the full output|"
             rf"(?:what|which) (?:[\w.-]+ )?process (?:was|is) using (?:it|that|the port)|"
             rf"what was the size|how big is it|what about the {ordinal} one|"
@@ -1131,10 +1160,29 @@ class AIRouter:
 
         if "how many" in text:
             return str(snapshot.get("count", len(entities))), []
-        if "say those names" in text or "show those again" in text:
+        if (
+            "say those names" in text
+            or "show those again" in text
+            or re.search(r"\b(?:that|the)\s+list\b", text)
+        ):
+            if "say those names" in text:
+                if not entities:
+                    return "The previous result contained no items.", []
+                return "\n".join(f"{i}. {entity.get('name', '')}" for i, entity in enumerate(entities, 1)), []
+            structured = snapshot.get("structured_data")
+            if (
+                snapshot.get("operation") in {"analyze_drive_storage", "inspect_storage_category"}
+                and isinstance(structured, dict)
+                and structured.get("summary")
+            ):
+                return str(structured["summary"]), []
             if not entities:
                 return "The previous result contained no items.", []
-            return "\n".join(f"{i}. {entity.get('name', '')}" for i, entity in enumerate(entities, 1)), []
+            return "\n".join(
+                f"{i}. {entity.get('name', '')}"
+                + (f" — {entity['path']}" if entity.get("path") else "")
+                for i, entity in enumerate(entities, 1)
+            ), []
         show_match = re.search(r"\bfirst\s+(\d+|two|three|four|five|six|seven|eight|nine|ten)\b", text)
         if show_match and text.startswith("show"):
             count_value = show_match.group(1)
@@ -1332,7 +1380,7 @@ class AIRouter:
             return (f"{data['drive']} storage — Total: {size(data['total_bytes'])}; "
                     f"Used: {size(data['used_bytes'])}; Free: {size(data['free_bytes'])}; "
                     f"Usage: {data['usage_percent']:.1f}%.")
-        if name == "analyze_drive_storage":
+        if name in {"analyze_drive_storage", "inspect_storage_category"}:
             return data.get("summary") or raw
         if name == "find_largest_files":
             lines = [f"Largest files in {data['path']}:"]
@@ -1620,6 +1668,118 @@ class AIRouter:
 
         return None
 
+    def _has_recent_storage_context(self) -> tuple:
+        """Check whether recent tool or conversation state relates to a local drive storage scan."""
+        drive = "C"
+        has_context = False
+        latest = None
+        mem = getattr(self, "memory", None)
+        if mem and getattr(mem, "conversation", None):
+            try:
+                latest = mem.conversation.latest_tool_result(list_result=None)
+            except Exception:
+                latest = None
+        if isinstance(latest, dict):
+            snap = latest.get("result") or {}
+            op = str(snap.get("operation") or snap.get("tool") or "").lower()
+            if op in {"analyze_drive_storage", "inspect_storage_category"}:
+                has_context = True
+                structured = snap.get("structured_data")
+                if isinstance(structured, dict) and structured.get("drive"):
+                    drive = str(structured["drive"]).strip(":\\") or "C"
+        if not has_context:
+            try:
+                state = getattr(getattr(self, "conversation_state", None), "state", None)
+                if isinstance(state, dict):
+                    topic = str(state.get("current_topic") or "").lower()
+                    if "drive storage" in topic or "drive scan" in topic:
+                        has_context = True
+                        m = re.search(r"\b([a-z]):", topic)
+                        if m:
+                            drive = m.group(1).upper()
+            except Exception:
+                pass
+        return has_context, drive
+
+    def _resolve_storage_category_drilldown(self, prompt: str):
+        """Route local follow-ups about drive-scan categories (User Temp, npm Cache, etc.) cleanly to ToolExecutor."""
+        raw = " ".join(str(prompt or "").strip().split())
+        low = raw.lower()
+        if not low:
+            return None
+
+        # Never hijack genuine weather/hardware temperature questions
+        if re.search(r"\b(?:weather|cpu|gpu|laptop|room|body)\s+temp(?:erature)?\b|\btemperature\b", low):
+            if "user temp" not in low and "windows temp" not in low:
+                return None
+
+        # Skip conceptual questions unrelated to local folder inspection unless clearly tied to the list/category
+        explicit_categories = (
+            ("windows temp", "Windows Temp"),
+            ("windows\\temp", "Windows Temp"),
+            ("user temp", "User Temp"),
+            ("%temp%", "User Temp"),
+            ("crash dumps", "Crash Dumps"),
+            ("crashdumps", "Crash Dumps"),
+            ("pip cache", "pip Cache"),
+            ("npm cache", "npm Cache"),
+            ("npm-cache", "npm Cache"),
+            ("uv cache", "uv Cache"),
+            ("recycle bin", "Recycle Bin"),
+            ("large downloads", "Large Downloads Installers/Archives"),
+            ("downloads installers", "Large Downloads Installers/Archives"),
+        )
+
+        matched_category = None
+        for needle, label in explicit_categories:
+            if needle in low:
+                matched_category = label
+                break
+
+        has_storage_ctx, ctx_drive = self._has_recent_storage_context()
+        if not matched_category and has_storage_ctx:
+            # Handle shortened references or list follow-ups ("what's that temp?", "tell me about downloads")
+            has_detail_cue = bool(
+                re.search(r"\b(?:what(?:'s|s|\s+is)|details?|explain|tell\s+me\s+about|inspect|show|inside|ahow)\b", low)
+                or re.search(r"\b(?:from\s+that\s+list|that\s+one|on\s+the\s+list)\b", low)
+            )
+            if has_detail_cue:
+                weak_map = (
+                    (r"\btemp\b", "User Temp"),
+                    (r"\bdumps?\b", "Crash Dumps"),
+                    (r"\bpip\b", "pip Cache"),
+                    (r"\bnpm\b", "npm Cache"),
+                    (r"\buv\b", "uv Cache"),
+                    (r"\brecycle\b|\btrash\b", "Recycle Bin"),
+                    (r"\bdownloads?\b", "Downloads"),
+                    (r"\bvideos?\b", "Videos"),
+                    (r"\bdocuments?\b", "Documents"),
+                    (r"\bdesktop\b", "Desktop"),
+                    (r"\bpictures?\b", "Pictures"),
+                    (r"\bmusic\b", "Music"),
+                )
+                for pattern, label in weak_map:
+                    if re.search(pattern, low):
+                        matched_category = label
+                        break
+
+        if not matched_category:
+            return None
+
+        # Only trigger without storage context when user is genuinely asking to inspect/explain that local item
+        if not has_storage_ctx and not re.search(
+            r"\b(?:what(?:'s|s|\s+is)|details?|explain|tell\s+me\s+about|inspect|check|show|contents?|safe\s+to\s+delete|ahow)\b",
+            low,
+        ):
+            return None
+
+        drive_match = re.search(r"\b([a-z])\s*(?::|drive)\b", low)
+        drive = drive_match.group(1).upper() if drive_match else ctx_drive
+        return self._run_windows_tool(
+            "inspect_storage_category",
+            {"category": matched_category, "drive": drive},
+        ), ["inspect_storage_category"]
+
     def _deterministic_route(self, prompt: str):
         """Pre-router for instant local-first execution of predictable intents."""
         import re
@@ -1635,6 +1795,10 @@ class AIRouter:
         reference_result = self._resolve_result_reference(prompt)
         if reference_result:
             return reference_result
+
+        drilldown_result = self._resolve_storage_category_drilldown(prompt)
+        if drilldown_result:
+            return drilldown_result
 
         # Memory-storage and non-hardware preference recall must never fall
         # into local OS/hardware tool shortcuts (e.g. "favorite programming language").
