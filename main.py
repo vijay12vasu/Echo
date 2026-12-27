@@ -162,6 +162,8 @@ def main():
             app._restart_handoff_secret = args.secret
             app._restart_handoff_parent_pid = args.replacement_for
             app._restart_recovery = bool(args.restart_recovery)
+            if hasattr(app, "chat") and hasattr(app.chat, "set_self_restart"):
+                app.chat.set_self_restart(True)
         _startup_log("EchoUIController initialization complete")
         exit_code = app.run()
         _startup_log(f"controller event loop returned exit_code={exit_code}")

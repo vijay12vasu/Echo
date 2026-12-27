@@ -48,7 +48,8 @@ class ChromeIPCServer:
         self.pending_requests = {}
         self.ALLOWED_ACTIONS = {
             "get_state", "navigate", "new_tab", "close_tab", "list_tabs",
-            "activate_tab", "inspect_webpage", "click", "type", "read_webpage",
+            "activate_tab", "switch_tab", "get_active_tab_content",
+            "inspect_webpage", "click", "type", "read_webpage",
             "scroll_webpage", "go_back"
         }
 
@@ -258,7 +259,7 @@ class ChromeIPCServer:
             self.active_pipe = None
             state = "CLOSED"
 
-    def send_request(self, action, payload=None, timeout=5.0):
+    def send_request(self, action, payload=None, timeout=3.0):
         if not self.active_pipe or self.active_session_id is None:
             raise RuntimeError("Chrome IPC not connected or authenticated")
 

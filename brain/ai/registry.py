@@ -85,7 +85,7 @@ class CapabilityRegistry:
             tools=[
                 "open_url", "inspect_webpage", "click_web_element",
                 "type_into_web_element", "read_webpage", "scroll_webpage", 
-                "go_back", "search_web"
+                "go_back", "search_web", "chrome_get_active_page"
             ],
             requires_internet=True,
             offline_capable=False,  # Can theoretically open local HTML, but usually web
@@ -311,7 +311,9 @@ class CapabilityRegistry:
             tools=[
                 "open_url", "inspect_webpage", "click_web_element", "type_into_web_element",
                 "read_webpage", "scroll_webpage", "go_back", "search_web", "new_tab",
-                "close_tab", "list_tabs", "activate_tab", "get_browser_state"
+                "close_tab", "list_tabs", "activate_tab", "get_browser_state",
+                "chrome_list_tabs", "chrome_get_active_page", "chrome_open_tab",
+                "chrome_switch_tab", "chrome_close_tab"
             ],
             requires_internet=True,
             offline_capable=False,

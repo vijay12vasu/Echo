@@ -4,6 +4,7 @@ interfaces/qt_chat.py
 PySide6 implementation of the Echo Chat window.
 Handles dynamic resizing based on content and fluid animations.
 """
+import ctypes
 import html
 import json
 import os
@@ -12,6 +13,18 @@ import time
 import uuid
 
 import psutil
+
+
+def get_windows_boot_timestamp() -> int:
+    """Return the current Windows boot timestamp in epoch seconds."""
+    try:
+        return int(psutil.boot_time())
+    except Exception:
+        try:
+            tick_ms = ctypes.windll.kernel32.GetTickCount64()
+            return max(0, int(time.time() - (tick_ms / 1000.0)))
+        except Exception:
+            return 0
 
 from config.constants import DATABASE_DIR, UI_STATE_FILE
 from config.settings import CHAT_IDLE_CLEAR_MINUTES
@@ -125,10 +138,11 @@ class ChatWindow(QWidget):
     close_requested = Signal()  # Emitted when user presses Escape
     user_typing = Signal(bool)
 
-    def __init__(self, brain=None, ui_state_file=None):
+    def __init__(self, brain=None, ui_state_file=None, is_self_restart: bool = False):
         super().__init__()
         self.brain = brain
         self._ui_state_file = ui_state_file
+        self._is_self_restart = bool(is_self_restart)
         self._idle_clear_minutes = CHAT_IDLE_CLEAR_MINUTES
         self._restoring_history = False
         self._last_interaction_ts, self._last_boot_time = self._load_interaction_state()
@@ -161,6 +175,7 @@ class ChatWindow(QWidget):
         self.init_ui()
         self.resize(CHAT_WIDTH, MIN_CHAT_HEIGHT)
         self.anchor_center()
+        self.apply_reboot_reset_on_startup()
         self.hide()
 
     def init_ui(self):
@@ -283,6 +298,7 @@ class ChatWindow(QWidget):
     def showEvent(self, event):
         self.apply_idle_reset_if_expired()
         self._ensure_latest_exchange_loaded()
+        self._is_self_restart = False
         self._prune_to_latest_exchange()
         if not self._idle_check_timer.isActive():
             self._idle_check_timer.start()
@@ -299,12 +315,13 @@ class ChatWindow(QWidget):
         self._idle_check_timer.stop()
         super().closeEvent(event)
 
+    def set_self_restart(self, enabled: bool = True):
+        """Mark whether this instance launched via an in-session Echo self-restart handoff."""
+        self._is_self_restart = bool(enabled)
+
     @staticmethod
     def _current_boot_time() -> float:
-        try:
-            return float(psutil.boot_time())
-        except Exception:
-            return 0.0
+        return float(get_windows_boot_timestamp())
 
     def _effective_ui_state_path(self) -> str:
         return str(self._ui_state_file or UI_STATE_FILE)
@@ -323,14 +340,16 @@ class ChatWindow(QWidget):
             if not isinstance(data, dict):
                 return None, None
             raw_ts = data.get("last_interaction_ts")
-            raw_boot = data.get("last_boot_time")
+            raw_boot = data.get("windows_boot_time")
+            if raw_boot is None:
+                raw_boot = data.get("last_boot_time")
             ts = float(raw_ts) if raw_ts is not None else None
             boot = float(raw_boot) if raw_boot is not None else None
             return ts, boot
         except Exception:
             return None, None
 
-    def _save_interaction_state(self):
+    def _save_interaction_state(self, *, cleared_visible_bubbles: bool = False):
         path = self._effective_ui_state_path()
         default_prod_path = os.path.normcase(os.path.abspath(os.path.join(DATABASE_DIR, "ui_state.json")))
         target_norm = os.path.normcase(os.path.abspath(path))
@@ -346,6 +365,13 @@ class ChatWindow(QWidget):
                     data = loaded
             data["last_interaction_ts"] = self._last_interaction_ts
             data["last_boot_time"] = self._last_boot_time
+            data["windows_boot_time"] = (
+                int(self._last_boot_time)
+                if self._last_boot_time is not None
+                else get_windows_boot_timestamp()
+            )
+            if cleared_visible_bubbles:
+                data["visible_bubbles"] = []
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
         except Exception:
@@ -354,15 +380,42 @@ class ChatWindow(QWidget):
     def record_interaction(self, *, now: float = None, boot_time: float = None):
         """Record timestamp and Windows boot session of the latest live chat interaction."""
         self._last_interaction_ts = float(time.time() if now is None else now)
-        self._last_boot_time = float(self._current_boot_time() if boot_time is None else boot_time)
+        self._last_boot_time = float(int(self._current_boot_time() if boot_time is None else boot_time))
         self._save_interaction_state()
+
+    def has_windows_rebooted(self, *, boot_time: float = None) -> bool:
+        """Return True when stored Windows boot timestamp differs by >60s from current boot."""
+        cur_boot = float(self._current_boot_time() if boot_time is None else boot_time)
+        return bool(
+            self._last_boot_time is not None
+            and cur_boot > 0
+            and abs(cur_boot - self._last_boot_time) > 60.0
+        )
+
+    def apply_reboot_reset_on_startup(self, *, boot_time: float = None) -> bool:
+        """Start visible chat clean on a new Windows boot while leaving all long-term DBs intact."""
+        cur_boot = float(self._current_boot_time() if boot_time is None else boot_time)
+        if self.has_windows_rebooted(boot_time=cur_boot):
+            self.clear_chat()
+            self._history_loaded = True
+            self._last_interaction_ts = None
+            self._last_boot_time = float(int(cur_boot))
+            self._save_interaction_state(cleared_visible_bubbles=True)
+            return True
+        if self._last_boot_time is None and cur_boot > 0:
+            path = self._effective_ui_state_path()
+            if os.path.isfile(path):
+                self._last_boot_time = float(int(cur_boot))
+                self._save_interaction_state()
+        return False
 
     def should_clear_for_inactivity(self, *, now: float = None, boot_time: float = None) -> bool:
         """Return True when chat has been idle >= CHAT_IDLE_CLEAR_MINUTES or OS rebooted."""
         now_ts = float(time.time() if now is None else now)
-        cur_boot = float(self._current_boot_time() if boot_time is None else boot_time)
-        if self._last_boot_time is not None and cur_boot > 0 and abs(cur_boot - self._last_boot_time) > 5.0:
+        if self.has_windows_rebooted(boot_time=boot_time):
             return True
+        if self._is_self_restart and not self._history_loaded:
+            return False
         timeout_seconds = max(0.0, float(getattr(self, "_idle_clear_minutes", CHAT_IDLE_CLEAR_MINUTES)) * 60.0)
         if self._last_interaction_ts is not None and (now_ts - self._last_interaction_ts) >= timeout_seconds:
             return True
@@ -372,8 +425,14 @@ class ChatWindow(QWidget):
         """Clear only visible UI bubbles after idle timeout or reboot, keeping all stored memory."""
         if not self.should_clear_for_inactivity(now=now, boot_time=boot_time):
             return False
+        rebooted = self.has_windows_rebooted(boot_time=boot_time)
         self.clear_chat()
         self._history_loaded = True
+        if rebooted:
+            cur_boot = float(self._current_boot_time() if boot_time is None else boot_time)
+            self._last_boot_time = float(int(cur_boot))
+            self._last_interaction_ts = None
+            self._save_interaction_state(cleared_visible_bubbles=True)
         return True
 
     def resizeEvent(self, event):
