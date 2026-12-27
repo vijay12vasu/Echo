@@ -116,16 +116,33 @@ class LifecycleManager:
                     parent_pid, process.pid)
         return process, secret, None
 
+    @staticmethod
+    def _matches_spawned_pid(payload_pid, process):
+        """Accept either the direct spawned PID or its immediate Windows venv Python child."""
+        if payload_pid == process.pid:
+            return True
+        if getattr(process, "_resolved_child_pid", None) == payload_pid:
+            return True
+        try:
+            import psutil
+            proc = psutil.Process(int(payload_pid))
+            if proc.ppid() == process.pid and "python" in proc.name().lower():
+                process._resolved_child_pid = int(payload_pid)
+                return True
+        except Exception:
+            pass
+        return False
+
     def _wait_for_marker(self, logger, process, secret, parent_pid, stage, timeout):
         expected_path = handoff_signal_path(self.handoff_dir, secret, stage)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             payload = read_handoff_signal(self.handoff_dir, secret, stage)
             if payload is not None:
-                if (payload["process_id"] == process.pid
+                if (self._matches_spawned_pid(payload["process_id"], process)
                         and payload["parent_pid"] == parent_pid):
                     logger.info("replacement handoff stage=%s verified; parent_pid=%s replacement_pid=%s",
-                                stage, parent_pid, process.pid)
+                                stage, parent_pid, payload["process_id"])
                     return payload
                 logger.warning("rejected mismatched handoff stage=%s expected_pid=%s",
                                stage, process.pid)
@@ -146,11 +163,32 @@ class LifecycleManager:
 
     @staticmethod
     def _terminate_spawned_process(logger, process):
-        """Stop only the exact child created by this restart attempt."""
+        """Stop only the exact child (and any venv Python child) created by this restart attempt."""
+        resolved_child = getattr(process, "_resolved_child_pid", None)
+        if resolved_child and resolved_child != process.pid:
+            try:
+                import psutil
+                child = psutil.Process(int(resolved_child))
+                child.terminate()
+                child.wait(timeout=_CHILD_TERMINATE_TIMEOUT_SECONDS)
+            except Exception:
+                try:
+                    import psutil
+                    psutil.Process(int(resolved_child)).kill()
+                except Exception:
+                    pass
         if process.poll() is not None:
             return process.returncode
         logger.error("terminating unready replacement child; replacement_pid=%s", process.pid)
         try:
+            try:
+                import psutil
+                parent = psutil.Process(process.pid)
+                for grandchild in parent.children(recursive=True):
+                    if "python" in grandchild.name().lower():
+                        grandchild.terminate()
+            except Exception:
+                pass
             process.terminate()
             return process.wait(timeout=_CHILD_TERMINATE_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:

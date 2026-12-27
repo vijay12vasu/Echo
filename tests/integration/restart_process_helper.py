@@ -14,7 +14,7 @@ from PySide6.QtCore import QCoreApplication, QTimer
 
 
 def _record(path, event, **values):
-    item = {"event": event, "pid": os.getpid(), **values}
+    item = {"event": event, "pid": os.getpid(), "ppid": os.getppid(), **values}
     with open(path, "a", encoding="utf-8") as stream:
         stream.write(json.dumps(item) + "\n")
 

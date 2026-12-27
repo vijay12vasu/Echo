@@ -139,11 +139,16 @@ class StatusServer:
             return False
         
     def stop(self):
-        """Stop the status server cleanly."""
-        if self.server and self._started:
+        """Stop the status server and close its listening socket immediately."""
+        srv = self.server
+        if srv is not None:
             try:
-                self.server.shutdown()
-                self.server.server_close()
+                if self._started:
+                    srv.shutdown()
+            except Exception:
+                pass
+            try:
+                srv.server_close()
             except Exception:
                 pass
             finally:

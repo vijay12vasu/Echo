@@ -70,11 +70,12 @@ def test_restart_replaces_process_and_reaches_qt_ready_without_touching_echo_mut
     assert old_ready and old_stopped
     assert any(item.get("event") == "legacy_status_update" and
                item.get("values", {}).get("message") == "Restarting..." for item in events)
-    assert old_ready["pid"] == old_process.pid
+    assert old_ready["pid"] == old_process.pid or old_ready.get("ppid") == old_process.pid
+    old_actual_pid = old_ready["pid"]
     assert old_stopped["exit_code"] == 0
     assert replacement_ready, events
     assert replacement_exit and replacement_exit["exit_code"] == 0
-    assert replacement_ready["pid"] != old_process.pid
+    assert replacement_ready["pid"] not in (old_process.pid, old_actual_pid)
     assert replacement_ready["mutex_acquired"] is True
     assert replacement_ready["qt_event_loop_running"] is True
     assert replacement_ready["controller_initialized"] is True
@@ -87,7 +88,7 @@ def test_restart_replaces_process_and_reaches_qt_ready_without_touching_echo_mut
     assert not list(tmp_path.glob("handoff_*.ui_ready")), "readiness marker was not consumed"
 
     lifecycle_log = (tmp_path / "lifecycle.log").read_text(encoding="utf-8")
-    assert f"parent_pid={old_process.pid}" in lifecycle_log
+    assert f"parent_pid={old_actual_pid}" in lifecycle_log
     assert "old Qt shutdown requested" in lifecycle_log
     assert "replacement READY" in lifecycle_log
     assert "--secret [redacted]" in lifecycle_log
@@ -126,7 +127,7 @@ def test_replacement_failure_or_readiness_timeout_recovers_once(tmp_path, first_
     exits = [item for item in events if item.get("event") == "replacement_exit"]
     assert old_exit_code == 0
     assert len(ready) == 1, events
-    assert ready[0]["pid"] != old_process.pid
+    assert ready[0]["pid"] not in (old_process.pid, old_ready_pid) if (old_ready_pid := next((i["pid"] for i in events if i.get("event") == "old_ready"), None)) else ready[0]["pid"] != old_process.pid
     assert ready[0]["mutex_acquired"] and ready[0]["qt_event_loop_running"]
     assert len(notices) == 1 and notices[0]["pid"] == ready[0]["pid"]
     assert notices[0]["notification_type"] == "restart_recovered"

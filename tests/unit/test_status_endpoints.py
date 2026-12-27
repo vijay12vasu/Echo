@@ -150,5 +150,16 @@ class TestStatusEndpoints(unittest.TestCase):
         self.assertEqual(body, "Echo • Status unavailable")
         self.assertNotIn("secret", body)
 
+    def test_status_server_stop_closes_socket_immediately(self):
+        port = 8767
+        srv = StatusServer(port=port)
+        assert srv.start() is True
+        time.sleep(0.2)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/display-status") as resp:
+            self.assertEqual(resp.status, 200)
+        srv.stop()
+        with self.assertRaises((urllib.error.URLError, ConnectionRefusedError, OSError)):
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/display-status", timeout=1)
+
 if __name__ == '__main__':
     unittest.main()

@@ -100,6 +100,14 @@ static HANDLE g_hThread = nullptr;
 static volatile bool g_running = false;
 static int g_backoffMs = 2000;
 static const int MAX_BACKOFF_MS = 30000;
+static int g_consecutiveFailures = 0;
+static std::string g_lastDisplayStatus = "Echo Offline";
+
+struct FetchResult {
+    bool connected;
+    bool ok200;
+    std::string body;
+};
 
 // JSON parsing helpers (minimal, no external deps)
 static std::string extractJsonField(const std::string& json, const char* field) {
@@ -171,18 +179,19 @@ static int MapStateToTBPF(const std::string& state) {
 }
 
 // Fetch status from Echo's local endpoint
-static std::string FetchStatus(int connectTimeoutMs, int readTimeoutMs) {
+static FetchResult FetchStatus(int connectTimeoutMs, int readTimeoutMs) {
+    FetchResult res{false, false, ""};
     HINTERNET hSession = InternetOpenA(
         "Echo-Windhawk/1.0",
         INTERNET_OPEN_TYPE_DIRECT,
         nullptr, nullptr, 0
     );
-    if (!hSession) return "";
-    
+    if (!hSession) return res;
+
     // Set timeouts
     InternetSetOptionA(hSession, INTERNET_OPTION_CONNECT_TIMEOUT, &connectTimeoutMs, sizeof(int));
     InternetSetOptionA(hSession, INTERNET_OPTION_RECEIVE_TIMEOUT, &readTimeoutMs, sizeof(int));
-    
+
     HINTERNET hUrl = InternetOpenUrlA(
         hSession,
         "http://127.0.0.1:8765/status",
@@ -190,26 +199,42 @@ static std::string FetchStatus(int connectTimeoutMs, int readTimeoutMs) {
         INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_RELOAD,
         0
     );
-    
-    std::string result;
+
     if (hUrl) {
-        char buffer[4096]; // Bounded read buffer
-        DWORD bytesRead = 0;
-        DWORD totalRead = 0;
-        const DWORD MAX_READ = 8192; // Safety limit
-        
-        while (InternetReadFile(hUrl, buffer, sizeof(buffer) - 1, &bytesRead) && bytesRead > 0) {
-            totalRead += bytesRead;
-            if (totalRead > MAX_READ) break; // Reject oversized responses
-            buffer[bytesRead] = '\0';
-            result += buffer;
+        res.connected = true;
+        DWORD statusCode = 0;
+        DWORD statusSize = sizeof(statusCode);
+        if (HttpQueryInfoA(
+                hUrl,
+                HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
+                &statusCode,
+                &statusSize,
+                nullptr) && statusCode == 200) {
+            res.ok200 = true;
+            char buffer[4096]; // Bounded read buffer
+            DWORD bytesRead = 0;
+            DWORD totalRead = 0;
+            const DWORD MAX_READ = 8192; // Safety limit
+
+            while (InternetReadFile(hUrl, buffer, sizeof(buffer) - 1, &bytesRead) && bytesRead > 0) {
+                totalRead += bytesRead;
+                if (totalRead > MAX_READ) break; // Reject oversized responses
+                buffer[bytesRead] = '\0';
+                res.body += buffer;
+            }
         }
-        
         InternetCloseHandle(hUrl);
     }
-    
+
     InternetCloseHandle(hSession);
-    return result;
+    return res;
+}
+
+static void MarkEchoOffline(HWND hwnd) {
+    g_lastDisplayStatus = "Echo Offline";
+    if (g_pTaskbar && hwnd && IsWindow(hwnd)) {
+        g_pTaskbar->SetProgressState(hwnd, TBPF_NOPROGRESS);
+    }
 }
 
 // Worker thread
@@ -220,43 +245,45 @@ static DWORD WINAPI StatusPollerThread(LPVOID) {
             g_echoHwnd = nullptr;
             EnumWindows(FindEchoWindow, (LPARAM)&g_echoHwnd);
         }
-        
-        if (g_echoHwnd && g_pTaskbar) {
-            std::string json = FetchStatus(g_settings.connectTimeoutMs, g_settings.readTimeoutMs);
-            
-            if (!json.empty()) {
-                std::string state = extractJsonField(json, "presence_state");
-                
-                if (!state.empty() && state.length() < 64) { // Sanity check
-                    int tbpf = MapStateToTBPF(state);
-                    g_pTaskbar->SetProgressState(g_echoHwnd, (TBPFLAG)tbpf);
-                    
-                    // Set progress value for states that need it
-                    if (tbpf == TBPF_NORMAL || tbpf == TBPF_PAUSED || tbpf == TBPF_ERROR) {
-                        if (state == "completed" || state == "waiting" || state == "attention") {
-                            g_pTaskbar->SetProgressValue(g_echoHwnd, 100, 100);
-                        } else if (state == "recovering" || state == "paused") {
-                            g_pTaskbar->SetProgressValue(g_echoHwnd, 50, 100);
-                        }
+
+        FetchResult fetched = FetchStatus(g_settings.connectTimeoutMs, g_settings.readTimeoutMs);
+        std::string state = (fetched.ok200 && !fetched.body.empty())
+            ? extractJsonField(fetched.body, "presence_state")
+            : "";
+
+        if (fetched.ok200 && !state.empty() && state.length() < 64) {
+            g_consecutiveFailures = 0;
+            std::string message = extractJsonField(fetched.body, "message");
+            g_lastDisplayStatus = message.empty() ? ("Echo " + state) : ("Echo " + message);
+
+            if (g_echoHwnd && IsWindow(g_echoHwnd) && g_pTaskbar) {
+                int tbpf = MapStateToTBPF(state);
+                g_pTaskbar->SetProgressState(g_echoHwnd, (TBPFLAG)tbpf);
+
+                // Set progress value for states that need it
+                if (tbpf == TBPF_NORMAL || tbpf == TBPF_PAUSED || tbpf == TBPF_ERROR) {
+                    if (state == "completed" || state == "waiting" || state == "attention") {
+                        g_pTaskbar->SetProgressValue(g_echoHwnd, 100, 100);
+                    } else if (state == "recovering" || state == "paused") {
+                        g_pTaskbar->SetProgressValue(g_echoHwnd, 50, 100);
                     }
                 }
-                
-                // Reset backoff on success
-                g_backoffMs = g_settings.pollingIntervalMs;
-            } else {
-                // Connection failed — exponential backoff
-                g_backoffMs = min(g_backoffMs * 2, MAX_BACKOFF_MS);
-                
-                // Clear stale taskbar state when Echo is unavailable
-                if (g_echoHwnd && IsWindow(g_echoHwnd)) {
-                    g_pTaskbar->SetProgressState(g_echoHwnd, TBPF_NOPROGRESS);
-                }
             }
+
+            // Reset backoff immediately when Echo comes back online
+            g_backoffMs = g_settings.pollingIntervalMs;
+        } else {
+            g_consecutiveFailures++;
+            // Switch immediately to "Echo Offline" on connection refused, or after 2 consecutive failures
+            if (!fetched.connected || g_consecutiveFailures >= 2) {
+                MarkEchoOffline(g_echoHwnd);
+            }
+            g_backoffMs = min(g_backoffMs * 2, MAX_BACKOFF_MS);
         }
-        
+
         Sleep(g_backoffMs);
     }
-    
+
     return 0;
 }
 
