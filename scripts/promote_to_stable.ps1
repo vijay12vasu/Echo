@@ -166,38 +166,46 @@ if ($EchoTargetProcs) {
 }
 
 $StableMain = Join-Path $StableRoot "main.py"
-$LaunchMethod = "unknown"
-$TaskName = "EchoStableLauncher"
-
-try {
-    $Action = New-ScheduledTaskAction -Execute $PythonwPath -Argument "`"$StableMain`"" -WorkingDirectory $StableRoot
-    $Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-    $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
-    Register-ScheduledTask -TaskName $TaskName -Action $Action -Principal $Principal -Settings $Settings -Force | Out-Null
-    Start-ScheduledTask -TaskName $TaskName
-    $LaunchMethod = "ScheduledTask:$TaskName"
-} catch {
-    Write-Warning "Scheduled Task launch failed ($($_.Exception.Message)); falling back to Explorer shortcut launch."
-    $EchoLnk = Join-Path ([Environment]::GetFolderPath("Startup")) "Echo.lnk"
-    if (-not (Test-Path $EchoLnk)) {
-        & (Join-Path $DevRoot "install_autostart.ps1") | Out-Null
+$LaunchMethod = "ExplorerShortcut"
+$EchoLnk = Join-Path ([Environment]::GetFolderPath("Startup")) "Echo.lnk"
+$NeedsLnkUpdate = -not (Test-Path $EchoLnk)
+if (-not $NeedsLnkUpdate) {
+    try {
+        $ws = New-Object -ComObject WScript.Shell
+        $sc = $ws.CreateShortcut($EchoLnk)
+        if ($sc.TargetPath -ine $PythonwPath -or $sc.Arguments -ne "`"$StableMain`"") {
+            $NeedsLnkUpdate = $true
+        }
+    } catch {
+        $NeedsLnkUpdate = $true
     }
-    Start-Process -FilePath "explorer.exe" -ArgumentList "`"$EchoLnk`"" | Out-Null
-    $LaunchMethod = "ExplorerShortcut"
 }
+if ($NeedsLnkUpdate) {
+    & (Join-Path $DevRoot "install_autostart.ps1") | Out-Null
+}
+
+# Launch via explorer.exe so Echo runs inside the Explorer desktop process tree
+# and survives after any caller shell or CI/agent subshell exits.
+Start-Process -FilePath "explorer.exe" -ArgumentList "`"$EchoLnk`"" | Out-Null
 
 $LaunchedProc = $null
 $WaitUntil = (Get-Date).AddSeconds(6)
 while ((Get-Date) -lt $WaitUntil) {
     $LaunchedProc = Get-CimInstance Win32_Process -Filter "name LIKE 'python%'" -ErrorAction SilentlyContinue |
         Where-Object { [string]$_.CommandLine -like "*echo_stable*main.py*" } |
-        Select-Object -First 1
+        Select-Object -Last 1
     if ($LaunchedProc) { break }
     Start-Sleep -Milliseconds 300
 }
 
 if ($LaunchedProc) {
-    Write-Host "Launched detached stable Echo via $LaunchMethod : PID $($LaunchedProc.ProcessId) -> $PythonwPath `"$StableMain`""
+    Start-Sleep -Seconds 2
+    $StillAlive = Get-Process -Id $LaunchedProc.ProcessId -ErrorAction SilentlyContinue
+    if ($StillAlive) {
+        Write-Host "Launched detached stable Echo via $LaunchMethod : PID $($LaunchedProc.ProcessId) -> $PythonwPath `"$StableMain`""
+    } else {
+        throw "Detached Echo process exited unexpectedly right after launch."
+    }
 } else {
-    Write-Host "Triggered detached launch via $LaunchMethod -> $PythonwPath `"$StableMain`""
+    throw "Failed to observe detached stable Echo process after Explorer launch."
 }
