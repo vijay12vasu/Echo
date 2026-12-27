@@ -48,8 +48,8 @@ def build_tool_result_snapshot(tool_name, arguments, result, success=True, creat
     list_result = False
 
     if isinstance(data, dict):
-        items = (data.get("files") or data.get("folders") or data.get("matches") or data.get("processes")
-                 or data.get("connections")
+        items = (data.get("items") or data.get("files") or data.get("folders") or data.get("matches")
+                 or data.get("drives") or data.get("processes") or data.get("connections")
                  or data.get("tabs") or data.get("adapters") or data.get("services") or data.get("applications")
                  or data.get("programs") or data.get("events") or data.get("tasks") or data.get("dns_servers"))
         if isinstance(items, list):
@@ -259,6 +259,26 @@ def build_tool_result_snapshot(tool_name, arguments, result, success=True, creat
                                     entity_path, 1, operation, created_at,
                                     {"deleted": True} if tool_name.startswith("delete_") else {"changed": True}))
 
+    primary_path = ""
+    folder_path = ""
+    if isinstance(data, dict):
+        primary_path = str(data.get("primary_path") or data.get("path") or path or "")
+        folder_path = str(data.get("folder_path") or (
+            primary_path if operation in {
+                "inspect_storage_category", "browse_folder", "list_directory",
+                "create_folder", "open_folder",
+            } else ""
+        ))
+        if not folder_path and operation in {"open_in_explorer", "open_path_in_explorer"}:
+            if data.get("path_type") == "folder":
+                folder_path = primary_path
+            elif primary_path:
+                folder_path = os.path.dirname(primary_path)
+    elif path:
+        primary_path = str(path)
+        if tool_name in {"list_directory", "browse_folder", "create_folder", "open_folder"}:
+            folder_path = primary_path
+
     snapshot = {
         "tool": tool_name,
         "operation": operation,
@@ -267,6 +287,8 @@ def build_tool_result_snapshot(tool_name, arguments, result, success=True, creat
         "result": text,
         "structured_data": data if isinstance(data, (dict, list)) else None,
         "path": path,
+        "primary_path": primary_path or path,
+        "folder_path": folder_path,
         "entities": entities[:100],
         "count": data.get("match_count", data.get("count", len(entities))) if isinstance(data, dict) else len(entities),
         "list_result": list_result,

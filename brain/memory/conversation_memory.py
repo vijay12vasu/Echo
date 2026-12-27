@@ -115,6 +115,53 @@ class ConversationMemory:
                 
             return session_id, old_session_id
 
+    def recent_tool_results(self, *, operation=None, limit=5, max_age_hours=6):
+        """Return up to `limit` newest unexpired tool snapshots (most recent first)."""
+        with self._lock:
+            try:
+                with open(self.file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                return []
+        now = datetime.now(timezone.utc)
+        results = []
+        op_filter = str(operation or "").lower() if operation else None
+        for exchange in reversed(data[-20:]):
+            for result in reversed(exchange.get("tool_results", [])):
+                if op_filter and str(result.get("operation") or result.get("tool") or "").lower() != op_filter:
+                    continue
+                try:
+                    created = datetime.fromisoformat(result.get("created_at", ""))
+                    if created.tzinfo is None:
+                        created = created.replace(tzinfo=timezone.utc)
+                    expires = datetime.fromisoformat(result.get("expires_at", ""))
+                    if expires.tzinfo is None:
+                        expires = expires.replace(tzinfo=timezone.utc)
+                except (TypeError, ValueError):
+                    continue
+                if created <= now <= expires and now - created <= timedelta(hours=max_age_hours):
+                    results.append({"exchange": exchange, "result": result})
+                    if len(results) >= max(1, int(limit)):
+                        return results
+        return results
+
+    def find_tool_result(self, *, operation: str, drive: str = None, max_age_hours=6):
+        """Find the newest unexpired snapshot for a specific operation (and optional drive)."""
+        drive_norm = f"{str(drive).strip(':\\/').upper()}:" if drive else None
+        for item in self.recent_tool_results(operation=operation, limit=10, max_age_hours=max_age_hours):
+            snap = item.get("result") or {}
+            if not drive_norm:
+                return item
+            structured = snap.get("structured_data")
+            snap_drive = ""
+            if isinstance(structured, dict) and structured.get("drive"):
+                snap_drive = str(structured["drive"]).strip("\\/").upper()
+            elif snap.get("path"):
+                snap_drive = str(snap["path"])[:2].upper()
+            if snap_drive == drive_norm:
+                return item
+        return None
+
     def latest_tool_result(self, list_result=None, max_age_hours=6):
         """Return the newest unexpired structured result, optionally a list result."""
         with self._lock:

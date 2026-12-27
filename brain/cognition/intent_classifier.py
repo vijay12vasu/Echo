@@ -119,6 +119,8 @@ class IntentClassifier:
         if re.match(r"^(?:delete|remove|rename|move|copy)\s+(?:it|that|this|the file|the folder)\b", effective):
             return IntentAssessment(Intent.TASK_CONTINUATION, 0.88, emotion, referent_available=True)
         if re.match(r"^(?:open|show)\s+(?:it|that|this|the file)\b", effective):
+            if re.search(r"\b(?:path|folder|directory|explorer|list|names)\b", effective):
+                return IntentAssessment(Intent.TASK_CONTINUATION, 0.9, emotion, referent_available=True)
             if recent_file_count > 1:
                 return IntentAssessment(Intent.CLARIFICATION, 0.93, emotion, reason="ambiguous recent file results")
             if has_recent_file_result:

@@ -216,6 +216,7 @@ class ChatWindow(QWidget):
         self.messages_container = QWidget()
         self.messages_container.setStyleSheet("background: transparent;")
         self.messages_layout = QVBoxLayout(self.messages_container)
+        self.messages_layout.setContentsMargins(0, 6, 0, 6)
         self.messages_layout.setAlignment(Qt.AlignTop)
         self.messages_layout.setSpacing(10)
         
@@ -636,7 +637,10 @@ class ChatWindow(QWidget):
             content_h = max(content_h, bubble_sum)
         composer_h = max(60, self.composer.sizeHint().height() if hasattr(self, 'composer') else 60)
         status_h = (self.status_label.sizeHint().height() + 6) if self.status_label.isVisible() else 0
-        target_h = content_h + composer_h + status_h + 35
+        header_h = 0
+        if hasattr(self, "temp_header") and self.temp_header is not None and not self.temp_header.isHidden():
+            header_h = max(28, self.temp_header.sizeHint().height()) + 8
+        target_h = content_h + composer_h + status_h + header_h + 38
         return max(MIN_CHAT_HEIGHT, min(target_h, MAX_CHAT_HEIGHT))
 
     def _apply_stream_geometry(self):
@@ -901,6 +905,7 @@ class TempChatWindow(ChatWindow):
             }
         """)
         self.container_layout.setContentsMargins(15, 12, 15, 15)
+        self.container_layout.setSpacing(6)
 
         # Compact draggable header bar with badge and close button
         self.temp_header = QWidget(self.container)
