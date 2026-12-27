@@ -346,26 +346,69 @@ def parse_popout_box_request(prompt: str) -> tuple:
 
 
 def parse_casual_box_request(prompt: str) -> int:
-    """Detect casual blank Temp box creation requests and return count (1..6), or 0 if not matched."""
+    """Detect casual blank Temp box creation requests across flexible word orders and common typos."""
     raw = " ".join(str(prompt or "").lower().strip().rstrip(".!?").split())
     if not raw:
         return 0
-    if "chrome" in raw or "browser" in raw:
-        return 0
-    word_nums = {"a": 1, "an": 1, "one": 1, "another": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6}
-    m_multi = re.fullmatch(
-        r"(?:please\s+)?(?:create|open|make|launch|spawn|start)\s+"
-        r"(?:(\d+|one|two|three|four|five|six|a|an|another)\s+)?"
-        r"(?:new\s+|extra\s+|separate\s+|temp(?:orary)?\s+){0,2}(?:chat\s*box(?:es)?|box(?:es)?|temp\s*tabs?|tabs?)",
+    raw = re.sub(
+        r"^(?:(?:hey|hi|hello)\s+)?(?:echo\s+)?(?:please\s+|can you\s+|could you\s+|would you\s+)+",
+        "",
         raw,
-    )
-    if m_multi:
-        token = m_multi.group(1) or "1"
-        count = int(token) if token.isdigit() else word_nums.get(token, 1)
-        return max(1, min(6, count))
-    if raw in {"new box", "new chatbox", "new temp box", "another box", "open another box"}:
-        return 1
-    return 0
+    ).strip()
+    tokens = raw.split()
+    if not tokens or len(tokens) > 8:
+        return 0
+
+    blocked = {
+        "chrome", "browser", "url", "website", "google", "youtube", "firefox", "edge",
+        "settings", "explorer", "folder", "folders", "file", "files", "drive", "drives",
+        "in", "into", "from", "of", "about", "for", "with", "close", "list",
+    }
+    if any(tok in blocked for tok in tokens):
+        return 0
+
+    verbs = {"create", "open", "make", "launch", "spawn", "start", "add", "give", "show"}
+    fillers = {"me", "us", "up", "a", "an", "another", "one"}
+    modifiers = {"new", "extra", "separate", "blank", "empty", "temp", "temporary", "echo", "chat"}
+    counts = {
+        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+        "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6,
+    }
+    strict_nouns = {
+        "box", "boxes", "boox", "booxes", "boxx", "boxxes",
+        "chatbox", "chatboxes", "chatboox", "chatbooxes", "chatboxx", "chatboxxes",
+    }
+    qualified_nouns = {"tab", "tabs", "window", "windows"}
+    allowed = verbs | fillers | modifiers | set(counts.keys()) | strict_nouns | qualified_nouns
+
+    if not all(tok in allowed for tok in tokens):
+        return 0
+
+    has_strict = any(tok in strict_nouns for tok in tokens)
+    has_qualified = any(tok in qualified_nouns for tok in tokens)
+    if not (has_strict or has_qualified):
+        return 0
+
+    has_verb = any(tok in verbs for tok in tokens)
+    has_new_or_temp = any(tok in {"new", "another", "temp", "temporary", "echo"} for tok in tokens)
+    if not (has_verb or has_new_or_temp):
+        return 0
+
+    if has_qualified and not has_strict:
+        has_qualifier = any(tok in {"temp", "temporary", "echo", "chat"} for tok in tokens)
+        if not has_qualifier and not (
+            has_verb and "new" in tokens and any(t in {"tab", "tabs"} for t in tokens)
+        ):
+            return 0
+
+    # Treat "one" as count 1 cleanly; digits/words 2..6 override count
+    count = 1
+    for tok in tokens:
+        if tok in counts:
+            count = counts[tok]
+            if count > 1:
+                break
+    return max(1, min(6, count))
 
 
 def parse_temp_box_leader_command(prompt: str) -> Optional[dict]:
@@ -376,30 +419,34 @@ def parse_temp_box_leader_command(prompt: str) -> Optional[dict]:
     if "chrome" in raw or "browser" in raw:
         return None
 
+    noun_pat = r"(?:chat\s*box(?:es)?|chatboox(?:es)?|box(?:es)?|boox(?:es)?|tabs?)"
     if re.fullmatch(
-        r"(?:list|show|what(?:'s|s|\s+are)?)\s+(?:all\s+|currently\s+)?(?:open\s+)?(?:temp(?:orary)?\s+)?(?:chat\s*boxes|boxes|tabs)(?:\s+(?:are\s+)?open)?",
+        rf"(?:list|show|what(?:'s|s|\s+are)?)\s+(?:all\s+|currently\s+)?(?:open\s+)?(?:temp(?:orary)?\s+)?{noun_pat}(?:\s+(?:are\s+)?open)?",
         raw,
     ) or raw in {"what boxes are open", "which boxes are open", "what tabs are open"}:
         return {"action": "list"}
 
     if re.fullmatch(
-        r"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:all\s+|every\s+)(?:the\s+|open\s+)?(?:extra\s+|temp(?:orary)?\s+)?(?:chat\s*boxes|boxes|tabs)",
+        rf"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:all\s+|every\s+)(?:the\s+|open\s+)?(?:extra\s+|temp(?:orary)?\s+)?{noun_pat}",
         raw,
     ):
         return {"action": "close_all"}
 
     m_num = re.fullmatch(
-        r"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:the\s+)?(?:temp(?:orary)?\s+)?(?:chat\s*box|box|tab)\s+#?(\d+)",
+        rf"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:the\s+)?(?:temp(?:orary)?\s+)?{noun_pat}\s+#?(\d+)",
         raw,
     )
     if m_num:
         return {"action": "close_one", "box_number": int(m_num.group(1))}
 
-    if re.fullmatch(r"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:the\s+)?(?:last|latest|newest)\s+(?:temp(?:orary)?\s+)?(?:chat\s*box|box|tab)", raw):
+    if re.fullmatch(
+        rf"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:the\s+)?(?:last|latest|newest)\s+(?:temp(?:orary)?\s+)?{noun_pat}",
+        raw,
+    ):
         return {"action": "close_one", "selector": "last"}
 
     m_named = re.fullmatch(
-        r"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:the\s+)?(.+?)\s+(?:chat\s*box|box|tab)",
+        rf"(?:please\s+)?(?:close|dismiss|remove|shut)\s+(?:the\s+)?(.+?)\s+{noun_pat}",
         raw,
     )
     if m_named:
@@ -2016,6 +2063,27 @@ class AIRouter:
             ), ["clear_storage_category"]
         return None
 
+    def _resolve_task_failure_question(self, prompt: str):
+        """Answer 'why failed?' / 'what failed?' using the latest recorded task failure."""
+        low = " ".join(str(prompt or "").lower().strip().rstrip(".!?").split())
+        if not low:
+            return None
+        if not re.fullmatch(
+            r"(?:why\s+(?:did\s+(?:it|that|the\s+task)\s+)?fail(?:ed)?|"
+            r"why\s+(?:was\s+(?:it|that)\s+)?failed|"
+            r"what\s+failed|what\s+went\s+wrong|what\s+(?:was|is)\s+the\s+(?:error|failure)|"
+            r"reason\s+(?:for|of)\s+(?:the\s+)?(?:failure|error))",
+            low,
+        ):
+            return None
+        conv = getattr(getattr(self, "memory", None), "conversation", None)
+        getter = getattr(conv, "latest_task_failure", None) if conv else None
+        failure = getter() if callable(getter) else None
+        if isinstance(failure, dict) and failure.get("error"):
+            task_label = str(failure.get("task") or "the recent task").strip()
+            return f"The task (`{task_label}`) failed because: {failure['error']}", ["task_failure_memory"]
+        return None
+
     def _deterministic_route(self, prompt: str):
         """Pre-router for instant local-first execution of predictable intents."""
         import re
@@ -2031,6 +2099,10 @@ class AIRouter:
         reference_result = self._resolve_result_reference(prompt)
         if reference_result:
             return reference_result
+
+        failure_result = self._resolve_task_failure_question(prompt)
+        if failure_result:
+            return failure_result
 
         clear_storage_result = self._resolve_storage_clear_followup(prompt)
         if clear_storage_result:

@@ -562,6 +562,22 @@ class ChatWindow(QWidget):
         self.append_message(self._restart_notice)
 
     @Slot(str)
+    def replace_latest_working_bubble(self, text: str):
+        """Replace an in-progress task placeholder bubble with its terminal status/error."""
+        text = str(text or "").strip()
+        if not text:
+            return
+        bubble = getattr(self, "_last_assistant_bubble", None)
+        if isinstance(bubble, MessageBubble):
+            existing = str(getattr(bubble, "_text", "") or "").lower()
+            if "working on your task" in existing or "confirmation received" in existing:
+                bubble.set_text(text)
+                self.recalculate_geometry()
+                QTimer.singleShot(0, self._adjust_scroll_position)
+                return
+        self.append_message(text)
+
+    @Slot(str)
     def set_status(self, text):
         if text:
             self.status_label.setText(text)

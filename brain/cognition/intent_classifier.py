@@ -80,19 +80,26 @@ class IntentClassifier:
             r"(?:please )?(?:cancel|stop|abort) (?:that|the task|task|it|(?:the )?(?:current |active )?task)", normalized
         ):
             return IntentAssessment(Intent.CANCELLATION, 1.0, emotion)
-        if has_pending_confirmation and (
-            normalized in {
-                "no", "no thanks", "nope", "nah", "don't", "dont", "dont do",
-                "don't do it", "dont do it", "umm dont do", "um dont do",
-                "umm don't do", "um don't do", "never mind", "nevermind",
-                "leave it", "skip", "not now", "no don't", "no dont",
+        if has_pending_confirmation:
+            skeleton = re.sub(r"([a-z])\1+", r"\1", normalized.replace("'", ""))
+            cancel_exact = {
+                "no", "no thanks", "no thank you", "no need", "nope", "nah",
+                "don't", "dont", "dont do", "don't do it", "dont do it",
+                "umm dont do", "um dont do", "umm don't do", "um don't do",
+                "never mind", "nevermind", "forget it", "leave it", "skip",
+                "not now", "no don't", "no dont", "cancel", "stop", "abort",
             }
-            or re.fullmatch(
-                r"(?:(?:umm?|uhh?|no)\s+)*(?:don'?t|do\s+not)(?:\s+(?:do|run)(?:\s+(?:it|that))?)?",
-                normalized,
-            )
-        ):
-            return IntentAssessment(Intent.CANCELLATION, 0.98, emotion)
+            cancel_skeletons = {re.sub(r"([a-z])\1+", r"\1", p.replace("'", "")) for p in cancel_exact}
+            if (
+                normalized in cancel_exact
+                or skeleton in cancel_skeletons
+                or re.fullmatch(
+                    r"(?:(?:um+|uh+|no+)\s+)*(?:don'?t|do\s+not)(?:\s+(?:do|run)(?:\s+(?:it|that))?)?",
+                    normalized,
+                )
+                or re.fullmatch(r"no+\s+(?:ned|thanks?|thank\s+you|way|need)", skeleton)
+            ):
+                return IntentAssessment(Intent.CANCELLATION, 0.98, emotion)
         if normalized in self._CONFIRMATIONS and has_pending_confirmation:
             return IntentAssessment(Intent.CONFIRMATION_RESPONSE, 1.0, emotion)
         if normalized in self._CONFIRMATIONS:
