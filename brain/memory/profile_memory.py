@@ -151,6 +151,111 @@ class ProfileMemory:
         with self._lock:
             return list(self._current_preferences(self._load_raw()))
 
+    def list_entries(self):
+        """Return all visible preference and legacy user fact entries for UI inspection/editing."""
+        with self._lock:
+            raw = self._load_raw()
+            entries = []
+            seen_keys = set()
+            for item in self._current_preferences(raw):
+                k = str(item.get("key") or "").strip()
+                v = str(item.get("value") or "").strip()
+                if not k or not v:
+                    continue
+                seen_keys.add(k.lower())
+                entries.append({
+                    "key": k,
+                    "value": v,
+                    "source": str(item.get("source") or "explicit"),
+                    "updated_at": str(item.get("updated_at") or ""),
+                    "kind": "preference",
+                })
+            for k, v in raw.items():
+                if k in {self._RESERVED, self._SUMMARY_KEY, "_meta", "preferences"}:
+                    continue
+                key_str = str(k or "").strip()
+                if not key_str or key_str.lower() in seen_keys:
+                    continue
+                if isinstance(v, (dict, list)):
+                    val_str = json.dumps(v, ensure_ascii=False)
+                else:
+                    val_str = str(v or "").strip()
+                if not val_str:
+                    continue
+                if self._SECRET.search(key_str) or self._SECRET.search(val_str) or self._SECRET_VALUE.search(val_str):
+                    continue
+                entries.append({
+                    "key": key_str,
+                    "value": val_str,
+                    "source": "legacy",
+                    "updated_at": "",
+                    "kind": "legacy",
+                })
+            return entries
+
+    def upsert_entry(self, key: str, value: str, *, source: str = "manual_ui") -> bool:
+        """Create or update a profile preference/fact atomically from UI or manual edit."""
+        clean_key = " ".join(str(key or "").strip().split())
+        clean_val = " ".join(str(value or "").strip().split())
+        if not clean_key or not clean_val:
+            return False
+        if self._SECRET.search(clean_key) or self._SECRET.search(clean_val) or self._SECRET_VALUE.search(clean_val):
+            return False
+        # Remove any matching legacy top-level key before saving explicit preference
+        with self._lock:
+            raw = self._load_raw()
+            norm_target = clean_key.lower()
+            removed_legacy = False
+            for existing_k in list(raw.keys()):
+                if existing_k in {self._RESERVED, self._SUMMARY_KEY, "_meta", "preferences"}:
+                    continue
+                if str(existing_k).strip().lower() == norm_target:
+                    raw.pop(existing_k, None)
+                    removed_legacy = True
+            if removed_legacy:
+                with open(self.file, "w", encoding="utf-8") as f:
+                    json.dump(raw, f, indent=4)
+        ok = self.remember_preference(clean_key, clean_val, source="explicit", confidence=1.0)
+        if ok and source == "manual_ui":
+            with self._lock:
+                raw = self._load_raw()
+                entries = raw.get(self._RESERVED, [])
+                if isinstance(entries, list):
+                    for item in entries:
+                        if isinstance(item, dict) and item.get("key") == norm_target:
+                            item["ui_source"] = "manual_ui"
+                    with open(self.file, "w", encoding="utf-8") as f:
+                        json.dump(raw, f, indent=4)
+        return ok
+
+    def delete_entry(self, key: str) -> bool:
+        """Delete a preference or legacy user fact cleanly by key."""
+        target = " ".join(str(key or "").strip().lower().split())
+        if not target:
+            return False
+        deleted = False
+        with self._lock:
+            raw = self._load_raw()
+            entries = raw.get(self._RESERVED, [])
+            if isinstance(entries, list):
+                kept = [
+                    item for item in entries
+                    if not (isinstance(item, dict) and " ".join(str(item.get("key") or "").strip().lower().split()) == target)
+                ]
+                if len(kept) != len(entries):
+                    raw[self._RESERVED] = kept
+                    deleted = True
+            for existing_k in list(raw.keys()):
+                if existing_k in {self._RESERVED, self._SUMMARY_KEY, "_meta", "preferences"}:
+                    continue
+                if " ".join(str(existing_k).strip().lower().split()) == target:
+                    raw.pop(existing_k, None)
+                    deleted = True
+            if deleted:
+                with open(self.file, "w", encoding="utf-8") as f:
+                    json.dump(raw, f, indent=4)
+        return deleted
+
     def touch_preferences(self, keys):
         """Reinforce accessed preferences, incrementing reinforcement_count and extending TTL."""
         if isinstance(keys, str):

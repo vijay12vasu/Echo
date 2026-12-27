@@ -94,6 +94,49 @@ class ConversationState:
         self._load_state()
         return self.state
 
+    def get_snapshot(self) -> Dict[str, Any]:
+        """Return a safe copy of active topics, thread state, decisions, and unresolved issues."""
+        import copy
+        self._load_state()
+        return {
+            "topic_stack": copy.deepcopy(self.state.get("topic_stack") or []),
+            "current_topic": self.state.get("current_topic"),
+            "previous_topic": self.state.get("previous_topic"),
+            "recent_decisions": list(self.state.get("recent_decisions") or []),
+            "unresolved_issues": list(self.state.get("unresolved_issues") or []),
+        }
+
+    def remove_topic(self, topic_name: str) -> bool:
+        """Remove a single topic from topic_stack and synchronize current/previous topic."""
+        target = " ".join(str(topic_name or "").strip().lower().split())
+        if not target:
+            return False
+        self._load_state()
+        stack = list(self.state.get("topic_stack") or [])
+        kept = [
+            item for item in stack
+            if isinstance(item, dict) and " ".join(str(item.get("topic") or "").strip().lower().split()) != target
+        ]
+        changed = len(kept) != len(stack)
+        self.state["topic_stack"] = kept
+        if str(self.state.get("current_topic") or "").strip().lower() == target or changed:
+            self.state["current_topic"] = kept[0]["topic"] if kept else None
+            changed = True
+        if str(self.state.get("previous_topic") or "").strip().lower() == target or changed:
+            self.state["previous_topic"] = kept[1]["topic"] if len(kept) > 1 else None
+            changed = True
+        if changed:
+            self._save_state()
+        return changed
+
+    def clear_topics(self) -> None:
+        """Clear topic_stack, current_topic, and previous_topic cleanly."""
+        self._load_state()
+        self.state["topic_stack"] = []
+        self.state["current_topic"] = None
+        self.state["previous_topic"] = None
+        self._save_state()
+
     # ------------------------------------------------------------------
     # Focus Summary — "where we left off" for returning users
     # ------------------------------------------------------------------

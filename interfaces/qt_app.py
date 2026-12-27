@@ -24,6 +24,7 @@ from brain.ai.router import (
     parse_popout_box_request,
     parse_casual_box_request,
     parse_temp_box_leader_command,
+    parse_memory_viewer_command,
 )
 from brain.presence.engine import PresenceEngine
 from brain.presence.event_bus import PresenceEvent
@@ -431,6 +432,7 @@ class EchoUIController(QObject):
         self.chat = ChatWindow(self.brain)
         self.temp_windows = []
         self._next_box_number = 1
+        self.memory_viewer = None
         self.self_state_window = SelfStateWindow()
         
         # Setup Bridge
@@ -770,6 +772,10 @@ class EchoUIController(QObject):
         show_status_action.triggered.connect(self.self_state_window.show)
         self.tray_menu.addAction(show_status_action)
 
+        memory_action = QAction("Memory", self.tray_menu)
+        memory_action.triggered.connect(self.open_memory_viewer)
+        self.tray_menu.addAction(memory_action)
+
         self.tray_menu.addSeparator()
         quit_action = QAction("Quit", self.tray_menu)
         quit_action.triggered.connect(self.quit)
@@ -806,6 +812,17 @@ class EchoUIController(QObject):
     def handle_user_message(self, message):
         """Dispatches message to EchoUIController shortcuts or Brain scheduler."""
         gen = self.chat._conversation_gen
+
+        # 0. Instant synchronous Memory Viewer UI toggle — zero Brain/Orchestrator/LLM call
+        mem_cmd = parse_memory_viewer_command(message)
+        if mem_cmd == "open":
+            self.open_memory_viewer()
+            self.bridge.response_signal.emit("Opened Memory Viewer.", gen)
+            return
+        if mem_cmd == "close":
+            self.close_memory_viewer()
+            self.bridge.response_signal.emit("Closed Memory Viewer.", gen)
+            return
 
         # 1. Instant synchronous Temp box leader commands (close / list) — NEVER touch Chrome/Brain
         leader_cmd = parse_temp_box_leader_command(message)
@@ -987,6 +1004,27 @@ class EchoUIController(QObject):
             "tool_result": tool_snapshot,
             "prompt": inner_query or raw_message,
         }
+
+    def open_memory_viewer(self):
+        """Open (or raise & refresh) the single reusable native MemoryViewerWindow."""
+        from interfaces.qt_memory_viewer import MemoryViewerWindow
+        viewer = getattr(self, "memory_viewer", None)
+        if viewer is None:
+            viewer = MemoryViewerWindow(brain=getattr(self, "brain", None))
+            self.memory_viewer = viewer
+        else:
+            viewer.brain = getattr(self, "brain", None)
+            viewer.refresh_all()
+        viewer.show()
+        viewer.raise_()
+        viewer.activateWindow()
+        return viewer
+
+    def close_memory_viewer(self):
+        """Close/hide only the MemoryViewerWindow without hiding Main Echo."""
+        viewer = getattr(self, "memory_viewer", None)
+        if viewer is not None:
+            viewer.hide()
 
     def _on_task_failure(self, task: str, error: str, task_id: str = ""):
         """Persist background task failures cleanly so follow-ups ('why failed?') recall the exact cause."""
@@ -1334,6 +1372,11 @@ class EchoUIController(QObject):
         try:
             for w in list(getattr(self, "temp_windows", [])):
                 w.close_temp_window()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "memory_viewer", None) is not None:
+                self.memory_viewer.close()
         except Exception:
             pass
         try:
