@@ -44,6 +44,16 @@ def get_drive_info(drive: str = "C:") -> str:
         return _error("get_drive_info", "inspection_failed", exc)
 
 
+def analyze_drive_storage(drive: str = "C") -> str:
+    """Read-only, bounded analysis of local drive usage, safe junk/caches, and large user items."""
+    try:
+        from execution.storage_analyzer import analyze_drive_storage as _run_analyze_drive_storage
+        data = _run_analyze_drive_storage(drive)
+        return json.dumps(data, ensure_ascii=False)
+    except Exception as exc:
+        return _error("analyze_drive_storage", "inspection_failed", exc)
+
+
 def find_largest_files(directory: str, limit: int = 10, max_entries: int = 20000,
                        timeout_seconds: float = 5.0) -> str:
     """Find largest files with bounded traversal and no symlink/reparse recursion."""

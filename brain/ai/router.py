@@ -318,6 +318,44 @@ def _evaluate_math_prompt(prompt: str) -> Optional[str]:
     return str(value)
 
 
+def _extract_drive_analysis_target(prompt_clean: str, raw_prompt: str = "") -> Optional[str]:
+    """Detect read-only drive/junk storage analysis queries without hijacking single deletes or capacity-only checks."""
+    clean = " ".join(str(prompt_clean or "").lower().split())
+    raw = " ".join(str(raw_prompt or prompt_clean or "").lower().split())
+    if not clean:
+        return None
+
+    # Do not hijack explicit single file/folder delete commands (e.g. "delete EchoTest folder on Desktop")
+    if re.match(r"^(?:please\s+)?delete\s+(?:the\s+|my\s+)?(?!.*(?:useless|junk|unnecessary|bloat|cleanup|clean\s*up))", raw):
+        if not re.search(r"\b(?:c|d|e|f)\s*(?::|drive)\b", raw):
+            return None
+
+    has_target = bool(
+        re.search(r"\b(?:[a-z]\s+drive|my\s+drive|hard\s+drive|disk|storage)\b", clean)
+        or re.search(r"\b[a-z]:", raw)
+        or re.search(r"\b(?:analy[sz]e|scan|inspect|audit|clean\s*up)\s+(?:my\s+)?[a-z]\b", clean)
+    )
+    if not has_target:
+        return None
+
+    has_analysis_cue = bool(
+        re.search(
+            r"\b(?:analy[sz]e|scan|inspect|audit|useless|junk|need\s+to\s+delete|what\b.{0,40}\bdelete|"
+            r"filling\s+up|taking\b.{0,20}\bspace|free\s+up|clean\s*up|bloat|reclaim)\b",
+            clean,
+        )
+    )
+    if not has_analysis_cue:
+        return None
+
+    drive_match = (
+        re.search(r"\b([a-z])\s*:", raw, re.IGNORECASE)
+        or re.search(r"\b([a-z])\s+drive\b", clean, re.IGNORECASE)
+        or re.search(r"\b(?:analy[sz]e|scan|inspect|audit|clean\s*up)\s+(?:my\s+)?([a-z])\b", clean, re.IGNORECASE)
+    )
+    return drive_match.group(1).upper() if drive_match else "C"
+
+
 def _extract_delete_target(prompt: str) -> Optional[str]:
     """Parse explicit or natural-language deletion targets while preserving exact paths."""
     delete_match = re.fullmatch(r"\s*(?:please\s+)?delete\s+(.+?)\s*[.!]?\s*", str(prompt or ""), re.I)
@@ -1294,6 +1332,8 @@ class AIRouter:
             return (f"{data['drive']} storage — Total: {size(data['total_bytes'])}; "
                     f"Used: {size(data['used_bytes'])}; Free: {size(data['free_bytes'])}; "
                     f"Usage: {data['usage_percent']:.1f}%.")
+        if name == "analyze_drive_storage":
+            return data.get("summary") or raw
         if name == "find_largest_files":
             lines = [f"Largest files in {data['path']}:"]
             lines.extend(f"{i}. {item['name']} — {size(item['size_bytes'])} — {item['path']}"
@@ -1705,6 +1745,11 @@ class AIRouter:
         if "how much storage do i have" in p:
             formatted = self._format_focused_system_result(prompt, self._run_windows_tool("get_system_information", {}), "get_system_information")
             return formatted, ["get_system_information"]
+
+        if not is_conceptual:
+            analyze_drive = _extract_drive_analysis_target(p_clean, prompt)
+            if analyze_drive:
+                return self._run_windows_tool("analyze_drive_storage", {"drive": analyze_drive}), ["analyze_drive_storage"]
 
         if "largest folders" in p or "biggest folders" in p or "what is using" in p and "drive" in p or "what is using the most space" in p:
             drive = re.search(r"\b([a-z]):", p)
