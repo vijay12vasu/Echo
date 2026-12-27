@@ -346,3 +346,78 @@ def test_typo_tolerant_pending_confirmation_cancellation():
             assert "Cancelled restarting your laptop" in reply
             assert brain._pending_action is None
             mock_sub.assert_not_called()
+
+
+def test_instant_remove_unused_and_active_echo_boxes_with_disk_delete_safety(tmp_path):
+    assert parse_temp_box_leader_command("delete unused echochats") == {"action": "close_unused"}
+    assert parse_temp_box_leader_command("remove unused chatboxs") == {"action": "close_unused"}
+    assert parse_temp_box_leader_command("close unused boxes") == {"action": "close_unused"}
+    assert parse_temp_box_leader_command("clear empty echo boxes") == {"action": "close_unused"}
+    assert parse_temp_box_leader_command("remove blank chatbox") == {"action": "close_unused"}
+    assert parse_temp_box_leader_command("remove echo chatbox") == {"action": "close_one", "selector": "last"}
+    assert parse_temp_box_leader_command("delete all echochats") == {"action": "close_all"}
+    assert parse_temp_box_leader_command("remove all chatboxs") == {"action": "close_all"}
+    assert parse_temp_box_leader_command("delete box 2") == {"action": "close_one", "box_number": 2}
+    # Disk deletes must NEVER be hijacked
+    assert parse_temp_box_leader_command("delete folder unused_notes") is None
+    assert parse_temp_box_leader_command("delete report.pdf") is None
+    assert parse_temp_box_leader_command("remove file notes.txt") is None
+
+    mem = Memory()
+    main_win = ChatWindow(brain=MagicMock(memory=mem))
+    ctrl = EchoUIController.__new__(EchoUIController)
+    ctrl.chat = main_win
+    ctrl.chat_state = ChatState.VISIBLE
+    ctrl.brain = _make_brain_local(mem)
+    ctrl.brain.think = MagicMock(side_effect=AssertionError("Brain.think must NOT be called for box removal!"))
+    ctrl.brain.orchestrator = MagicMock()
+    ctrl.temp_windows = []
+    ctrl._next_box_number = 1
+    ctrl.bridge = MagicMock()
+    ctrl.bridge.response_signal = MagicMock()
+
+    # 1) Create 3 blank boxes -> "delete unused echochats" closes all 3 immediately with 0 confirmation
+    ctrl.handle_user_message("create 3 box")
+    assert len(ctrl.temp_windows) == 3
+    ctrl.handle_user_message("delete unused echochats")
+    assert len(ctrl.temp_windows) == 0
+    assert ctrl.bridge.response_signal.emit.call_args[0][0] == "Closed 3 unused boxes."
+
+    # 2) Mix 1 used box (has a message) and 2 blank boxes -> "remove unused chatboxs" closes ONLY the 2 blank boxes
+    ctrl.handle_user_message("create 3 box")
+    assert len(ctrl.temp_windows) == 3
+    active_box = ctrl.temp_windows[0]
+    active_box.append_message("keep me open", is_user=True)
+    assert active_box.is_unused() is False
+    assert ctrl.temp_windows[1].is_unused() is True
+    assert ctrl.temp_windows[2].is_unused() is True
+
+    ctrl.handle_user_message("remove unused chatboxs")
+    assert len(ctrl.temp_windows) == 1
+    assert ctrl.temp_windows[0] is active_box
+    assert ctrl.bridge.response_signal.emit.call_args[0][0] == "Closed 2 unused boxes."
+
+    # 3) "remove echo chatbox" closes the remaining active box immediately without confirmation
+    ctrl.handle_user_message("remove echo chatbox")
+    assert len(ctrl.temp_windows) == 0
+
+    # 4) "delete all echochats" also works synchronously with 0 confirmation
+    ctrl.handle_user_message("create 2 box")
+    ctrl.temp_windows[0].append_message("msg", is_user=True)
+    ctrl.handle_user_message("delete all echochats")
+    assert len(ctrl.temp_windows) == 0
+    assert ctrl.bridge.response_signal.emit.call_args[0][0] == "Closed 2 boxes."
+
+    ctrl.brain.think.assert_not_called()
+    ctrl.brain.orchestrator.execute.assert_not_called()
+    main_win.close()
+
+    # 5) Real disk delete "delete folder unused_notes" STILL goes through ToolExecutor confirmation!
+    real_brain = _make_brain_local(Memory())
+    unused_folder = tmp_path / "unused_notes"
+    unused_folder.mkdir()
+    del_reply, del_tools = real_brain.ai._deterministic_route(f"delete folder {unused_folder}")
+    assert del_tools in (["delete_folder"], ["delete_file"])
+    assert "confirmation required" in del_reply.lower()
+    assert real_brain.tool_executor.pending_action is not None
+    assert unused_folder.exists()

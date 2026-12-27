@@ -985,6 +985,19 @@ class TempChatWindow(ChatWindow):
         if len(self._temp_turns) > 4:
             self._temp_turns = self._temp_turns[-4:]
 
+    def is_unused(self) -> bool:
+        """Return True when this box has zero rendered messages and no pinned content."""
+        if str(getattr(self, "temp_context_body", "") or "").strip():
+            return False
+        if getattr(self, "_temp_turns", None):
+            return False
+        if getattr(self, "_streaming_bubbles", None):
+            return False
+        for i in range(self.messages_layout.count()):
+            if isinstance(self.messages_layout.itemAt(i).widget(), MessageBubble):
+                return False
+        return True
+
     def animate_to_height(self, h):
         if hasattr(self, 'anim') and self.anim and self.anim.state() == QPropertyAnimation.State.Running:
             self.anim.stop()
