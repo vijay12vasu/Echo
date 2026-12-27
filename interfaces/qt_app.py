@@ -796,6 +796,10 @@ class EchoUIController(QObject):
             watchdog_thread.start()
         
         _startup_log("entering Qt event loop")
+        try:
+            self.app.aboutToQuit.connect(self.quit)
+        except Exception:
+            pass
         QTimer.singleShot(0, self._mark_ready_after_event_loop)
         exit_code = self.app.exec()
         _startup_log(f"Qt event loop returned exit_code={exit_code}")
