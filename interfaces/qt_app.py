@@ -8,6 +8,7 @@ Wires up the Python Brain.
 import sys
 import threading
 import os
+import re
 import time
 import faulthandler
 from datetime import datetime
@@ -19,7 +20,11 @@ from PySide6.QtCore import QObject, Signal, Slot, Qt, QTimer, QRect, QThread
 from interfaces.qt_chat import ChatWindow, TempChatWindow, CHAT_WIDTH
 from interfaces.hotkeys import GlobalHotkey, HOTKEY_LABEL, configure_hotkey_logger
 from brain.brain import Brain
-from brain.ai.router import parse_popout_box_request
+from brain.ai.router import (
+    parse_popout_box_request,
+    parse_casual_box_request,
+    parse_temp_box_leader_command,
+)
 from brain.presence.engine import PresenceEngine
 from brain.presence.event_bus import PresenceEvent
 from brain.presence.proactive_policy import EventType
@@ -406,6 +411,7 @@ class EchoUIController(QObject):
         # UI Windows
         self.chat = ChatWindow(self.brain)
         self.temp_windows = []
+        self._next_box_number = 1
         self.self_state_window = SelfStateWindow()
         
         # Setup Bridge
@@ -684,10 +690,31 @@ class EchoUIController(QObject):
         
     @Slot()
     def request_chat_toggle(self):
-        if self.chat_state in [ChatState.HIDDEN, ChatState.HIDING]:
-            self.request_chat_show()
-        else:
+        """Toggle Main Echo AND all active TempChatWindows together as one workspace."""
+        any_temp_visible = any(w.isVisible() for w in list(getattr(self, "temp_windows", [])))
+        main_visible = self.chat_state not in [ChatState.HIDDEN, ChatState.HIDING] or self.chat.isVisible()
+        if main_visible or any_temp_visible:
             self.request_chat_hide()
+            for w in list(getattr(self, "temp_windows", [])):
+                try:
+                    w.hide()
+                except Exception:
+                    pass
+        else:
+            self.request_chat_show()
+            for w in list(getattr(self, "temp_windows", [])):
+                try:
+                    w.show()
+                    w.raise_()
+                except Exception:
+                    pass
+            try:
+                _restore_and_activate_window(
+                    self.chat,
+                    foreground_request=_request_windows_foreground if sys.platform == "win32" else None,
+                )
+            except Exception:
+                pass
 
     @Slot()
     def _on_global_hotkey(self):
@@ -766,7 +793,11 @@ class EchoUIController(QObject):
                 print(f"[EchoUI] Proactive reply recording failed: {exc}")
 
         text_lower = message.lower().strip()
-        if text_lower in ["stop", "cancel", "ok stop", "stop that", "cancel it"]:
+        has_pending = bool(
+            getattr(self.brain, "_pending_action", None)
+            or getattr(getattr(self.brain, "tool_executor", None), "pending_action", None)
+        )
+        if text_lower in ["stop", "cancel", "ok stop", "stop that", "cancel it"] and not has_pending:
             if getattr(self.brain, "orchestrator", None) and self.brain.orchestrator.has_active_run():
                 scheduler.submit(Priority.CRITICAL, self.brain.orchestrator.cancel)
                 self.bridge.response_signal.emit("⏹ Cancellation requested...", self.chat._conversation_gen)
@@ -775,8 +806,25 @@ class EchoUIController(QObject):
                 self.bridge.response_signal.emit("Nothing is currently running.", self.chat._conversation_gen)
                 return
 
-        # Immediately reflect thinking status in taskbar and UI
         gen = self.chat._conversation_gen
+        leader_cmd = parse_temp_box_leader_command(message)
+        if leader_cmd is not None:
+            reply = self.execute_temp_leader_command(leader_cmd)
+            self.bridge.response_signal.emit(reply, gen)
+            return
+
+        casual_count = parse_casual_box_request(message)
+        if casual_count > 0:
+            spawned = self.create_blank_temp_boxes(casual_count)
+            if len(spawned) == 1:
+                reply = f"Opened **Box {spawned[0].box_number}**."
+            else:
+                nums = ", ".join(f"Box {w.box_number}" for w in spawned)
+                reply = f"Opened {len(spawned)} temporary chatboxes ({nums})."
+            self.bridge.response_signal.emit(reply, gen)
+            return
+
+        # Immediately reflect thinking status in taskbar and UI
         status_manager.begin_request(gen)
         self.bridge.clear_retained_status()
         self.chat.set_status("Thinking...")
@@ -920,15 +968,76 @@ class EchoUIController(QObject):
             "prompt": inner_query or raw_message,
         }
 
+    def create_blank_temp_boxes(self, count: int = 1) -> list:
+        """Spawn 1..6 clean blank TempChatWindows cascaded neatly."""
+        n = max(1, min(6, int(count or 1)))
+        created = []
+        for _ in range(n):
+            created.append(self.open_temp_chatbox({"title": "", "body": "", "tool_result": None}))
+        return created
+
+    def execute_temp_leader_command(self, cmd: dict) -> str:
+        """Execute Main Echo leader commands (list / close_one / close_all) over TempChatWindows."""
+        action = str((cmd or {}).get("action") or "")
+        active = list(getattr(self, "temp_windows", []))
+
+        if action == "list":
+            if not active:
+                return "No temporary chatboxes are currently open."
+            lines = [f"Open temporary chatboxes ({len(active)}):"]
+            for w in active:
+                label = f"Box {w.box_number} • {w.temp_context_title}" if w.temp_context_title else f"Box {w.box_number}"
+                lines.append(f"- {label}")
+            return "\n".join(lines)
+
+        if action == "close_all":
+            if not active:
+                return "No temporary chatboxes are currently open."
+            for w in active:
+                w.close_temp_window()
+            return f"Closed {len(active)} temporary chatbox(es)."
+
+        if action == "close_one":
+            if not active:
+                return "No temporary chatboxes are currently open."
+            target = None
+            if "box_number" in cmd:
+                num = int(cmd["box_number"])
+                target = next((w for w in active if getattr(w, "box_number", None) == num), None)
+                if target is None and 1 <= num <= len(active):
+                    target = active[num - 1]
+            elif cmd.get("selector") == "last":
+                target = active[-1]
+            elif cmd.get("query"):
+                q = str(cmd["query"]).strip().lower()
+                q_norm = re.sub(r"\s+", " ", q)
+                for w in active:
+                    title_low = str(getattr(w, "temp_context_title", "") or "").lower()
+                    body_low = str(getattr(w, "temp_context_body", "") or "").lower()
+                    label_low = f"box {getattr(w, 'box_number', '')} {title_low}".strip()
+                    if q_norm in title_low or q_norm in label_low or (len(q_norm) >= 4 and q_norm in body_low[:200]):
+                        target = w
+                        break
+            if target is None:
+                return "I couldn't find an open temporary chatbox matching that."
+            label = f"Box {target.box_number} • {target.temp_context_title}" if target.temp_context_title else f"Box {target.box_number}"
+            target.close_temp_window()
+            return f"Closed {label}."
+
+        return "No matching box command."
+
     def open_temp_chatbox(self, spec: dict) -> TempChatWindow:
         """Create and show an interactive TempChatWindow cascaded neatly on screen."""
         if not isinstance(spec, dict):
             spec = {}
+        box_num = int(getattr(self, "_next_box_number", len(self.temp_windows) + 1))
+        self._next_box_number = box_num + 1
         temp_win = TempChatWindow(
             brain=self.brain,
-            title=str(spec.get("title") or "Note"),
+            title=str(spec.get("title") or ""),
             initial_body=str(spec.get("body") or ""),
             tool_result=spec.get("tool_result"),
+            box_number=box_num,
         )
         temp_win.temp_message_sent.connect(self.handle_temp_user_message)
         temp_win.temp_closed.connect(self._on_temp_window_closed)

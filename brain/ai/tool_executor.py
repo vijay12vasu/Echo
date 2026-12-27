@@ -300,14 +300,37 @@ class ToolExecutor:
             }
             if name in {"delete_file", "delete_folder"}:
                 target = safe_arguments.get("path", "the requested path")
-                confirmation_text = f"Confirmation required: delete {target}. Nothing has been deleted yet."
+                confirmation_text = (
+                    f"Confirmation required: delete {target}. Reply 'yes' to proceed or 'no' to cancel. Nothing has been deleted yet."
+                )
+            elif name == "clear_storage_category":
+                cat = safe_arguments.get("category", "User Temp")
+                drv = safe_arguments.get("drive", "C")
+                confirmation_text = (
+                    f"Confirm clearing {cat} on {drv}:? Reply 'yes' to proceed or 'no' to cancel. Nothing has been deleted yet."
+                )
+            elif name == "empty_recycle_bin":
+                drv = safe_arguments.get("drive") or "all drives"
+                confirmation_text = (
+                    f"Confirm emptying Recycle Bin ({drv})? Reply 'yes' to proceed or 'no' to cancel. Nothing has been deleted yet."
+                )
+            elif name == "restart_pc":
+                confirmation_text = (
+                    "Confirm restarting your laptop? Reply 'yes' to proceed or 'no' to cancel. Nothing has been changed yet."
+                )
+            elif name == "shutdown_pc":
+                confirmation_text = (
+                    "Confirm shutting down your laptop? Reply 'yes' to proceed or 'no' to cancel. Nothing has been changed yet."
+                )
             elif name == "execute_command":
                 confirmation_text = (
                     f"Confirmation required before running this {policy.risk.value.lower()} terminal command. "
-                    "It has not run yet."
+                    "Reply 'yes' to proceed or 'no' to cancel. It has not run yet."
                 )
             else:
-                confirmation_text = "This action requires your confirmation before it runs. Nothing has been changed yet."
+                confirmation_text = (
+                    f"Confirm running {name.replace('_', ' ')}? Reply 'yes' to proceed or 'no' to cancel. Nothing has been changed yet."
+                )
             return ActionResult(
                 success=False,
                 action=name,

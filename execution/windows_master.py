@@ -64,6 +64,16 @@ def inspect_storage_category(category: str = "User Temp", drive: str = "C") -> s
         return _error("inspect_storage_category", "inspection_failed", exc)
 
 
+def clear_storage_category(category: str = "User Temp", drive: str = "C") -> str:
+    """Safely clear an allowlisted junk/cache category (requires ToolExecutor confirmation)."""
+    try:
+        from execution.storage_analyzer import clear_storage_category as _run_clear_storage_category
+        data = _run_clear_storage_category(category, drive)
+        return json.dumps(data, ensure_ascii=False)
+    except Exception as exc:
+        return _error("clear_storage_category", "cleanup_failed", exc)
+
+
 def find_largest_files(directory: str, limit: int = 10, max_entries: int = 20000,
                        timeout_seconds: float = 5.0) -> str:
     """Find largest files with bounded traversal and no symlink/reparse recursion."""

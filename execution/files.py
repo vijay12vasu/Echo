@@ -182,6 +182,10 @@ def _known_user_folder(folder: str) -> str:
             if result == 0 and output.value:
                 resolved = output.value
                 ctypes.windll.ole32.CoTaskMemFree(output)
+                home_candidate = os.path.join(home, folder)
+                # If Windows redirected a library to a bare drive root (e.g. D:\) while ~/Folder exists, prefer ~/Folder
+                if len(resolved.rstrip("\\/")) <= 2 and os.path.isdir(home_candidate):
+                    return home_candidate
                 return resolved
         except Exception:
             pass

@@ -396,11 +396,26 @@ class Brain:
                     pending_task = str(getattr(active_runs[task_id], "original_task", "")).lower()
                     if target not in pending_task:
                         return f"I couldn't match '{target}' to the pending task, so it remains pending."
+                cancelled_pending = self._pending_action
                 self._pending_action = None
                 if task_id and self.orchestrator:
                     return self.orchestrator.cancel(task_id)
                 # A pending single action is rejected by dropping its staged
                 # confirmation; ToolExecutor never receives an execution call.
+                action_name = str((cancelled_pending or {}).get("name") or "")
+                action_args = (cancelled_pending or {}).get("arguments") or {}
+                if action_name == "restart_pc":
+                    return "Cancelled restarting your laptop. Nothing was changed."
+                if action_name == "shutdown_pc":
+                    return "Cancelled shutting down your laptop. Nothing was changed."
+                if action_name == "clear_storage_category":
+                    cat = action_args.get("category") or "the folder"
+                    return f"Cancelled clearing {cat}. Nothing was deleted."
+                if action_name == "empty_recycle_bin":
+                    return "Cancelled emptying Recycle Bin. Nothing was deleted."
+                if action_name in {"delete_file", "delete_folder"}:
+                    target_p = action_args.get("path") or "the target"
+                    return f"Cancelled deleting {target_p}. Nothing was deleted."
                 return "Cancelled. The pending action was not executed."
             if active_task_count > 1:
                 return "Which task should I cancel? There is more than one active task."

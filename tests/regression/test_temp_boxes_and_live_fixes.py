@@ -181,9 +181,10 @@ def test_temp_chat_window_isolation_cascade_and_scoped_qa(tmp_path):
 
     # Distinct visual appearance + header controls
     assert temp1.window_id != temp2.window_id
-    assert temp1.temp_badge.text() == "Temp • Drive C: Scan"
+    assert temp1.temp_badge.text() == "Box 1 • Drive C: Scan"
+    assert temp1.temp_kind_label.text() == "TEMP"
     assert temp1.temp_close_btn.text() == "✕"
-    assert "34, 211, 238" in temp1.container.styleSheet()
+    assert "rgba(255, 255, 255, 0.11)" in temp1.container.styleSheet()
 
     # Temp window never loads Main ConversationMemory[-1] or writes ui_state.json
     temp1._ensure_latest_exchange_loaded()

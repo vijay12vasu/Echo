@@ -35,7 +35,7 @@ from execution.system import (
     list_processes, get_process_info, terminate_process
 )
 from execution.windows_master import (
-    get_drive_info, analyze_drive_storage, inspect_storage_category, get_storage_overview, list_drives,
+    get_drive_info, analyze_drive_storage, inspect_storage_category, clear_storage_category, get_storage_overview, list_drives,
     find_largest_files, search_files_by_extension,
     get_top_memory_processes, get_wifi_info, get_bluetooth_status, get_audio_status, get_brightness_status,
     set_brightness, set_volume, set_mute, set_bluetooth_state, set_wifi_state, get_echo_self_status,
@@ -123,6 +123,7 @@ AVAILABLE_TOOLS = [
     get_drive_info,
     analyze_drive_storage,
     inspect_storage_category,
+    clear_storage_category,
     get_storage_overview,
     list_drives,
     find_largest_files,
@@ -1622,6 +1623,7 @@ CANONICAL_TOOL_SCHEMAS = [
     {"type": "function", "function": {"name": "get_echo_self_status", "description": "Reads Echo's own process RAM/CPU, local llama-server usage, and memory counts.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "analyze_drive_storage", "description": "Read-only bounded scan of a local drive (C:, D:, etc.) reporting safe-to-clean caches/junk/Recycle Bin and large user files/folders.", "parameters": {"type": "object", "properties": {"drive": {"type": "string", "description": "Drive letter such as C or D; defaults to C."}}, "required": [], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "inspect_storage_category", "description": "Read-only local drill-down explaining a storage or cache category (e.g. User Temp, Windows Temp, Crash Dumps, pip Cache, npm Cache, uv Cache, Recycle Bin), its path, file count, and largest items.", "parameters": {"type": "object", "properties": {"category": {"type": "string", "description": "Storage category or folder name from a drive scan."}, "drive": {"type": "string", "description": "Drive letter such as C or D; defaults to C."}}, "required": ["category"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "clear_storage_category", "description": "Safely clears an allowlisted junk or cache category (User Temp, Windows Temp, Crash Dumps, pip/npm/uv Cache, Recycle Bin); requires user confirmation.", "parameters": {"type": "object", "properties": {"category": {"type": "string", "description": "Allowlisted junk/cache category name."}, "drive": {"type": "string", "description": "Drive letter such as C or D; defaults to C."}}, "required": ["category"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "get_storage_overview", "description": "Reads storage totals and free space across all local mounted drives without internet access.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "list_drives", "description": "Lists all mounted local and external drives with letter, label, type, free/total GB.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "open_in_explorer", "description": "Opens any existing folder in Windows File Explorer or highlights a file (/select).", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "select": {"type": "boolean"}}, "required": ["path"], "additionalProperties": False}}},

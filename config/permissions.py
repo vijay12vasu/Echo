@@ -39,10 +39,11 @@ REQUIRES_CONFIRMATION = {
     "terminate_process",
     "manage_windows_service",
 
-    # Power & Destructive Trash
+    # Power & Destructive Trash / Cleanup
     "shutdown_pc",
     "restart_pc",
     "empty_recycle_bin",
+    "clear_storage_category",
 }class FileWriteRisk(str, Enum):
     CREATE_NEW_FILE = "CREATE_NEW_FILE"
     OVERWRITE_EXISTING_FILE = "OVERWRITE_EXISTING_FILE"
