@@ -437,10 +437,16 @@ def parse_temp_box_leader_command(prompt: str) -> Optional[dict]:
     tab_noun_pat = r"(?:tabs?)"
 
     if re.fullmatch(
-        rf"(?:list|show|what(?:'s|s|\s+are)?)\s+(?:all\s+|currently\s+)?(?:open\s+)?(?:temp(?:orary)?\s+|extra\s+|echo\s+)?(?:{echo_box_noun_pat}|{tab_noun_pat})(?:\s+(?:are\s+)?open)?",
+        rf"(?:list|show|what(?:'s|s|\s+are)?)\s+(?:all\s+|currently\s+)?(?:open\s+)?(?:temp(?:orary)?\s+|extra\s+|echo\s+)?{echo_box_noun_pat}(?:\s+(?:are\s+)?open)?",
         raw,
-    ) or raw in {"what boxes are open", "which boxes are open", "what tabs are open"}:
+    ) or raw in {"what boxes are open", "which boxes are open"}:
         return {"action": "list"}
+
+    if re.fullmatch(
+        rf"(?:list|show|what(?:'s|s|\s+are)?)\s+(?:all\s+|currently\s+)?(?:open\s+)?(?:temp(?:orary)?\s+|extra\s+)?{tab_noun_pat}(?:\s+(?:are\s+)?open)?",
+        raw,
+    ) or raw == "what tabs are open":
+        return {"action": "list", "requires_open_boxes": True}
 
     # Hard-lock ANY removal verb + Echo box/chatbox/echochat noun with ZERO confirmation
     close_verb = r"(?:please\s+)?(?:close|remove|delete|clear|dismiss|kill|shut)"
@@ -546,12 +552,25 @@ def _normalize_chrome_target_url(target: str) -> Optional[str]:
     return None
 
 
+_BROWSER_NAMES_PAT = r"(?:chrome|edge|brave|firefox|opera|vivaldi|browser)"
+
+
+def _browser_filter_args(browser_word: Optional[str]) -> dict:
+    b = str(browser_word or "").strip().lower()
+    if b in {"edge", "brave", "firefox", "opera", "vivaldi"}:
+        return {"browser_filter": b}
+    return {}
+
+
 def parse_chrome_intent(prompt: str) -> Optional[dict]:
-    """Parse explicit Chrome tab/page intents while preserving Echo box commands."""
+    """Parse explicit browser tab/page intents across all browsers while keeping Echo box commands isolated."""
     raw_text = str(prompt or "").strip()
     if not raw_text or "=== ATTACHMENTS ===" in raw_text:
         return None
-    if parse_casual_box_request(raw_text) > 0 or parse_temp_box_leader_command(raw_text) is not None:
+    if parse_casual_box_request(raw_text) > 0:
+        return None
+    leader_cmd = parse_temp_box_leader_command(raw_text)
+    if leader_cmd is not None and not leader_cmd.get("requires_open_boxes"):
         return None
     if parse_memory_viewer_command(raw_text) is not None:
         return None
@@ -565,83 +584,132 @@ def parse_chrome_intent(prompt: str) -> Optional[dict]:
     low_norm = re.sub(r"^(?:(?:hey|hi|hello)\s+)?(?:echo\s+)?(?:please\s+|can you\s+|could you\s+)+", "", low).strip()
     cleaned_norm = re.sub(r"^(?:(?:hey|hi|hello)\s+)?(?:echo\s+)?(?:please\s+|can you\s+|could you\s+)+", "", cleaned, flags=re.I).strip()
 
-    # 1. List Chrome tabs
-    if (
+    # 1. List tabs across all browsers or a specific browser
+    m_list = (
         re.fullmatch(
-            r"(?:list|show|what(?:'s|s|\s+are)?|tell\s+me)\s+(?:all\s+|currently\s+|currently\s+open\s+)?(?:the\s+)?(?:open\s+)?chrome\s+tabs(?:\s+are\s+open)?",
+            rf"(?:list|show|what(?:'s|s|\s+are)?|tell\s+me)\s+(?:all\s+|currently\s+|currently\s+open\s+)?(?:the\s+)?(?:open\s+)?({_BROWSER_NAMES_PAT})\s+tabs(?:\s+are\s+open)?",
             low_norm,
         )
         or re.fullmatch(
-            r"(?:what|which)\s+(?:all\s+)?tabs\s+are\s+open\s+in\s+(?:chrome|the\s+browser|browser)",
+            rf"(?:what|which)\s+(?:all\s+)?tabs\s+are\s+open(?:\s+in\s+(?:the\s+)?({_BROWSER_NAMES_PAT}))?",
             low_norm,
         )
         or re.fullmatch(
-            r"(?:list|show)\s+(?:all\s+)?(?:open\s+)?tabs\s+in\s+(?:chrome|the\s+browser|browser)",
+            rf"(?:list|show)\s+(?:all\s+)?(?:open\s+)?tabs(?:\s+in\s+(?:the\s+)?({_BROWSER_NAMES_PAT}))?",
             low_norm,
         )
-    ):
-        return {"action": "chrome_list_tabs", "args": {}}
+    )
+    if m_list:
+        b = m_list.group(1) if m_list.lastindex else None
+        return {"action": "chrome_list_tabs", "args": _browser_filter_args(b)}
 
-    # 2. Active Chrome page metadata (title + URL only)
-    if (
+    # 2. Active browser page metadata (title + URL only)
+    m_state = (
         re.fullmatch(
-            r"(?:what|which)\s+(?:page|website|webpage|site|url|chrome\s+tab|tab)\s+(?:am\s+i\s+on(?:\s+in\s+chrome)?|is\s+open(?:\s+in\s+chrome)?|is\s+active(?:\s+in\s+chrome)?)",
+            rf"(?:what|which)\s+(?:page|website|webpage|site|url|(?:{_BROWSER_NAMES_PAT}\s+)?tab)\s+(?:am\s+i\s+on|is\s+open|is\s+active)(?:\s+in\s+(?:the\s+)?({_BROWSER_NAMES_PAT}))?",
             low_norm,
         )
         or re.fullmatch(
-            r"(?:what(?:'s|s|\s+is)|show|tell\s+me)\s+(?:the\s+|my\s+)?(?:current|active)\s+(?:chrome\s+)?(?:tab|page|website|webpage|url)",
+            rf"(?:what(?:'s|s|\s+is)|show|tell\s+me)\s+(?:the\s+|my\s+)?(?:current|active)\s+(?:({_BROWSER_NAMES_PAT})\s+)?(?:tab|page|website|webpage|url)",
             low_norm,
         )
-    ):
-        return {"action": "chrome_get_active_page", "args": {"include_content": False}}
+    )
+    if m_state:
+        b = None
+        for g in (m_state.groups() or ()):
+            if g and g.lower() in {"chrome", "edge", "brave", "firefox", "opera", "vivaldi", "browser"}:
+                b = g
+        # Catch prefix like "what edge tab is open"
+        if not b:
+            bm = re.search(rf"\b({_BROWSER_NAMES_PAT})\b", low_norm)
+            if bm:
+                b = bm.group(1)
+        args = {"include_content": False}
+        args.update(_browser_filter_args(b))
+        return {"action": "chrome_get_active_page", "args": args}
 
-    # 3. Switch Chrome tab (check BEFORE open_tab so "go to <site> tab in chrome" doesn't open a new tab)
+    # 3. Switch browser tab (before open_tab so "go to <site> tab in browser" doesn't open a new tab)
     m_switch = (
-        re.fullmatch(r"(?:switch|go|focus|activate)\s+(?:to\s+)?(?:the\s+)?chrome\s+tab\s+(.+)", cleaned_norm, re.I)
-        or re.fullmatch(r"switch\s+chrome\s+tab\s+to\s+(.+)", cleaned_norm, re.I)
-        or re.fullmatch(r"(?:switch|go)\s+to\s+(?:the\s+)?(.+?)\s+chrome\s+tab", cleaned_norm, re.I)
-        or re.fullmatch(r"(?:switch\s+to|go\s+to|focus|activate|open)\s+(?:the\s+)?(.+?)\s+tab\s+in\s+chrome", cleaned_norm, re.I)
+        re.fullmatch(rf"(?:switch|go|focus|activate)\s+(?:to\s+)?(?:the\s+)?({_BROWSER_NAMES_PAT})\s+tab\s+(.+)", cleaned_norm, re.I)
+        or re.fullmatch(rf"switch\s+({_BROWSER_NAMES_PAT})\s+tab\s+to\s+(.+)", cleaned_norm, re.I)
+        or re.fullmatch(rf"(?:switch|go)\s+to\s+(?:the\s+)?(.+?)\s+({_BROWSER_NAMES_PAT})\s+tab", cleaned_norm, re.I)
+        or re.fullmatch(rf"(?:switch\s+to|go\s+to|focus|activate|open)\s+(?:the\s+)?(.+?)\s+tab\s+in\s+(?:the\s+)?({_BROWSER_NAMES_PAT})", cleaned_norm, re.I)
+        or re.fullmatch(r"(?:switch\s+to|go\s+to|focus|activate)\s+(?:the\s+)?(.+?)\s+tab", cleaned_norm, re.I)
     )
     if m_switch:
-        q = m_switch.group(1).strip().strip('"\'`')
+        groups = [g for g in m_switch.groups() if g is not None]
+        b = None
+        q = ""
+        if len(groups) == 2:
+            if groups[0].lower() in {"chrome", "edge", "brave", "firefox", "opera", "vivaldi", "browser"}:
+                b, q = groups[0], groups[1]
+            else:
+                q, b = groups[0], groups[1]
+        elif len(groups) == 1:
+            q = groups[0]
+        q = q.strip().strip('"\'`')
+        args = {}
         m_id = re.fullmatch(r"(?:id\s*|#)(\d+)", q, re.I)
         if m_id:
-            return {"action": "chrome_switch_tab", "args": {"tab_id": int(m_id.group(1))}}
-        return {"action": "chrome_switch_tab", "args": {"query": q}}
+            args["tab_id"] = int(m_id.group(1))
+        else:
+            args["query"] = q
+        args.update(_browser_filter_args(b))
+        return {"action": "chrome_switch_tab", "args": args}
 
-    # 4. Close single Chrome tab (active tab or single query-matched tab)
-    if re.fullmatch(r"close\s+(?:the\s+)?(?:current|active|this)\s+(?:chrome\s+tab|tab\s+in\s+chrome)|close\s+chrome\s+tab", low_norm):
-        return {"action": "chrome_close_tab", "args": {}}
+    # 4. Close single browser tab (never matches generic box commands)
+    m_close_cur = re.fullmatch(
+        rf"close\s+(?:the\s+)?(?:current|active|this)\s+(?:({_BROWSER_NAMES_PAT})\s+tab|tab\s+in\s+(?:the\s+)?({_BROWSER_NAMES_PAT}))|close\s+({_BROWSER_NAMES_PAT})\s+tab",
+        low_norm,
+    )
+    if m_close_cur:
+        b = next((g for g in m_close_cur.groups() if g), None)
+        return {"action": "chrome_close_tab", "args": _browser_filter_args(b)}
 
     m_close = (
-        re.fullmatch(r"close\s+(?:the\s+)?chrome\s+tab\s+(?:for\s+|matching\s+)?(.+)", cleaned_norm, re.I)
-        or re.fullmatch(r"close\s+(?:the\s+)?(.+?)\s+chrome\s+tab", cleaned_norm, re.I)
-        or re.fullmatch(r"close\s+(?:the\s+)?(.+?)\s+tab\s+in\s+chrome", cleaned_norm, re.I)
+        re.fullmatch(rf"close\s+(?:the\s+)?({_BROWSER_NAMES_PAT})\s+tab\s+(?:for\s+|matching\s+)?(.+)", cleaned_norm, re.I)
+        or re.fullmatch(rf"close\s+(?:the\s+)?(.+?)\s+({_BROWSER_NAMES_PAT})\s+tab", cleaned_norm, re.I)
+        or re.fullmatch(rf"close\s+(?:the\s+)?(.+?)\s+tab\s+in\s+(?:the\s+)?({_BROWSER_NAMES_PAT})", cleaned_norm, re.I)
     )
     if m_close:
-        q = m_close.group(1).strip().strip('"\'`')
+        g1, g2 = m_close.group(1).strip(), m_close.group(2).strip()
+        if g1.lower() in {"chrome", "edge", "brave", "firefox", "opera", "vivaldi", "browser"}:
+            b, q = g1, g2
+        else:
+            q, b = g1, g2
+        q = q.strip('"\'`')
+        args = {}
         m_id = re.fullmatch(r"(?:id\s*|#)(\d+)", q, re.I)
         if m_id:
-            return {"action": "chrome_close_tab", "args": {"tab_id": int(m_id.group(1))}}
-        return {"action": "chrome_close_tab", "args": {"query": q}}
+            args["tab_id"] = int(m_id.group(1))
+        else:
+            args["query"] = q
+        args.update(_browser_filter_args(b))
+        return {"action": "chrome_close_tab", "args": args}
 
-    # 5. Open URL/site in new Chrome tab
+    # 5. Open URL/site in browser tab
     m_open = (
-        re.fullmatch(r"(?:open|visit|launch|load|go\s+to)\s+(?:a\s+new\s+chrome\s+tab\s+(?:for|to|at|with)?\s*)?(.+?)\s+in\s+(?:a\s+new\s+)?chrome(?:\s+tab)?", cleaned_norm, re.I)
-        or re.fullmatch(r"open\s+(?:a\s+)?(?:new\s+)?chrome\s+tab\s+(?:for|to|at|with\s+)?(.+)", cleaned_norm, re.I)
+        re.fullmatch(rf"(?:open|visit|launch|load|go\s+to)\s+(?:a\s+new\s+{_BROWSER_NAMES_PAT}\s+tab\s+(?:for|to|at|with)?\s*)?(.+?)\s+in\s+(?:a\s+new\s+)?({_BROWSER_NAMES_PAT})(?:\s+tab)?", cleaned_norm, re.I)
+        or re.fullmatch(rf"open\s+(?:a\s+)?(?:new\s+)?({_BROWSER_NAMES_PAT})\s+tab\s+(?:for|to|at|with\s+)?(.+)", cleaned_norm, re.I)
     )
     if m_open:
-        target = m_open.group(1).strip()
+        g1, g2 = m_open.group(1).strip(), m_open.group(2).strip()
+        if g1.lower() in {"chrome", "edge", "brave", "firefox", "opera", "vivaldi", "browser"}:
+            b, target = g1, g2
+        else:
+            target, b = g1, g2
         if not re.search(r"\btab\s*$", target, re.I):
             normalized_url = _normalize_chrome_target_url(target)
             if normalized_url:
-                return {"action": "chrome_open_tab", "args": {"url": normalized_url}}
+                args = {"url": normalized_url}
+                args.update(_browser_filter_args(b))
+                return {"action": "chrome_open_tab", "args": args}
 
     return None
 
 
 def parse_chrome_page_qa_intent(prompt: str) -> bool:
-    """Return True when the user asks Echo to read, explain, or summarize the active Chrome page."""
+    """Return True when the user asks Echo to read, explain, or summarize the active browser page."""
     raw_text = str(prompt or "").strip()
     if not raw_text or "=== ATTACHMENTS ===" in raw_text:
         return False
@@ -653,16 +721,64 @@ def parse_chrome_page_qa_intent(prompt: str) -> bool:
     low = re.sub(r"^(?:(?:hey|hi|hello)\s+)?(?:echo\s+)?(?:please\s+|can you\s+|could you\s+)+", "", low).strip()
     return bool(
         re.match(
-            r"^(?:summarize|explain|read|review|describe)\s+(?:the\s+|this\s+|my\s+)?(?:active\s+|current\s+)?(?:chrome\s+(?:tab|page)|(?:web)?page|website|site)(?:\b|$)",
+            rf"^(?:summarize|explain|read|review|describe)\s+(?:the\s+|this\s+|my\s+)?(?:active\s+|current\s+)?(?:{_BROWSER_NAMES_PAT}\s+(?:tab|page)|(?:web)?page|website|site)(?:\b|$)",
             low,
         )
         or re.match(
-            r"^(?:what(?:'s|s|\s+is)\s+(?:written\s+)?on\s+(?:this|the)\s+(?:chrome\s+)?(?:page|tab|website)|"
-            r"what\s+does\s+(?:this|the)\s+(?:chrome\s+)?(?:page|tab|website)\s+say|"
-            r"what\s+is\s+(?:this|the)\s+(?:chrome\s+)?(?:page|tab|website)\s+about)\b",
+            rf"^(?:what(?:'s|s|\s+is)\s+(?:written\s+)?on\s+(?:this|the)\s+(?:{_BROWSER_NAMES_PAT}\s+)?(?:page|tab|website)|"
+            rf"what\s+does\s+(?:this|the)\s+(?:{_BROWSER_NAMES_PAT}\s+)?(?:page|tab|website)\s+say|"
+            rf"what\s+is\s+(?:this|the)\s+(?:{_BROWSER_NAMES_PAT}\s+)?(?:page|tab|website)\s+about)\b",
             low,
         )
     )
+
+
+def parse_file_category_query(prompt: str) -> Optional[dict]:
+    """Detect conversational file-category count/listing queries without hijacking deletes or conceptual questions."""
+    raw = " ".join(str(prompt or "").strip().rstrip(".!?").split())
+    if not raw or "=== ATTACHMENTS ===" in raw:
+        return None
+    low = raw.lower()
+    low_clean = re.sub(r"[^\w\s]", "", low).strip()
+    if _is_conceptual_explanation_query(low_clean):
+        return None
+    if re.search(r"\b(?:delete|remove|erase|rename|move|copy|create|make)\b", low_clean):
+        return None
+    # Do not hijack folder-open commands ("open downloads folder") or movie streaming/web searches
+    if re.search(r"\b(?:watch|stream|download|trailer|imdb|netflix|prime|youtube|online)\b", low_clean):
+        return None
+
+    cat_pat = (
+        r"(movies?|films?|videos?|music|songs?|audio|photos?|images?|pictures?|screenshots?|"
+        r"pdfs?(?:\s+files?)?|documents?|docs|installers?|setups?)"
+    )
+    has_cue = bool(
+        re.search(r"\b(?:how\s+many|do\s+i\s+have|have\s+i\s+got|are\s+there\s+any|find|search|scan|show|list|check|count)\b", low_clean)
+    )
+    if not has_cue:
+        return None
+    m_cat = re.search(rf"\b{cat_pat}\b", low_clean)
+    if not m_cat:
+        return None
+    # For generic "how many X do i have", ensure local laptop/drive/my/show/find ownership cues exist for non-PC-specific words
+    ownership_or_scope = bool(
+        re.search(r"\b(?:lap(?:top)?|pc|computer|drive|desktop|downloads|documents|pictures|videos|music|my|i\s+have|find\s+all|list\s+my|show\s+my|on\s+[a-z]|in\s+[a-z])\b", low_clean)
+    )
+    if not ownership_or_scope:
+        return None
+
+    cat_raw = m_cat.group(1).replace(" files", "").replace(" file", "").strip()
+    scope = "all"
+    m_scope = re.search(
+        r"\b(?:on|in|from)\s+(?:my\s+)?([a-z]\s+drive|[a-z]:|desktop|downloads|documents|pictures|videos|music)\b",
+        low,
+    )
+    if m_scope:
+        scope_tok = m_scope.group(1).strip().lower()
+        drv_m = re.fullmatch(r"([a-z])(?:\s+drive|:)", scope_tok)
+        scope = f"{drv_m.group(1).upper()}:" if drv_m else scope_tok.title()
+
+    return {"category": cat_raw, "scope": scope}
 
 
 def _extract_drive_analysis_target(prompt_clean: str, raw_prompt: str = "") -> Optional[str]:
@@ -1423,6 +1539,7 @@ class AIRouter:
         return bool(re.fullmatch(
             rf"(?:say those names|show those again|how many(?: are there| were there)?|"
             rf"(?:show(?:\s+me)?|repeat|display|open)\s+(?:that|the)\s+list(?:\s+(?:of|for)\s+[a-z](?:\s+drive|:))?(?:\s+again)?|"
+            rf"(?:list|show)\s+(?:those|them|their\s+names)|(?:what(?:'s|s|\s+are)|tell\s+me)\s+their\s+names|where\s+are\s+they|"
             rf"(?:show(?:\s+me)?|repeat|display)\s+(?:the\s+)?[a-z](?:\s+drive|:)\s+list(?:\s+again)?|"
             rf"i\s+meant\s+(?:the\s+)?[a-z](?:\s+drive|:)|"
             rf"what(?:'s|s|\s+was)\s+(?:in\s+)?(?:that|the)\s+list|"
@@ -1472,7 +1589,11 @@ class AIRouter:
                     return str(snap["result"]), []
             return self._run_windows_tool("analyze_drive_storage", {"drive": target_drive}), ["analyze_drive_storage"]
 
-        conversational = any(phrase in text for phrase in ("say those names", "show those again", "how many", "show me the first", "what about", "the first", "the second", "largest one"))
+        conversational = any(phrase in text for phrase in (
+            "say those names", "show those again", "list those", "list them",
+            "show them", "show their names", "what are their names", "where are they",
+            "how many", "show me the first", "what about", "the first", "the second", "largest one",
+        ))
         list_result = mem.conversation.latest_tool_result(list_result=True) if conversational else None
         latest = list_result or mem.conversation.latest_tool_result(list_result=None)
         if not latest:
@@ -1510,6 +1631,12 @@ class AIRouter:
         if (
             "say those names" in text
             or "show those again" in text
+            or "list those" in text
+            or "list them" in text
+            or "show them" in text
+            or "show their names" in text
+            or "their names" in text
+            or text.rstrip(".!?") == "where are they"
             or re.search(r"\b(?:that|the)\s+list\b", text)
         ):
             if "say those names" in text:
@@ -1739,7 +1866,14 @@ class AIRouter:
             return (f"{data['drive']} storage — Total: {size(data['total_bytes'])}; "
                     f"Used: {size(data['used_bytes'])}; Free: {size(data['free_bytes'])}; "
                     f"Usage: {data['usage_percent']:.1f}%.")
-        if name in {"analyze_drive_storage", "inspect_storage_category", "clear_storage_category", "list_drives", "browse_folder", "search_files_anywhere", "zip_path", "unzip_archive"}:
+        if name in {
+            "analyze_drive_storage", "inspect_storage_category", "clear_storage_category",
+            "list_drives", "browse_folder", "search_files_anywhere", "scan_user_files_by_category",
+            "zip_path", "unzip_archive",
+            "get_power_and_battery_settings", "get_display_settings", "get_startup_apps",
+            "get_connected_bluetooth_devices", "set_power_mode", "set_battery_saver",
+            "set_night_light", "set_taskbar_autohide", "set_screen_timeout",
+        }:
             return data.get("summary") or data.get("message") or raw
         if name == "open_in_explorer":
             return f"Opened in File Explorer: {data.get('path', '')}"
@@ -1951,6 +2085,65 @@ class AIRouter:
 
         matched = [line for line in lines if any(line.startswith(prefix) for prefix in prefixes)]
         return "\n".join(matched) if matched else text
+
+    def _try_settings_route(self, prompt: str, p: str, p_clean: str):
+        """Route Windows 11 live settings reads & direct local toggles deterministically."""
+        norm = " ".join(p_clean.split())
+
+        # Direct toggles first (so "turn on battery saver" doesn't hit "battery saver" read)
+        m_power = re.search(
+            r"\b(?:set|switch|change)\s+(?:my\s+)?power\s+(?:mode|plan)\s+(?:to\s+)?(power\s*saver|battery\s*saver|balanced|performance|high\s*performance|best\s*performance)\b",
+            norm,
+        )
+        if m_power:
+            raw_m = m_power.group(1).strip().replace(" ", "_")
+            mode_val = "power_saver" if ("saver" in raw_m) else ("performance" if "performance" in raw_m else "balanced")
+            return self._run_windows_tool("set_power_mode", {"mode": mode_val}), ["set_power_mode"]
+
+        if re.search(r"\b(?:turn|switch)\s+(on|off)\s+(?:the\s+|my\s+)?battery\s*saver\b", norm) or re.search(
+            r"\b(enable|disable)\s+(?:the\s+|my\s+)?battery\s*saver\b", norm
+        ):
+            enabled = bool(re.search(r"\b(?:turn\s+on|switch\s+on|enable)\b", norm))
+            return self._run_windows_tool("set_battery_saver", {"enabled": enabled}), ["set_battery_saver"]
+
+        if re.search(r"\b(?:turn|switch)\s+(on|off)\s+(?:the\s+|my\s+)?night\s*light\b", norm) or re.search(
+            r"\b(enable|disable)\s+(?:the\s+|my\s+)?night\s*light\b", norm
+        ):
+            enabled = bool(re.search(r"\b(?:turn\s+on|switch\s+on|enable)\b", norm))
+            return self._run_windows_tool("set_night_light", {"enabled": enabled}), ["set_night_light"]
+
+        if re.search(r"\b(?:auto\s*-?\s*hide\s+taskbar|taskbar\s+auto\s*-?\s*hide)\b", norm) and not re.search(r"\bopen\b.*\bsettings\b", norm):
+            enabled = not bool(re.search(r"\b(?:off|disable|stop|unhide|show)\b", norm))
+            return self._run_windows_tool("set_taskbar_autohide", {"enabled": enabled}), ["set_taskbar_autohide"]
+
+        m_timeout = re.search(
+            r"\b(?:set|change)\s+(?:the\s+|my\s+)?(?:screen|display|monitor)\s+timeout\s+(?:to\s+)?(\d+)\s*(?:minutes?|mins?|m)?\b",
+            norm,
+        )
+        if m_timeout:
+            mins = int(m_timeout.group(1))
+            return self._run_windows_tool("set_screen_timeout", {"minutes": mins}), ["set_screen_timeout"]
+
+        # Live settings inspections
+        if re.search(r"\bbattery\s*saver\b|\bpower\s+(?:mode|plan|settings)\b|\bscreen\s+timeout\b", norm) and not re.search(
+            r"\bopen\b.*\bsettings\b", norm
+        ):
+            return self._run_windows_tool("get_power_and_battery_settings", {}), ["get_power_and_battery_settings"]
+
+        if re.search(r"\b(?:refresh\s+rate|screen\s+resolution|display\s+settings|scale\s+factor|dark\s+or\s+light\s+mode)\b", norm) and not re.search(
+            r"\bopen\b.*\bsettings\b", norm
+        ):
+            return self._run_windows_tool("get_display_settings", {}), ["get_display_settings"]
+
+        if re.search(r"\b(?:what|which)\s+apps\s+run\s+(?:at|on)\s+startup\b|\bstartup\s+apps\b|\bwhat\s+runs\s+(?:at|on)\s+startup\b", norm) and not re.search(
+            r"\bopen\b.*\bsettings\b", norm
+        ):
+            return self._run_windows_tool("get_startup_apps", {}), ["get_startup_apps"]
+
+        if re.search(r"\b(?:bluetooth\s+devices|devices\s+(?:are\s+)?connected\s+(?:to|via)\s+bluetooth|paired\s+bluetooth)\b", norm):
+            return self._run_windows_tool("get_connected_bluetooth_devices", {}), ["get_connected_bluetooth_devices"]
+
+        return None
 
     def _try_hardware_control_route(self, prompt: str, p: str, p_clean: str):
         """Route explicit brightness, volume/mute, Bluetooth, and Wi-Fi control commands to tools."""
@@ -2341,6 +2534,14 @@ class AIRouter:
 
         is_conceptual = _is_conceptual_explanation_query(p_clean)
 
+        if "screen resolution" in p or "refresh rate" in p or "scale factor" in p:
+            if not is_conceptual:
+                return self._run_windows_tool("get_display_settings", {}), ["get_display_settings"]
+
+        settings_read = self._try_settings_route(prompt, p, p_clean) if not is_conceptual else None
+        if settings_read is not None:
+            return settings_read
+
         # Local Windows questions use bounded local inspection tools directly;
         # an LLM never supplies raw PowerShell or executable paths here.
         if not is_conceptual and any(term in p for term in (
@@ -2348,7 +2549,7 @@ class AIRouter:
             "system specifications", "system specs", "pc specifications", "pc specs",
             "hardware specifications", "hardware specs", "my specifications", "how much ram do i have",
             "what cpu", "which cpu", "what windows version",
-            "screen resolution", "what gpu", "which gpu",
+            "what gpu", "which gpu",
         )):
             formatted = self._format_focused_system_result(prompt, self._run_windows_tool("get_system_information", {}), "get_system_information")
             return formatted, ["get_system_information"]
@@ -2443,6 +2644,10 @@ class AIRouter:
             if analyze_drive:
                 return self._run_windows_tool("analyze_drive_storage", {"drive": analyze_drive}), ["analyze_drive_storage"]
 
+        file_cat = parse_file_category_query(prompt)
+        if file_cat is not None:
+            return self._run_windows_tool("scan_user_files_by_category", file_cat), ["scan_user_files_by_category"]
+
         if "largest folders" in p or "biggest folders" in p or "what is using" in p and "drive" in p or "what is using the most space" in p:
             drive = re.search(r"\b([a-z]):", p)
             root = f"{drive.group(1).upper()}:\\" if drive else "C:\\"
@@ -2463,7 +2668,7 @@ class AIRouter:
             return self._run_windows_tool("find_largest_files", {"directory": root, "limit": min(50, int(largest_count.group(1)))}), ["find_largest_files"]
 
         settings_match = re.search(
-            r"\b(?:open|go to)\s+(?:windows\s+)?(bluetooth|wifi|wi-fi|network|windows update|update|display|sound|audio|apps|battery|power|storage|personalization|theme|privacy|default apps|taskbar|notifications|startup|about)\s+settings\b",
+            r"\b(?:open|go to)\s+(?:windows\s+)?(night\s*light|battery\s*saver|windows\s*update|update|windows\s*defender|defender|windows\s*security|security|bluetooth|wifi|wi-fi|network|display|sound|audio|apps|battery|power|storage|personalization|theme|privacy|default\s+apps|taskbar|notifications|startup|accounts|time|accessibility|gaming|about)\s+settings\b",
             p,
         )
         if settings_match or re.fullmatch(r"\s*open settings[.!]?\s*", p):

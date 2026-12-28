@@ -269,6 +269,10 @@ def build_tool_result_snapshot(tool_name, arguments, result, success=True, creat
                 "create_folder", "open_folder",
             } else ""
         ))
+        if not folder_path and operation == "scan_user_files_by_category" and entities:
+            first_path = str(entities[0].get("path") or "")
+            if first_path:
+                folder_path = os.path.dirname(first_path)
         if not folder_path and operation in {"open_in_explorer", "open_path_in_explorer"}:
             if data.get("path_type") == "folder":
                 folder_path = primary_path

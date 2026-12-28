@@ -50,10 +50,12 @@ from execution.windows_master import (
     get_port_usage,
     find_largest_folders, find_large_files, get_folder_size, compare_text_files,
     open_windows_settings,
+    get_power_and_battery_settings, get_display_settings, get_startup_apps, get_connected_bluetooth_devices,
+    set_power_mode, set_battery_saver, set_night_light, set_taskbar_autohide, set_screen_timeout,
 )
 from execution.open_items import open_file, open_folder, open_path_in_explorer, open_in_explorer
 from execution.applications import open_folder_in_app
-from execution.files import search_local_files, browse_folder, search_files_anywhere, zip_path, unzip_archive
+from execution.files import search_local_files, browse_folder, search_files_anywhere, scan_user_files_by_category, zip_path, unzip_archive
 from execution.workflow import interact_with_application, perform_cross_application_transfer, safe_click_ui, safe_type_ui
 from execution.documents import read_document_text, search_document, extract_document_metadata
 from execution.terminal import execute_command
@@ -158,6 +160,7 @@ AVAILABLE_TOOLS = [
     open_in_explorer,
     browse_folder,
     search_files_anywhere,
+    scan_user_files_by_category,
     zip_path,
     unzip_archive,
     get_system_information,
@@ -179,6 +182,15 @@ AVAILABLE_TOOLS = [
     get_folder_size,
     compare_text_files,
     open_windows_settings,
+    get_power_and_battery_settings,
+    get_display_settings,
+    get_startup_apps,
+    get_connected_bluetooth_devices,
+    set_power_mode,
+    set_battery_saver,
+    set_night_light,
+    set_taskbar_autohide,
+    set_screen_timeout,
 ]
 
 TOOL_FUNCTIONS = {tool.__name__: tool for tool in AVAILABLE_TOOLS}
@@ -316,10 +328,15 @@ CANONICAL_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "chrome_list_tabs",
-            "description": "Lists all open Chrome tabs with their IDs, titles, URLs, and active status.",
+            "description": "Lists all open tabs across Chrome profiles and supported browsers (Edge, Brave, Firefox, Opera, Vivaldi).",
             "parameters": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "browser_filter": {
+                        "type": "string",
+                        "description": "Optional browser filter: chrome, edge, brave, firefox, opera, or vivaldi."
+                    }
+                },
                 "required": []
             }
         }
@@ -328,13 +345,17 @@ CANONICAL_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "chrome_get_active_page",
-            "description": "Gets the active Chrome tab's title, URL, and sanitized readable text content.",
+            "description": "Gets the active browser tab's title, URL, and sanitized readable text content without needing an extension.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "include_content": {
                         "type": "boolean",
                         "description": "Whether to extract sanitized visible page text (capped at 12,000 chars)."
+                    },
+                    "browser_filter": {
+                        "type": "string",
+                        "description": "Optional browser filter: chrome, edge, brave, firefox, opera, or vivaldi."
                     }
                 },
                 "required": []
@@ -345,13 +366,17 @@ CANONICAL_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "chrome_open_tab",
-            "description": "Opens a validated http:// or https:// URL in a new Chrome tab.",
+            "description": "Opens a validated http:// or https:// URL in a browser tab.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {
                         "type": "string",
                         "description": "The http:// or https:// URL to open."
+                    },
+                    "browser_filter": {
+                        "type": "string",
+                        "description": "Optional target browser: chrome, edge, brave, firefox, opera, or vivaldi."
                     }
                 },
                 "required": ["url"]
@@ -362,7 +387,7 @@ CANONICAL_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "chrome_switch_tab",
-            "description": "Switches focus to an open Chrome tab by tab_id or title/URL query.",
+            "description": "Switches focus to an open browser tab by tab_id or title/URL/index query.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -372,7 +397,11 @@ CANONICAL_TOOL_SCHEMAS = [
                     },
                     "query": {
                         "type": "string",
-                        "description": "Optional case-insensitive title or URL substring."
+                        "description": "Optional case-insensitive title, URL, or tab index."
+                    },
+                    "browser_filter": {
+                        "type": "string",
+                        "description": "Optional browser filter."
                     }
                 },
                 "required": []
@@ -383,7 +412,7 @@ CANONICAL_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "chrome_close_tab",
-            "description": "Closes a single Chrome tab by tab_id, title/URL query, or the active tab if omitted.",
+            "description": "Closes ONLY a single matched browser tab by tab_id, title query, or the active tab if omitted.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -393,7 +422,11 @@ CANONICAL_TOOL_SCHEMAS = [
                     },
                     "query": {
                         "type": "string",
-                        "description": "Optional title or URL query identifying the single tab to close."
+                        "description": "Optional title query identifying the single tab to close."
+                    },
+                    "browser_filter": {
+                        "type": "string",
+                        "description": "Optional browser filter."
                     }
                 },
                 "required": []
@@ -1720,6 +1753,7 @@ CANONICAL_TOOL_SCHEMAS = [
     {"type": "function", "function": {"name": "open_in_explorer", "description": "Opens any existing folder in Windows File Explorer or highlights a file (/select).", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "select": {"type": "boolean"}}, "required": ["path"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "browse_folder", "description": "Lists subfolders and files with sizes and modified dates across any readable local/external drive or folder.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "sort_by": {"type": "string", "enum": ["name", "size", "modified"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}, "required": ["path"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "search_files_anywhere", "description": "Fast bounded search for files or folders across a specified drive/folder or across user folders and mounted drives.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "root": {"type": "string"}, "max_results": {"type": "integer", "minimum": 1, "maximum": 100}}, "required": ["query"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "scan_user_files_by_category", "description": "Fast local scanner for user files by everyday category (movies, videos, music, photos, pdfs, documents, installers) across PC drives or a specific folder/drive.", "parameters": {"type": "object", "properties": {"category": {"type": "string"}, "scope": {"type": "string"}, "max_results": {"type": "integer", "minimum": 1, "maximum": 200}, "min_size_mb": {"type": "number", "minimum": 0}}, "required": ["category"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "zip_path", "description": "Creates a zip archive from a local file or folder safely.", "parameters": {"type": "object", "properties": {"source": {"type": "string"}, "destination": {"type": "string"}}, "required": ["source"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "unzip_archive", "description": "Safely extracts a zip archive into a destination folder with Zip-Slip protection.", "parameters": {"type": "object", "properties": {"archive_path": {"type": "string"}, "destination": {"type": "string"}}, "required": ["archive_path"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "shutdown_pc", "description": "Shuts down the Windows PC after optional delay (requires user confirmation).", "parameters": {"type": "object", "properties": {"delay_seconds": {"type": "integer", "minimum": 0, "maximum": 86400}}, "required": [], "additionalProperties": False}}},
@@ -1731,5 +1765,14 @@ CANONICAL_TOOL_SCHEMAS = [
     {"type": "function", "function": {"name": "turn_off_display", "description": "Turns off the Windows display monitor.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "set_dark_mode", "description": "Toggles Windows 11 App & System Light/Dark mode.", "parameters": {"type": "object", "properties": {"enabled": {"type": "boolean"}}, "required": ["enabled"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "media_control", "description": "Sends Windows media playback controls (play_pause, next, previous, stop).", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["play_pause", "next", "previous", "stop"]}}, "required": ["action"], "additionalProperties": False}}},
-    {"type": "function", "function": {"name": "empty_recycle_bin", "description": "Empties the Windows Recycle Bin (requires user confirmation).", "parameters": {"type": "object", "properties": {"drive": {"type": "string"}}, "required": [], "additionalProperties": False}}}
+    {"type": "function", "function": {"name": "empty_recycle_bin", "description": "Empties the Windows Recycle Bin (requires user confirmation).", "parameters": {"type": "object", "properties": {"drive": {"type": "string"}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_power_and_battery_settings", "description": "Reads active Windows power plan/mode, Battery Saver state, plugged-in status, and screen/sleep timeouts.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_display_settings", "description": "Reads current screen resolution, refresh rate (Hz), scale factor, and Dark/Light theme mode.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_startup_apps", "description": "Lists apps configured to run on Windows startup (Registry Run keys and Startup folders).", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_connected_bluetooth_devices", "description": "Lists connected and paired Bluetooth devices alongside radio status.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "set_power_mode", "description": "Switches Windows power plan/mode (power_saver, balanced, performance).", "parameters": {"type": "object", "properties": {"mode": {"type": "string", "enum": ["power_saver", "balanced", "performance"]}}, "required": ["mode"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "set_battery_saver", "description": "Turns Windows Battery Saver threshold ON or OFF cleanly or opens Battery Saver settings if plugged in.", "parameters": {"type": "object", "properties": {"enabled": {"type": "boolean"}}, "required": ["enabled"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "set_night_light", "description": "Toggles Windows Night Light or opens Night Light settings if OS restricts direct toggling.", "parameters": {"type": "object", "properties": {"enabled": {"type": "boolean"}}, "required": ["enabled"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "set_taskbar_autohide", "description": "Enables or disables automatic hiding of the Windows 11 taskbar.", "parameters": {"type": "object", "properties": {"enabled": {"type": "boolean"}}, "required": ["enabled"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "set_screen_timeout", "description": "Sets AC and DC Windows display screen timeout in minutes (0 = Never).", "parameters": {"type": "object", "properties": {"minutes": {"type": "integer", "minimum": 0, "maximum": 480}}, "required": ["minutes"], "additionalProperties": False}}}
 ]

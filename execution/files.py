@@ -948,3 +948,283 @@ def unzip_archive(archive_path: str, destination: str = "") -> str:
         }, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"success": False, "operation": "unzip_archive", "message": str(exc)}, ensure_ascii=False)
+
+
+_CATEGORY_SKIP_DIRS = _SEARCH_SKIP_DIRS | frozenset({
+    "appdata",
+    "venv",
+    "echo_runtime",
+    "models",
+    "llama_cpp",
+    "$windows.~bt",
+    "recovery",
+    "msocache",
+})
+
+_FILE_CATEGORIES = {
+    "movies": {
+        "extensions": frozenset({".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".flv", ".m4v"}),
+        "default_min_bytes": 100 * 1024 * 1024,
+        "label": "movies",
+    },
+    "videos": {
+        "extensions": frozenset({".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".flv", ".m4v"}),
+        "default_min_bytes": 1 * 1024 * 1024,
+        "label": "videos",
+    },
+    "music": {
+        "extensions": frozenset({".mp3", ".flac", ".wav", ".aac", ".m4a", ".ogg", ".wma"}),
+        "default_min_bytes": 0,
+        "label": "music/audio files",
+    },
+    "photos": {
+        "extensions": frozenset({".jpg", ".jpeg", ".png", ".webp", ".heic", ".bmp", ".gif"}),
+        "default_min_bytes": 0,
+        "label": "photos/images",
+    },
+    "pdfs": {
+        "extensions": frozenset({".pdf"}),
+        "default_min_bytes": 0,
+        "label": "PDF files",
+    },
+    "documents": {
+        "extensions": frozenset({".pdf", ".docx", ".doc", ".xlsx", ".pptx", ".txt", ".md"}),
+        "default_min_bytes": 0,
+        "label": "documents",
+    },
+    "installers": {
+        "extensions": frozenset({".exe", ".msi", ".msix", ".zip", ".rar", ".7z"}),
+        "default_min_bytes": 0,
+        "label": "installers/archives",
+    },
+}
+
+_CATEGORY_ALIASES = {
+    "movie": "movies",
+    "movies": "movies",
+    "film": "movies",
+    "films": "movies",
+    "video": "videos",
+    "videos": "videos",
+    "clip": "videos",
+    "clips": "videos",
+    "music": "music",
+    "song": "music",
+    "songs": "music",
+    "audio": "music",
+    "track": "music",
+    "tracks": "music",
+    "photo": "photos",
+    "photos": "photos",
+    "image": "photos",
+    "images": "photos",
+    "picture": "photos",
+    "pictures": "photos",
+    "pic": "photos",
+    "pics": "photos",
+    "screenshot": "photos",
+    "screenshots": "photos",
+    "pdf": "pdfs",
+    "pdfs": "pdfs",
+    "document": "documents",
+    "documents": "documents",
+    "doc": "documents",
+    "docs": "documents",
+    "installer": "installers",
+    "installers": "installers",
+    "setup": "installers",
+    "setups": "installers",
+    "apps": "installers",
+}
+
+
+def _normalize_file_category(category: str) -> str:
+    raw = " ".join(str(category or "").strip().lower().split())
+    return _CATEGORY_ALIASES.get(raw, raw)
+
+
+def _get_category_scan_roots(scope: str = "all") -> tuple[str, list[str]]:
+    raw = str(scope or "all").strip().strip('"\'')
+    low = raw.lower()
+    if low in {"", "all", "*", "laptop", "my laptop", "pc", "my pc", "this pc", "computer"}:
+        roots: list[str] = []
+        home = os.path.expanduser("~")
+        if home and os.path.isdir(home):
+            roots.append(home)
+        else:
+            users_dir = r"C:\Users"
+            if os.path.isdir(users_dir):
+                roots.append(users_dir)
+        if os.name == "nt":
+            sys_drive = (os.environ.get("SystemDrive", "C:") or "C:").rstrip("\\/").upper()
+            mounted: list[str] = []
+            try:
+                import psutil
+                for part in psutil.disk_partitions(all=False):
+                    opts = str(getattr(part, "opts", "") or "").lower()
+                    if "cdrom" in opts:
+                        continue
+                    mp = str(getattr(part, "mountpoint", "") or "")
+                    if mp and mp[:2].upper() != sys_drive and os.path.isdir(mp):
+                        mounted.append(mp)
+            except Exception:
+                mounted = []
+            if not mounted:
+                for ch in "DEFGHIJKLMNOPQRSTUVWXYZ":
+                    cand = f"{ch}:\\"
+                    if f"{ch}:" != sys_drive and os.path.isdir(cand):
+                        mounted.append(cand)
+            roots.extend(mounted)
+        return "This PC", roots
+
+    m_drv = re.fullmatch(r"([a-z])(?:\s*:?\s*(?:\\|drive))?", low, re.I)
+    if m_drv:
+        drv = f"{m_drv.group(1).upper()}:\\"
+        return f"{m_drv.group(1).upper()}:", ([drv] if os.path.isdir(drv) else [])
+
+    resolved = resolve_user_path(raw)
+    return resolved, ([resolved] if os.path.isdir(resolved) else [])
+
+
+def scan_user_files_by_category(
+    category: str,
+    scope: str = "all",
+    max_results: int = 50,
+    min_size_mb: Optional[float] = None,
+) -> str:
+    """Scan local user drives/folders cleanly by everyday file category (movies, music, photos, pdfs, etc.)."""
+    import json
+    import time
+    from datetime import datetime
+
+    norm_cat = _normalize_file_category(category)
+    spec = _FILE_CATEGORIES.get(norm_cat)
+    if not spec:
+        supported = ", ".join(sorted(_FILE_CATEGORIES.keys()))
+        return json.dumps({
+            "success": False,
+            "operation": "scan_user_files_by_category",
+            "message": f"Unknown file category '{category}'. Supported categories: {supported}.",
+        }, ensure_ascii=False)
+
+    scope_label, roots = _get_category_scan_roots(scope)
+    if not roots:
+        return json.dumps({
+            "success": False,
+            "operation": "scan_user_files_by_category",
+            "category": norm_cat,
+            "scope": scope_label,
+            "message": f"Scan location not found: {scope_label}.",
+        }, ensure_ascii=False)
+
+    exts = spec["extensions"]
+    min_bytes = int(float(min_size_mb) * 1024 * 1024) if min_size_mb is not None else int(spec["default_min_bytes"])
+    cap = max(1, min(int(max_results or 50), 200))
+
+    started = time.monotonic()
+    deadline = started + 4.0
+    max_entries = 120_000
+    visited = 0
+    truncated = False
+
+    matched_items: list[dict] = []
+    seen = set()
+    total_count = 0
+    total_size_bytes = 0
+    smaller_skipped_count = 0
+
+    for root_dir in roots:
+        stack = [root_dir]
+        while stack:
+            if time.monotonic() >= deadline or visited >= max_entries:
+                truncated = True
+                break
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        visited += 1
+                        if time.monotonic() >= deadline or visited >= max_entries:
+                            truncated = True
+                            break
+                        if _is_sensitive_search_name(entry.name):
+                            continue
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            name_low = entry.name.lower()
+                            if entry.is_dir(follow_symlinks=False):
+                                if name_low in _CATEGORY_SKIP_DIRS:
+                                    continue
+                                stack.append(entry.path)
+                                continue
+                            _, ext = os.path.splitext(name_low)
+                            if ext not in exts:
+                                continue
+                            norm_path = os.path.normcase(os.path.abspath(entry.path))
+                            if norm_path in seen:
+                                continue
+                            seen.add(norm_path)
+                            st = entry.stat(follow_symlinks=False)
+                            size_b = int(st.st_size)
+                            if size_b < min_bytes:
+                                smaller_skipped_count += 1
+                                continue
+                            total_count += 1
+                            total_size_bytes += size_b
+                            mod_iso = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+                            matched_items.append({
+                                "name": entry.name,
+                                "path": entry.path,
+                                "size_mb": round(size_b / (1024 * 1024), 2),
+                                "size_bytes": size_b,
+                                "modified_at": mod_iso,
+                            })
+                        except (OSError, PermissionError):
+                            continue
+            except (OSError, PermissionError):
+                continue
+        if time.monotonic() >= deadline or visited >= max_entries:
+            truncated = True
+            break
+
+    matched_items.sort(key=lambda x: x["size_bytes"], reverse=True)
+    returned_items = matched_items[:cap]
+    total_size_mb = round(total_size_bytes / (1024 * 1024), 2)
+    threshold_mb = round(min_bytes / (1024 * 1024), 1)
+
+    thresh_note = f" (>= {int(threshold_mb) if threshold_mb.is_integer() else threshold_mb} MB)" if min_bytes > 0 else ""
+    header = (
+        f"Found {total_count} {spec['label']}{thresh_note} in {scope_label} "
+        f"({_format_bytes_compact(total_size_bytes)} total):"
+    )
+    lines = [header]
+    for idx, item in enumerate(returned_items[:15], 1):
+        lines.append(f"{idx}. `{item['name']}` ({_format_bytes_compact(item['size_bytes'])}) — `{item['path']}`")
+    if total_count > 15:
+        lines.append(f"...and {total_count - 15} more (say 'list them' or check saved results).")
+    if smaller_skipped_count > 0:
+        lines.append(f"Excluded {smaller_skipped_count} smaller clip(s) below {int(threshold_mb)} MB.")
+    if truncated:
+        lines.append("Scan hit the quick time budget; results reflect files scanned so far.")
+
+    primary_path = returned_items[0]["path"] if returned_items else (roots[0] if len(roots) == 1 else "")
+    folder_path = os.path.dirname(returned_items[0]["path"]) if returned_items else ""
+
+    return json.dumps({
+        "success": True,
+        "operation": "scan_user_files_by_category",
+        "category": norm_cat,
+        "scope": scope_label,
+        "min_size_mb": threshold_mb,
+        "total_count": total_count,
+        "count": total_count,
+        "total_size_mb": total_size_mb,
+        "smaller_skipped_count": smaller_skipped_count,
+        "items": returned_items,
+        "truncated": truncated,
+        "primary_path": primary_path,
+        "folder_path": folder_path,
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "summary": "\n".join(lines),
+    }, ensure_ascii=False)

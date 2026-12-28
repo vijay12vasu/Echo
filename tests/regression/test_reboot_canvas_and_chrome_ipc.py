@@ -110,16 +110,20 @@ def test_chrome_ipc_server_allowlist_and_default_timeout():
 
 def test_chrome_tools_disconnected_fast_fallback(monkeypatch):
     import execution.chrome_native as cn
+    import execution.browser_uia as bu
 
     monkeypatch.setattr(cn, "_get_brain_instance", lambda: None)
     monkeypatch.setattr(cn, "_active_chrome_ipc", None)
+    monkeypatch.setattr(bu, "uia_list_browser_tabs", lambda **_kw: [])
+    monkeypatch.setattr(bu, "uia_get_active_browser_page", lambda **_kw: {"ok": False, "no_browser": True, "error": cn.NO_BROWSER_MSG})
+    monkeypatch.setattr(bu, "uia_switch_browser_tab", lambda *_a, **_kw: {"ok": False, "no_browser": True, "error": cn.NO_BROWSER_MSG})
+    monkeypatch.setattr(bu, "uia_close_browser_tab", lambda **_kw: {"ok": False, "no_browser": True, "error": cn.NO_BROWSER_MSG})
 
     t0 = time.perf_counter()
-    assert cn.chrome_list_tabs() == cn.CHROME_DISCONNECTED_MSG
-    assert cn.chrome_get_active_page(include_content=True) == cn.CHROME_DISCONNECTED_MSG
-    assert cn.chrome_open_tab("https://example.com") == cn.CHROME_DISCONNECTED_MSG
-    assert cn.chrome_switch_tab(query="github") == cn.CHROME_DISCONNECTED_MSG
-    assert cn.chrome_close_tab(query="github") == cn.CHROME_DISCONNECTED_MSG
+    assert cn.chrome_list_tabs() == cn.NO_BROWSER_MSG
+    assert cn.chrome_get_active_page(include_content=True) == cn.NO_BROWSER_MSG
+    assert cn.chrome_switch_tab(query="github") == cn.NO_BROWSER_MSG
+    assert cn.chrome_close_tab(query="github") == cn.NO_BROWSER_MSG
     assert (time.perf_counter() - t0) < 1.0
 
 
@@ -327,6 +331,9 @@ def test_brain_chrome_page_summarization_and_disconnected_fallback(tmp_path, mon
     b.ai = _FakeAI()
 
     # Also verify AIRouter._deterministic_route end-to-end with ToolExecutor for Chrome tab tools
+    import execution.browser_uia as bu
+    monkeypatch.setattr(bu, "uia_list_browser_tabs", lambda **_kw: [])
+    monkeypatch.setattr(bu, "uia_get_active_browser_page", lambda **_kw: {"ok": False, "no_browser": True, "error": cn.NO_BROWSER_MSG})
     router = AIRouter.__new__(AIRouter)
     router.tool_executor = b.tool_executor
     router.providers = {}
@@ -339,10 +346,10 @@ def test_brain_chrome_page_summarization_and_disconnected_fallback(tmp_path, mon
     monkeypatch.setattr(cn, "_get_chrome_ipc", lambda: None)
     det_res, det_tools = router._deterministic_route("list chrome tabs")
     assert det_tools == ["chrome_list_tabs"]
-    assert det_res == cn.CHROME_DISCONNECTED_MSG
+    assert det_res == cn.NO_BROWSER_MSG
     det_res2, det_tools2 = router._deterministic_route("what page am i on")
     assert det_tools2 == ["chrome_get_active_page"]
-    assert det_res2 == cn.CHROME_DISCONNECTED_MSG
+    assert det_res2 == cn.NO_BROWSER_MSG
 
     # Connected Chrome -> injects === ACTIVE CHROME PAGE === cleanly
     class _ConnectedIPC:
@@ -367,9 +374,10 @@ def test_brain_chrome_page_summarization_and_disconnected_fallback(tmp_path, mon
     assert "=== ACTIVE CHROME PAGE ===" in captured_prompts[-1]
     assert "DACL-secured Windows named pipe" in captured_prompts[-1]
 
-    # Disconnected Chrome -> fast clean fallback with 0 LLM calls
+    # Disconnected Chrome with zero open browsers -> fast clean UIA fallback with 0 LLM calls
     before_count = len(captured_prompts)
     monkeypatch.setattr(cn, "_get_chrome_ipc", lambda: None)
+    monkeypatch.setattr(bu, "uia_get_active_browser_page", lambda **_kw: {"ok": False, "no_browser": True, "error": cn.NO_BROWSER_MSG})
     fallback = b.think("summarize the chrome tab", ephemeral=True)
-    assert fallback == cn.CHROME_DISCONNECTED_MSG
+    assert fallback == cn.NO_BROWSER_MSG
     assert len(captured_prompts) == before_count
