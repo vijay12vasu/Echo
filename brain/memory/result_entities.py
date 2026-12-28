@@ -178,6 +178,22 @@ def build_tool_result_snapshot(tool_name, arguments, result, success=True, creat
             if match:
                 entities.append(_entity("chrome_tab", match.group(2), match.group(3), len(entities) + 1,
                                         operation, created_at, {"tab_id": int(match.group(1))}))
+                continue
+            uia_match = re.match(r"^\s*(\d+)\.\s+\[[\*\s]\]\s+\[([^\]]+)\]\s+(.+?)\s*$", line)
+            if uia_match:
+                tag = uia_match.group(2).strip()
+                parts = [p.strip() for p in tag.split("•", 1)]
+                browser = parts[0]
+                account = parts[1] if len(parts) > 1 else ""
+                entities.append(_entity(
+                    "chrome_tab",
+                    uia_match.group(3).strip(),
+                    "",
+                    len(entities) + 1,
+                    operation,
+                    created_at,
+                    {"browser": browser, "account": account, "tab_index": int(uia_match.group(1))},
+                ))
 
     if not entities and tool_name == "get_file_info":
         path_match = re.search(r"^Path:\s*(.+)$", text, re.M)

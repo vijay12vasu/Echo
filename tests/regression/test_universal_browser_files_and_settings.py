@@ -419,3 +419,285 @@ def test_expanded_windows_settings_reads_and_toggles(monkeypatch):
 
     r8, t8 = router._deterministic_route("open windows update settings")
     assert t8 == ["open_windows_settings"]
+
+
+def test_tool_followup_continuity_and_instant_say_simply(tmp_path, monkeypatch):
+    import execution.files as files_mod
+    from brain.ai.router import AIRouter
+    from brain.ai.tool_executor import ToolExecutor
+    from brain.memory.conversation_memory import ConversationMemory
+    from brain.memory.event_memory import EventMemory
+    from brain.memory.knowledge_base import KnowledgeBase
+    from brain.memory.profile_memory import ProfileMemory
+    from brain.memory.project_memory import ProjectMemory
+    from brain.memory.task_memory import TaskMemory
+    from brain.memory.unified_context import UnifiedMemoryContextBuilder
+
+    movies_dir = tmp_path / "D_Drive" / "Movies"
+    movies_dir.mkdir(parents=True)
+    for name, mb in (("12 Monkeys (1995).mkv", 180), ("Blade Runner 2049.mp4", 240)):
+        with open(movies_dir / name, "wb") as f:
+            f.seek(mb * 1024 * 1024 - 1)
+            f.write(b"\0")
+
+    monkeypatch.setattr(files_mod, "_get_category_scan_roots", lambda scope="all": ("D:", [str(tmp_path / "D_Drive")]))
+
+    mem = SimpleNamespace(
+        conversation=ConversationMemory(),
+        profile=ProfileMemory(),
+        projects=ProjectMemory(),
+        events=EventMemory(),
+        tasks=TaskMemory(),
+        knowledge=KnowledgeBase(start_background=False),
+    )
+    # Seed an older unrelated chat turn so we prove "say simply" NEVER falls back to it
+    mem.conversation.save("Check my gmail", "Please specify which Gmail account you meant.", intent="GENERAL_QUESTION")
+
+    executor = ToolExecutor()
+    router = AIRouter.__new__(AIRouter)
+    router.tool_executor = executor
+    router.providers = {}
+    router.memory = mem
+    router.conversation_state = None
+    router.on_status = None
+    router.on_progress = None
+    router.force_local_mode = False
+    router.online_provider_available = True
+
+    executor.begin_turn()
+    movie_res, movie_tools = router._deterministic_route("how many movies i have in my lap?")
+    assert movie_tools == ["scan_user_files_by_category"]
+    mem.conversation.save(
+        "how many movies i have in my lap?",
+        movie_res,
+        intent="DETERMINISTIC",
+        tool_results=executor.get_turn_records(clear=True),
+    )
+
+    # Fix A: deterministic Local • Tools turn MUST be chronologically latest in RELEVANT RECENT CHAT on follow-ups
+    builder = UnifiedMemoryContextBuilder(memory=mem, ai_router=router)
+    ctx_prompt = builder.build_prompt("which one is biggest?", intent_label="GENERAL_QUESTION")
+    recent_block = ctx_prompt.split("=== RELEVANT RECENT CHAT ===")[1].split("=== USER MESSAGE ===")[0]
+    assert "how many movies i have in my lap?" in recent_block
+    assert recent_block.index("Check my gmail") < recent_block.index("how many movies i have in my lap?")
+
+    # Fix B: instant Local • Tools simplifier formats concise Name (Size) with no file paths
+    simple_res, simple_tools = router._deterministic_route("say simply")
+    assert simple_tools == ["scan_user_files_by_category"]
+    assert "Blade Runner 2049.mp4" in simple_res
+    assert "12 Monkeys (1995).mkv" in simple_res
+    assert "Gmail" not in simple_res
+    assert str(movies_dir) not in simple_res
+
+    names_res, names_tools = router._deterministic_route("just the names")
+    assert names_tools == ["scan_user_files_by_category"]
+    assert "1. Blade Runner 2049.mp4\n2. 12 Monkeys (1995).mkv" == names_res
+
+
+def test_chromium_profile_gmail_detection_and_local_routing(tmp_path, monkeypatch):
+    import execution.browser_uia as bu
+    import execution.chrome_native as cn
+    from brain.ai.router import AIRouter, parse_casual_box_request, parse_temp_box_leader_command
+    from brain.ai.tool_executor import ToolExecutor
+    from brain.memory.conversation_memory import ConversationMemory
+    from brain.memory.event_memory import EventMemory
+    from brain.memory.knowledge_base import KnowledgeBase
+    from brain.memory.profile_memory import ProfileMemory
+    from brain.memory.project_memory import ProjectMemory
+    from brain.memory.task_memory import TaskMemory
+
+    local_state = tmp_path / "Local State"
+    local_state.write_text(json.dumps({
+        "profile": {
+            "info_cache": {
+                "Default": {
+                    "name": "Alice",
+                    "gaia_name": "Alice Carter",
+                    "gaia_given_name": "Alice",
+                    "user_name": "alice@gmail.com",
+                    "shortcut_name": "Alice",
+                },
+                "Profile 1": {
+                    "name": "Work",
+                    "gaia_name": "Work Account",
+                    "gaia_given_name": "Work",
+                    "user_name": "work@gmail.com",
+                    "shortcut_name": "Work",
+                },
+            }
+        }
+    }), encoding="utf-8")
+
+    monkeypatch.setitem(bu._CHROMIUM_LOCAL_STATE_PATHS, "chrome", str(local_state))
+    monkeypatch.setattr(cn, "_get_chrome_ipc", lambda: None)
+
+    windows = [
+        {"browser": "chrome", "window_title": "Project Handoff - Google Chrome", "window_hwnd": 501, "pid": 8001, "minimized": False},
+        {"browser": "chrome", "window_title": "Sprint Board - Google Chrome", "window_hwnd": 502, "pid": 8001, "minimized": False},
+    ]
+    monkeypatch.setattr(bu, "_enumerate_browser_windows", lambda browser_filter=None: windows)
+
+    class _Ctrl:
+        def __init__(self, ctype, name, children=None, selected=False, cls_name="", auto_id=""):
+            self.ControlType = ctype
+            self.Name = name
+            self.ClassName = cls_name
+            self.AutomationId = auto_id
+            self._children = children or []
+            self._selected = selected
+
+        def GetChildren(self):
+            return self._children
+
+        def GetSelectionItemPattern(self):
+            return SimpleNamespace(IsSelected=self._selected)
+
+    class _FakeAuto:
+        class ControlType:
+            TabItemControl = 50019
+            ButtonControl = 50000
+            MenuItemControl = 50011
+            DocumentControl = 50030
+            EditControl = 50004
+            TextControl = 50020
+            HyperlinkControl = 50005
+            HeaderControl = 50034
+            ListItemControl = 50007
+
+        @classmethod
+        def ControlFromHandle(cls, hwnd):
+            ct = cls.ControlType
+            if hwnd == 501:
+                return _Ctrl(0, "Win1", [
+                    _Ctrl(ct.ButtonControl, "Alice", cls_name="AvatarToolbarButton"),
+                    _Ctrl(ct.TabItemControl, "Project Handoff Setup - Google Gemini", selected=True),
+                ])
+            return _Ctrl(0, "Win2", [
+                _Ctrl(ct.ButtonControl, "Work", cls_name="AvatarToolbarButton"),
+                _Ctrl(ct.TabItemControl, "Sprint Board - Jira", selected=True),
+            ])
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _fake_scope():
+        yield _FakeAuto
+
+    monkeypatch.setattr(bu, "_uia_com_scope", _fake_scope)
+
+    tabs = bu.uia_list_browser_tabs()
+    assert len(tabs) == 2
+    assert tabs[0]["account_email"] == "alice@gmail.com"
+    assert tabs[1]["account_email"] == "work@gmail.com"
+
+    listed_text = cn.chrome_list_tabs()
+    assert "[Chrome • alice@gmail.com] Project Handoff Setup - Google Gemini" in listed_text
+    assert "[Chrome • work@gmail.com] Sprint Board - Jira" in listed_text
+
+    mem = SimpleNamespace(
+        conversation=ConversationMemory(),
+        profile=ProfileMemory(),
+        projects=ProjectMemory(),
+        events=EventMemory(),
+        tasks=TaskMemory(),
+        knowledge=KnowledgeBase(start_background=False),
+    )
+    router = AIRouter.__new__(AIRouter)
+    router.tool_executor = ToolExecutor()
+    router.providers = {}
+    router.memory = mem
+    router.conversation_state = None
+    router.on_status = None
+    router.on_progress = None
+    router.force_local_mode = False
+    router.online_provider_available = True
+
+    for q in ("say which gmail too", "which chrome account", "which account is each tab in"):
+        res, tools = router._deterministic_route(q)
+        assert tools == ["chrome_list_tabs"]
+        assert "alice@gmail.com" in res and "work@gmail.com" in res
+
+    # Active page metadata includes Account
+    active_meta, active_tools = router._deterministic_route("what page am i on")
+    assert active_tools == ["chrome_get_active_page"]
+    assert "Account: alice@gmail.com" in active_meta
+
+    # Echo box isolation preserved
+    assert parse_casual_box_request("create 3 box") == 3
+    assert parse_temp_box_leader_command("close all box") == {"action": "close_all"}
+
+
+def test_movie_filter_skips_whatsapp_and_screenrecordings_with_clean_parent_formatting(tmp_path, monkeypatch):
+    import execution.files as files_mod
+
+    root = tmp_path / "D_Drive"
+    movies = root / "Media" / "Movies"
+    whatsapp = root / "WhatsApp" / "Media"
+    screens = root / "Screenshots"
+    movies.mkdir(parents=True)
+    whatsapp.mkdir(parents=True)
+    screens.mkdir(parents=True)
+
+    real_movie = movies / "12 Monkeys (1995).mkv"
+    wa_clip = whatsapp / "VID-20260920-WA0006.mp4"
+    scr_clip = screens / "Screenrecording_20260920.mp4"
+    for p, mb in ((real_movie, 160), (wa_clip, 150), (scr_clip, 140)):
+        with open(p, "wb") as f:
+            f.seek(mb * 1024 * 1024 - 1)
+            f.write(b"\0")
+
+    monkeypatch.setattr(files_mod, "_get_category_scan_roots", lambda scope="all": ("D:", [str(root)]))
+
+    movie_payload = json.loads(files_mod.scan_user_files_by_category("movies", scope="D:"))
+    assert movie_payload["total_count"] == 1
+    assert movie_payload["items"][0]["name"] == "12 Monkeys (1995).mkv"
+    assert movie_payload["items"][0]["path"] == str(real_movie)
+    # Summary shows ParentFolder without repeating the filename at the end of the path
+    assert "`12 Monkeys (1995).mkv`" in movie_payload["summary"]
+    assert str(real_movie) not in movie_payload["summary"]
+    assert "VID-20260920-WA0006.mp4" not in movie_payload["summary"]
+    assert "Screenrecording_20260920.mp4" not in movie_payload["summary"]
+
+    # Explicitly asking for videos or screen recordings still finds the phone/screen captures
+    videos_payload = json.loads(files_mod.scan_user_files_by_category("videos", scope="D:"))
+    video_names = {item["name"] for item in videos_payload["items"]}
+    assert {"12 Monkeys (1995).mkv", "VID-20260920-WA0006.mp4", "Screenrecording_20260920.mp4"} <= video_names
+
+
+def test_startup_apps_cleans_desktop_ini_and_short_source_labels(tmp_path, monkeypatch):
+    import execution.windows_master as wm
+
+    user_startup = tmp_path / "AppData" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    prog_startup = tmp_path / "ProgramData" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    user_startup.mkdir(parents=True)
+    prog_startup.mkdir(parents=True)
+    (user_startup / "desktop.ini").write_text("[.ShellClassInfo]", encoding="utf-8")
+    (user_startup / "thumbs.db").write_bytes(b"db")
+    (user_startup / "Echo.lnk").write_bytes(b"lnk")
+    (prog_startup / "desktop.ini").write_text("[.ShellClassInfo]", encoding="utf-8")
+
+    monkeypatch.setattr(wm, "_read_startup_registry_entries", lambda: [
+        {
+            "name": "OneDrive",
+            "command": r"C:\Program Files\OneDrive\OneDrive.exe",
+            "source": r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            "short_source": "User Registry",
+        },
+        {
+            "name": "SecurityHealth",
+            "command": r"C:\Windows\System32\SecurityHealthSystray.exe",
+            "source": r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            "short_source": "System Registry",
+        },
+    ])
+    monkeypatch.setenv("APPDATA", str(tmp_path / "AppData"))
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "ProgramData"))
+
+    payload = json.loads(wm.get_startup_apps())
+    assert payload["success"] is True
+    assert "desktop.ini" not in payload["summary"].lower()
+    assert "thumbs.db" not in payload["summary"].lower()
+    assert r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run" not in payload["summary"]
+    assert "1. OneDrive (User Registry)" in payload["summary"]
+    assert "2. SecurityHealth (System Registry)" in payload["summary"]
+    assert "3. Echo (User Startup)" in payload["summary"]

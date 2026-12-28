@@ -279,7 +279,7 @@ class UnifiedMemoryContextBuilder:
             "GREETING", "FAST_CONVERSATION", "GENERAL_QUESTION", "CLARIFICATION",
             "TASK_CONTINUATION", "CONVERSATIONAL", "INDEPENDENT_REQUEST", "MEMORY_REFERENCE",
         }
-        if not (is_temporal_recall or _FOLLOWUP_EXPANSION_RE.search(user_message)):
+        if not is_temporal_recall:
             allowed.add("DETERMINISTIC")
 
         current_session = exchanges[-1].get("session_id")

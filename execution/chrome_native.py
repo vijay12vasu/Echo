@@ -238,6 +238,8 @@ def fetch_active_chrome_page(
         return {
             "ok": True,
             "browser": uia_res.get("browser", "browser"),
+            "profile_name": str(uia_res.get("profile_name") or ""),
+            "account_email": str(uia_res.get("account_email") or ""),
             "id": uia_res.get("window_hwnd"),
             "title": san["title"],
             "url": san["url"],
@@ -246,11 +248,19 @@ def fetch_active_chrome_page(
     return {
         "ok": True,
         "browser": uia_res.get("browser", "browser"),
+        "profile_name": str(uia_res.get("profile_name") or ""),
+        "account_email": str(uia_res.get("account_email") or ""),
         "id": uia_res.get("window_hwnd"),
         "title": str(uia_res.get("title") or ""),
         "url": str(uia_res.get("url") or ""),
         "text": "",
     }
+
+
+def _format_browser_account_tag(tab_or_page: dict) -> str:
+    b_label = str(tab_or_page.get("browser") or "browser").title()
+    acct = str(tab_or_page.get("account_email") or tab_or_page.get("profile_name") or "").strip()
+    return f"[{b_label} • {acct}]" if acct else f"[{b_label}]"
 
 
 def chrome_list_tabs(browser_filter: Optional[str] = None) -> str:
@@ -277,13 +287,13 @@ def chrome_list_tabs(browser_filter: Optional[str] = None) -> str:
     lines = ["Open Browser Tabs:"]
     for idx, t in enumerate(tabs, 1):
         marker = "*" if t.get("active") else " "
-        b_label = str(t.get("browser") or "browser").title()
-        lines.append(f"{idx}. [{marker}] [{b_label}] {t.get('title') or 'Untitled'}")
+        tag = _format_browser_account_tag(t)
+        lines.append(f"{idx}. [{marker}] {tag} {t.get('title') or 'Untitled'}")
     return "\n".join(lines)
 
 
 def chrome_get_active_page(include_content: bool = True, browser_filter: Optional[str] = None) -> str:
-    """Get active browser tab title, URL, and optionally sanitized readable page text."""
+    """Get active browser tab title, URL, account/profile, and optionally sanitized page text."""
     page = fetch_active_chrome_page(
         include_content=include_content,
         timeout=3.0,
@@ -293,11 +303,18 @@ def chrome_get_active_page(include_content: bool = True, browser_filter: Optiona
         return page.get("error") or NO_BROWSER_MSG
     if not include_content:
         b_label = str(page.get("browser") or "Chrome").title()
-        url_line = f"\nURL: {page.get('url')}" if page.get("url") else ""
-        return f"Active {b_label} Tab: {page.get('title') or 'Untitled'}{url_line}"
+        acct = str(page.get("account_email") or page.get("profile_name") or "").strip()
+        lines = [f"Active {b_label} Tab: {page.get('title') or 'Untitled'}"]
+        if acct:
+            lines.append(f"Account: {acct}")
+        if page.get("url"):
+            lines.append(f"URL: {page.get('url')}")
+        return "\n".join(lines)
     return json.dumps({
         "success": True,
         "browser": page.get("browser", "chrome"),
+        "profile_name": page.get("profile_name", ""),
+        "account_email": page.get("account_email", ""),
         "id": page.get("id"),
         "title": page.get("title", ""),
         "url": page.get("url", ""),

@@ -877,16 +877,21 @@ def _read_startup_registry_entries():
     import winreg
     rows = []
     locations = [
-        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
-        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "User Registry"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "System Registry"),
     ]
-    for root, key_path in locations:
+    for root, key_path, short_label in locations:
         try:
             with winreg.OpenKey(root, key_path) as key:
                 for idx in range(min(winreg.QueryInfoKey(key)[1], 1000)):
                     try:
                         name, command, _ = winreg.EnumValue(key, idx)
-                        rows.append({"name": str(name)[:200], "command": str(command)[:500], "source": key_path})
+                        rows.append({
+                            "name": str(name)[:200],
+                            "command": str(command)[:500],
+                            "source": key_path,
+                            "short_source": short_label,
+                        })
                     except OSError:
                         continue
         except OSError:
@@ -1747,17 +1752,38 @@ def get_display_settings() -> str:
         return _error("get_display_settings", "display_query_failed", exc)
 
 
+def _normalize_startup_source(raw_source: str, short_source: str = "") -> str:
+    if short_source:
+        return short_source
+    low = str(raw_source or "").strip().lower()
+    if low in {"user startup", "all users startup", "user registry", "system registry"}:
+        return str(raw_source).strip().title() if " " in str(raw_source) else str(raw_source)
+    if "local_machine" in low or "hklm" in low:
+        return "System Registry"
+    if "run" in low or "currentversion" in low:
+        return "User Registry"
+    return str(raw_source or "Startup")
+
+
 def get_startup_apps(query: str = "", limit: int = 50) -> str:
     """List current user and machine startup apps from Registry Run keys and Startup folders cleanly."""
     if os.name != "nt":
         return _error("get_startup_apps", "unsupported_os", "Startup apps are available only on Windows.", recoverable=False)
     try:
         rows = _read_startup_registry_entries()
+        for r in rows:
+            r["source"] = _normalize_startup_source(r.get("source", ""), r.get("short_source", ""))
+            r.pop("short_source", None)
         for folder_label, base in (("User Startup", os.getenv("APPDATA", "")), ("All Users Startup", os.getenv("PROGRAMDATA", ""))):
             path = os.path.join(base, r"Microsoft\Windows\Start Menu\Programs\Startup") if base else ""
             try:
                 for entry in os.scandir(path) if path and os.path.isdir(path) else []:
-                    rows.append({"name": entry.name[:200], "command": entry.path[:500], "source": folder_label})
+                    ename = str(entry.name or "").strip()
+                    elower = ename.lower()
+                    if not ename or ename.startswith(".") or elower in {"desktop.ini", "thumbs.db"}:
+                        continue
+                    display_name = re.sub(r"\.lnk$", "", ename, flags=re.I).strip() or ename
+                    rows.append({"name": display_name[:200], "command": entry.path[:500], "source": folder_label})
             except OSError:
                 continue
         needle = str(query or "").strip().casefold()[:100]
