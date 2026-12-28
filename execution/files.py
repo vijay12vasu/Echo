@@ -1008,6 +1008,10 @@ _CATEGORY_ALIASES = {
     "videos": "videos",
     "clip": "videos",
     "clips": "videos",
+    "screen recording": "videos",
+    "screen recordings": "videos",
+    "recording": "videos",
+    "recordings": "videos",
     "music": "music",
     "song": "music",
     "songs": "music",
@@ -1084,6 +1088,42 @@ def _get_category_scan_roots(scope: str = "all") -> tuple[str, list[str]]:
 
     resolved = resolve_user_path(raw)
     return resolved, ([resolved] if os.path.isdir(resolved) else [])
+
+
+_MOVIE_NOISE_NAME_RE = re.compile(
+    r"^(?:VID-\d{8}-WA|WhatsApp Video|Screenrecording_|Screen_Recording|Screen Recording|PXL_|IMG_|MOV_)",
+    re.I,
+)
+_MOVIE_NOISE_DIRS = frozenset({
+    "whatsapp",
+    "screenshots",
+    "screen recordings",
+    "camera",
+    "dcim",
+})
+
+
+def _compact_parent_folder(file_path: str) -> str:
+    parent = os.path.dirname(str(file_path or "").strip())
+    if not parent:
+        return ""
+    if len(parent) <= 52:
+        return parent
+    parts = [p for p in re.split(r"[\\/]+", parent) if p]
+    if len(parts) <= 3:
+        return parent
+    head = parts[0] + (os.sep if len(parts[0]) == 2 and parts[0].endswith(":") else "")
+    return f"{head}...{os.sep}{os.sep.join(parts[-2:])}"
+
+
+def _is_non_movie_capture(entry_name: str, entry_path: str) -> bool:
+    if _MOVIE_NOISE_NAME_RE.match(str(entry_name or "")):
+        return True
+    parent = os.path.dirname(str(entry_path or ""))
+    for seg in re.split(r"[\\/]+", parent):
+        if seg and seg.strip().lower() in _MOVIE_NOISE_DIRS:
+            return True
+    return False
 
 
 def scan_user_files_by_category(
@@ -1170,6 +1210,8 @@ def scan_user_files_by_category(
                             if size_b < min_bytes:
                                 smaller_skipped_count += 1
                                 continue
+                            if norm_cat == "movies" and _is_non_movie_capture(entry.name, entry.path):
+                                continue
                             total_count += 1
                             total_size_bytes += size_b
                             mod_iso = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
@@ -1200,7 +1242,9 @@ def scan_user_files_by_category(
     )
     lines = [header]
     for idx, item in enumerate(returned_items[:15], 1):
-        lines.append(f"{idx}. `{item['name']}` ({_format_bytes_compact(item['size_bytes'])}) — `{item['path']}`")
+        parent_label = _compact_parent_folder(item["path"])
+        loc_suffix = f" — `{parent_label}`" if parent_label else ""
+        lines.append(f"{idx}. `{item['name']}` ({_format_bytes_compact(item['size_bytes'])}){loc_suffix}")
     if total_count > 15:
         lines.append(f"...and {total_count - 15} more (say 'list them' or check saved results).")
     if smaller_skipped_count > 0:

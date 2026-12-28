@@ -603,7 +603,27 @@ def parse_chrome_intent(prompt: str) -> Optional[dict]:
         b = m_list.group(1) if m_list.lastindex else None
         return {"action": "chrome_list_tabs", "args": _browser_filter_args(b)}
 
-    # 2. Active browser page metadata (title + URL only)
+    # 1b. Browser account / profile / Gmail account queries ("which gmail", "say which gmail too", etc.)
+    if (
+        re.fullmatch(
+            rf"(?:say\s+)?which\s+(?:gmail|google\s+account|email|account|profile|{_BROWSER_NAMES_PAT}\s+account|{_BROWSER_NAMES_PAT}\s+profile)"
+            rf"(?:\s+is\s+(?:open|active|signed\s+in|each\s+tab\s+in)|\s+too)?",
+            low_norm,
+        )
+        or re.fullmatch(
+            rf"(?:what|which)\s+(?:{_BROWSER_NAMES_PAT}\s+)?(?:profile|account|gmail)\s+(?:is\s+(?:this|open|active|signed\s+in)|(?:is|are)\s+each\s+tab\s+in|am\s+i\s+(?:using|on))",
+            low_norm,
+        )
+        or re.fullmatch(
+            rf"(?:show|list|tell\s+me)\s+(?:the\s+|my\s+)?(?:open\s+)?(?:{_BROWSER_NAMES_PAT}\s+)?(?:accounts|profiles)",
+            low_norm,
+        )
+    ):
+        bm = re.search(rf"\b({_BROWSER_NAMES_PAT})\b", low_norm)
+        b_word = bm.group(1) if bm else None
+        return {"action": "chrome_list_tabs", "args": _browser_filter_args(b_word)}
+
+    # 2. Active browser page metadata (title + URL + account only)
     m_state = (
         re.fullmatch(
             rf"(?:what|which)\s+(?:page|website|webpage|site|url|(?:{_BROWSER_NAMES_PAT}\s+)?tab)\s+(?:am\s+i\s+on|is\s+open|is\s+active)(?:\s+in\s+(?:the\s+)?({_BROWSER_NAMES_PAT}))?",
@@ -749,7 +769,7 @@ def parse_file_category_query(prompt: str) -> Optional[dict]:
         return None
 
     cat_pat = (
-        r"(movies?|films?|videos?|music|songs?|audio|photos?|images?|pictures?|screenshots?|"
+        r"(screen\s+recordings?|movies?|films?|videos?|music|songs?|audio|photos?|images?|pictures?|screenshots?|"
         r"pdfs?(?:\s+files?)?|documents?|docs|installers?|setups?)"
     )
     has_cue = bool(
@@ -1556,6 +1576,117 @@ class AIRouter:
             rf"move (?:it|this file)(?: to (?:desktop|downloads|documents))?|"
             rf"rename (?:it|this file)(?: to .+)?)", text
         ))
+
+    def _resolve_simplify_followup(self, prompt: str):
+        """Instant Local • Tools formatter when simplifying/shortening an immediate list tool output."""
+        text = " ".join(str(prompt or "").lower().strip().rstrip(".!?").split())
+        if not text:
+            return None
+        simplify_match = re.fullmatch(
+            r"(?:say\s+(?:it\s+|that\s+|those\s+)?simply|simply|simplify(?:\s+(?:it|that|this|those))?|"
+            r"shorter|make\s+(?:it|that|this)\s+shorter|short\s+list|"
+            r"just\s+(?:the\s+)?names?|only\s+names?|list\s+names\s+only|names\s+only|"
+            r"briefly|be\s+brief|tldr|tl\s*dr)",
+            text,
+        )
+        if not simplify_match:
+            return None
+
+        mem = getattr(self, "memory", None)
+        conv = getattr(mem, "conversation", None) if mem else None
+        if not conv:
+            return None
+        latest = conv.latest_tool_result(list_result=None)
+        if not latest or not isinstance(latest.get("result"), dict):
+            return None
+
+        # Only intercept when the IMMEDIATELY PRECEDING turn was this tool result (not buried under chat turns)
+        try:
+            history = conv.load()
+            if history and isinstance(history[-1], dict):
+                last_ex = history[-1]
+                lat_ex = latest.get("exchange") or {}
+                same_turn = (
+                    last_ex.get("time") == lat_ex.get("time")
+                    and last_ex.get("user") == lat_ex.get("user")
+                )
+                if not same_turn:
+                    return None
+        except Exception:
+            pass
+
+        snapshot = latest["result"]
+        if not snapshot.get("success", True):
+            return None
+        op = str(snapshot.get("operation") or "")
+        eligible_ops = {
+            "scan_user_files_by_category",
+            "chrome_list_tabs",
+            "list_tabs",
+            "get_startup_apps",
+            "list_startup_programs",
+            "analyze_drive_storage",
+            "browse_folder",
+            "search_files_anywhere",
+        }
+        if op not in eligible_ops:
+            return None
+
+        entities = snapshot.get("entities") or []
+        names_only = bool(re.search(r"\bnames?\b", text))
+
+        def _fmt_bytes(num) -> str:
+            if num is None:
+                return ""
+            val = float(num)
+            for unit in ("B", "KB", "MB", "GB", "TB"):
+                if val < 1024 or unit == "TB":
+                    return f"{val:.1f} {unit}"
+                val /= 1024
+            return ""
+
+        if op in {"get_startup_apps", "list_startup_programs"}:
+            if not entities:
+                return "No startup apps listed.", [op]
+            lines = [f"{i}. {e.get('name', '')}" for i, e in enumerate(entities[:25], 1)]
+            return "\n".join(lines), [op]
+
+        if op in {"chrome_list_tabs", "list_tabs"}:
+            if not entities:
+                return "No browser tabs listed.", [op]
+            lines = []
+            for i, e in enumerate(entities[:25], 1):
+                meta = e.get("metadata") or {}
+                browser = str(meta.get("browser") or "Browser").strip()
+                acct = str(meta.get("account") or "").strip()
+                tag = f"[{browser} • {acct}]" if acct else f"[{browser}]"
+                lines.append(f"{i}. {tag} {e.get('name', '')}")
+            return "\n".join(lines), [op]
+
+        if op == "analyze_drive_storage":
+            if not entities:
+                structured = snapshot.get("structured_data") or {}
+                return str(structured.get("summary") or snapshot.get("result") or "No items."), [op]
+            lines = []
+            for i, e in enumerate(entities[:20], 1):
+                meta = e.get("metadata") or {}
+                sz = meta.get("size_bytes")
+                sz_str = f" ({_fmt_bytes(sz)})" if sz is not None else ""
+                lines.append(f"{i}. {e.get('name', '')}{sz_str}")
+            return "\n".join(lines), [op]
+
+        # File lists (scan_user_files_by_category, browse_folder, search_files_anywhere)
+        if not entities:
+            return "No files listed.", [op]
+        lines = []
+        for i, e in enumerate(entities[:25], 1):
+            meta = e.get("metadata") or {}
+            sz = meta.get("size_bytes")
+            if sz is None and meta.get("size_mb") is not None:
+                sz = float(meta["size_mb"]) * 1024 * 1024
+            sz_str = f" ({_fmt_bytes(sz)})" if (sz is not None and not names_only) else ""
+            lines.append(f"{i}. {e.get('name', '')}{sz_str}")
+        return "\n".join(lines), [op]
 
     def _resolve_result_reference(self, prompt: str):
         """Resolve a short follow-up against a compact, unexpired tool result."""
@@ -2498,6 +2629,10 @@ class AIRouter:
         reference_result = self._resolve_result_reference(prompt)
         if reference_result:
             return reference_result
+
+        simplify_result = self._resolve_simplify_followup(prompt)
+        if simplify_result:
+            return simplify_result
 
         failure_result = self._resolve_task_failure_question(prompt)
         if failure_result:

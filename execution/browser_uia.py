@@ -8,6 +8,7 @@ without requiring any browser extension.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -15,6 +16,15 @@ import time
 import urllib.parse
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
+
+
+_CHROMIUM_LOCAL_STATE_PATHS: Dict[str, str] = {
+    "chrome": os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\User Data\Local State"),
+    "edge": os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge\User Data\Local State"),
+    "brave": os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data\Local State"),
+}
+
+_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 
 
 BROWSER_PROCESS_MAP: Dict[str, str] = {
@@ -216,7 +226,175 @@ def _enumerate_browser_windows(browser_filter: Optional[str] = None) -> List[Dic
     return windows
 
 
-def _extract_tabs_from_window(auto, win_info: Dict[str, Any], deadline: float) -> List[Dict[str, Any]]:
+def _load_chromium_profile_map(
+    browser_name: str,
+    local_state_path: Optional[str] = None,
+) -> List[Dict[str, str]]:
+    """Read-only Chromium Local State profile metadata (info_cache)."""
+    b_low = str(browser_name or "").strip().lower()
+    path = local_state_path or _CHROMIUM_LOCAL_STATE_PATHS.get(b_low)
+    if not path or not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            data = json.load(f)
+        info_cache = (data.get("profile") or {}).get("info_cache") or {}
+        if not isinstance(info_cache, dict):
+            return []
+        profiles: List[Dict[str, str]] = []
+        for prof_dir, meta in info_cache.items():
+            if not isinstance(meta, dict):
+                continue
+            profiles.append({
+                "profile_dir": str(prof_dir or ""),
+                "profile_name": str(meta.get("name") or "").strip(),
+                "gaia_name": str(meta.get("gaia_name") or "").strip(),
+                "gaia_given_name": str(meta.get("gaia_given_name") or "").strip(),
+                "shortcut_name": str(meta.get("shortcut_name") or "").strip(),
+                "account_email": str(meta.get("user_name") or "").strip(),
+            })
+        return profiles
+    except Exception:
+        return []
+
+
+def _extract_title_profile_hint(window_title: str) -> str:
+    txt = str(window_title or "").strip()
+    m_chrome = re.match(r"^.+?\s+-\s+Google Chrome\s+-\s+(.+)$", txt)
+    if m_chrome:
+        return m_chrome.group(1).strip()
+    m_edge = re.match(r"^.+?\s+-\s+([^-]+?)\s+-\s+Microsoft\u200b?\s*Edge$", txt)
+    if m_edge:
+        return m_edge.group(1).strip()
+    return ""
+
+
+def _detect_window_profile(
+    auto,
+    root,
+    win_info: Dict[str, Any],
+    deadline: float,
+    profiles: Optional[List[Dict[str, str]]] = None,
+) -> Tuple[str, str]:
+    """Resolve active profile_name and account_email for a Chromium browser window via UIA + Local State."""
+    browser_name = str(win_info.get("browser") or "").lower()
+    if browser_name not in {"chrome", "edge", "brave"}:
+        return "", ""
+
+    low_win_title = str(win_info.get("window_title") or "").lower()
+    if any(tok in low_win_title for tok in ("inprivate", "incognito", "(guest)")):
+        return "", ""
+
+    prof_list = profiles if profiles is not None else _load_chromium_profile_map(browser_name)
+    title_hint = _extract_title_profile_hint(win_info.get("window_title", ""))
+    avatar_texts: List[str] = []
+
+    if auto is not None and root is not None:
+        doc_type = getattr(auto.ControlType, "DocumentControl", None)
+        btn_type = getattr(auto.ControlType, "ButtonControl", None)
+        menu_type = getattr(auto.ControlType, "MenuItemControl", None)
+        stack: List[Tuple[Any, int]] = [(root, 0)]
+        visited = 0
+        while stack and time.monotonic() < deadline and visited < 220:
+            ctrl, depth = stack.pop(0)
+            visited += 1
+            try:
+                ctype = getattr(ctrl, "ControlType", None)
+                if ctype == doc_type:
+                    continue
+                cname = str(getattr(ctrl, "Name", "") or "").strip()
+                cls_name = str(getattr(ctrl, "ClassName", "") or "")
+                auto_id = str(getattr(ctrl, "AutomationId", "") or "")
+                is_avatar = (
+                    "avatar" in cls_name.lower()
+                    or "avatar" in auto_id.lower()
+                    or "profile" in auto_id.lower()
+                    or (ctype in {btn_type, menu_type} and (
+                        "profile" in cname.lower()
+                        or "signed in" in cname.lower()
+                        or "@" in cname
+                        or "guest" in cname.lower()
+                    ))
+                )
+                if is_avatar and cname:
+                    avatar_texts.append(cname)
+                elif ctype in {btn_type, menu_type} and cname and prof_list:
+                    # Also match exact profile display name/gaia name shown directly on button
+                    cn_low = cname.lower()
+                    for pr in prof_list:
+                        if any(
+                            v and v.lower() == cn_low
+                            for v in (pr["profile_name"], pr["gaia_name"], pr["gaia_given_name"], pr["shortcut_name"])
+                        ):
+                            avatar_texts.append(cname)
+                            break
+                if depth < 7:
+                    children = ctrl.GetChildren()
+                    if children:
+                        for ch in children:
+                            stack.append((ch, depth + 1))
+            except Exception:
+                continue
+
+    combined_hints = avatar_texts + ([title_hint] if title_hint else [])
+    for hint in combined_hints:
+        if any(tok in hint.lower() for tok in ("guest", "incognito", "inprivate")):
+            return "", ""
+
+    # 1. Direct email match in UIA avatar text or window hint
+    for hint in combined_hints:
+        em = _EMAIL_RE.search(hint)
+        if em:
+            email = em.group(1)
+            for pr in prof_list:
+                if pr["account_email"].lower() == email.lower():
+                    pname = pr["profile_name"] or pr["gaia_name"] or pr["shortcut_name"]
+                    return pname, pr["account_email"]
+            return title_hint or "", email
+
+    # 2. Match against Local State info_cache display names / gaia names
+    if prof_list and combined_hints:
+        best_match = None
+        best_score = 0
+        for hint in combined_hints:
+            h_low = hint.lower()
+            for pr in prof_list:
+                candidates = [
+                    (pr["gaia_name"], 4),
+                    (pr["profile_name"], 3),
+                    (pr["shortcut_name"], 3),
+                    (pr["gaia_given_name"], 2),
+                ]
+                for val, score in candidates:
+                    v_low = val.lower()
+                    if not v_low or v_low in {"chrome", "edge", "brave", "profile", "you"}:
+                        continue
+                    if v_low == h_low or re.search(rf"\b{re.escape(v_low)}\b", h_low):
+                        # Prefer profiles that actually carry an account_email on tie
+                        adj = score + (1 if pr["account_email"] else 0)
+                        if adj > best_score:
+                            best_score = adj
+                            best_match = pr
+        if best_match is not None:
+            pname = best_match["profile_name"] or best_match["gaia_name"] or best_match["shortcut_name"]
+            return pname, best_match["account_email"]
+
+    # 3. Safe single-profile fallback when Chromium only has 1 signed-in profile and UIA saw an avatar button
+    signed_in = [pr for pr in prof_list if pr["account_email"]]
+    if len(signed_in) == 1 and avatar_texts:
+        only = signed_in[0]
+        pname = only["profile_name"] or only["gaia_name"] or only["shortcut_name"]
+        return pname, only["account_email"]
+
+    return title_hint, ""
+
+
+def _extract_tabs_from_window(
+    auto,
+    win_info: Dict[str, Any],
+    deadline: float,
+    profiles: Optional[List[Dict[str, str]]] = None,
+) -> List[Dict[str, Any]]:
     """Extract TabItem controls cleanly from one browser HWND within a strict time bound."""
     hwnd = int(win_info["window_hwnd"])
     try:
@@ -225,6 +403,8 @@ def _extract_tabs_from_window(auto, win_info: Dict[str, Any], deadline: float) -
             return []
     except Exception:
         return []
+
+    profile_name, account_email = _detect_window_profile(auto, root, win_info, min(deadline, time.monotonic() + 0.6), profiles=profiles)
 
     tab_type = getattr(auto.ControlType, "TabItemControl", None)
     tabs: List[Dict[str, Any]] = []
@@ -258,6 +438,8 @@ def _extract_tabs_from_window(auto, win_info: Dict[str, Any], deadline: float) -
                         seen_titles.add(dedup_key)
                         tabs.append({
                             "browser": win_info["browser"],
+                            "profile_name": profile_name,
+                            "account_email": account_email,
                             "window_title": win_info["window_title"],
                             "window_hwnd": hwnd,
                             "tab_index": len(tabs) + 1,
@@ -278,6 +460,8 @@ def _extract_tabs_from_window(auto, win_info: Dict[str, Any], deadline: float) -
     if not tabs and win_info.get("window_title"):
         tabs.append({
             "browser": win_info["browser"],
+            "profile_name": profile_name,
+            "account_email": account_email,
             "window_title": win_info["window_title"],
             "window_hwnd": hwnd,
             "tab_index": 1,
@@ -443,19 +627,26 @@ def uia_get_active_browser_page(
     title = _strip_browser_suffix(target_win["window_title"])
     url = ""
     text = ""
+    profile_name = ""
+    account_email = ""
 
     with _uia_com_scope() as auto:
         if auto is not None:
             win_tabs = _extract_tabs_from_window(auto, target_win, min(deadline, time.monotonic() + 1.0))
             selected = next((t for t in win_tabs if t.get("active")), win_tabs[0] if win_tabs else None)
-            if selected and selected.get("title"):
-                title = selected["title"]
+            if selected:
+                if selected.get("title"):
+                    title = selected["title"]
+                profile_name = str(selected.get("profile_name") or "")
+                account_email = str(selected.get("account_email") or "")
             url, text = _read_address_bar_and_document(auto, target_win["window_hwnd"], include_content, deadline)
 
     if include_content and url and is_restricted_url(url):
         return {
             "ok": False,
             "browser": target_win["browser"],
+            "profile_name": profile_name,
+            "account_email": account_email,
             "title": title,
             "url": url,
             "error": f"I cannot read restricted internal browser or local pages ({url}).",
@@ -464,6 +655,8 @@ def uia_get_active_browser_page(
     return {
         "ok": True,
         "browser": target_win["browser"],
+        "profile_name": profile_name,
+        "account_email": account_email,
         "window_hwnd": target_win["window_hwnd"],
         "title": title,
         "url": url,
