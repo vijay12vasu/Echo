@@ -10,6 +10,7 @@ CHROME_DISCONNECTED_MSG = (
     "Chrome bridge isn't connected right now. "
     "Open Chrome (or reload the Echo extension in chrome://extensions) and try again."
 )
+NO_BROWSER_MSG = "No open browser window found."
 CHROME_PAGE_CHAR_CAP = 12000
 _RESTRICTED_URL_PREFIXES = (
     "chrome://",
@@ -151,86 +152,152 @@ def _match_chrome_tab(tabs: list, query: str) -> tuple[Optional[dict], list]:
     return None, []
 
 
-def fetch_active_chrome_page(include_content: bool = True, timeout: float = 3.0) -> Dict[str, Any]:
-    """Fetch active Chrome tab metadata and optional sanitized page text."""
-    if not include_content:
-        resp = _send_chrome_request("get_state", {}, timeout=timeout)
-        if not resp.get("ok"):
-            return {
-                "ok": False,
-                "disconnected": bool(resp.get("disconnected")) or _is_disconnected_error(resp.get("error", "")),
-                "error": CHROME_DISCONNECTED_MSG if resp.get("disconnected") else str(resp.get("error") or "Failed to inspect active Chrome tab."),
-            }
-        res = resp.get("result") or {}
-        if not res:
-            return {"ok": False, "error": "No active Chrome tab found."}
-        return {
-            "ok": True,
-            "id": res.get("id"),
-            "title": str(res.get("title") or ""),
-            "url": str(res.get("url") or ""),
-            "text": "",
-        }
+def _is_ipc_connected() -> bool:
+    ipc = _get_chrome_ipc()
+    return bool(
+        ipc is not None
+        and getattr(ipc, "active_pipe", None) is not None
+        and getattr(ipc, "active_session_id", None) is not None
+    )
 
-    resp = _send_chrome_request("get_active_tab_content", {}, timeout=timeout)
-    if not resp.get("ok"):
-        err_msg = str(resp.get("error") or "")
-        if "unknown action" in err_msg.lower() or "allowlist" in err_msg.lower():
-            state_resp = _send_chrome_request("get_state", {}, timeout=timeout)
-            text_resp = _send_chrome_request("read_webpage", {}, timeout=timeout)
-            if state_resp.get("ok") and text_resp.get("ok"):
-                st = state_resp.get("result") or {}
-                san = sanitize_chrome_page_data(st.get("title", ""), st.get("url", ""), text_resp.get("result", ""))
+
+def _should_use_chrome_ipc(browser_filter: Optional[str] = None) -> bool:
+    from execution.browser_uia import normalize_browser_filter
+
+    norm = normalize_browser_filter(browser_filter)
+    return (norm is None or norm == "chrome") and _is_ipc_connected()
+
+
+def fetch_active_chrome_page(
+    include_content: bool = True,
+    timeout: float = 3.0,
+    browser_filter: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fetch active browser tab metadata & text via IPC (when connected) or zero-extension UIA."""
+    from execution.browser_uia import normalize_browser_filter, uia_get_active_browser_page
+
+    norm_browser = normalize_browser_filter(browser_filter)
+    if _should_use_chrome_ipc(norm_browser):
+        if not include_content:
+            resp = _send_chrome_request("get_state", {}, timeout=timeout)
+            if resp.get("ok") and resp.get("result"):
+                res = resp["result"]
+                return {
+                    "ok": True,
+                    "browser": "chrome",
+                    "id": res.get("id"),
+                    "title": str(res.get("title") or ""),
+                    "url": str(res.get("url") or ""),
+                    "text": "",
+                }
+        else:
+            resp = _send_chrome_request("get_active_tab_content", {}, timeout=timeout)
+            if not resp.get("ok"):
+                err_msg = str(resp.get("error") or "")
+                if "unknown action" in err_msg.lower() or "allowlist" in err_msg.lower():
+                    state_resp = _send_chrome_request("get_state", {}, timeout=timeout)
+                    text_resp = _send_chrome_request("read_webpage", {}, timeout=timeout)
+                    if state_resp.get("ok") and text_resp.get("ok"):
+                        st = state_resp.get("result") or {}
+                        san = sanitize_chrome_page_data(st.get("title", ""), st.get("url", ""), text_resp.get("result", ""))
+                        if not san.get("ok"):
+                            return san
+                        return {"ok": True, "browser": "chrome", "id": st.get("id"), **san}
+                elif not resp.get("disconnected") and "restricted" in err_msg.lower():
+                    return {"ok": False, "error": err_msg}
+            else:
+                res = resp.get("result") or {}
+                san = sanitize_chrome_page_data(res.get("title", ""), res.get("url", ""), res.get("text", ""))
                 if not san.get("ok"):
                     return san
-                return {"ok": True, "id": st.get("id"), **san}
-        return {
-            "ok": False,
-            "disconnected": bool(resp.get("disconnected")) or _is_disconnected_error(err_msg),
-            "error": CHROME_DISCONNECTED_MSG if resp.get("disconnected") else (err_msg or "Failed to read active Chrome page."),
-        }
+                return {
+                    "ok": True,
+                    "browser": "chrome",
+                    "id": res.get("id"),
+                    "title": san["title"],
+                    "url": san["url"],
+                    "text": san["text"],
+                }
 
-    res = resp.get("result") or {}
-    san = sanitize_chrome_page_data(res.get("title", ""), res.get("url", ""), res.get("text", ""))
-    if not san.get("ok"):
-        return san
+    # Zero-extension primary fallback via Windows UI Automation
+    uia_res = uia_get_active_browser_page(
+        browser_filter=norm_browser,
+        include_content=include_content,
+        timeout=timeout,
+    )
+    if not uia_res.get("ok"):
+        return uia_res
+    if include_content:
+        san = sanitize_chrome_page_data(
+            uia_res.get("title", ""),
+            uia_res.get("url", ""),
+            uia_res.get("text", ""),
+        )
+        if not san.get("ok"):
+            return san
+        return {
+            "ok": True,
+            "browser": uia_res.get("browser", "browser"),
+            "id": uia_res.get("window_hwnd"),
+            "title": san["title"],
+            "url": san["url"],
+            "text": san["text"],
+        }
     return {
         "ok": True,
-        "id": res.get("id"),
-        "title": san["title"],
-        "url": san["url"],
-        "text": san["text"],
+        "browser": uia_res.get("browser", "browser"),
+        "id": uia_res.get("window_hwnd"),
+        "title": str(uia_res.get("title") or ""),
+        "url": str(uia_res.get("url") or ""),
+        "text": "",
     }
 
 
-def chrome_list_tabs() -> str:
-    """List all open Chrome tabs with IDs, titles, URLs, and active status."""
-    resp = _send_chrome_request("list_tabs", {}, timeout=3.0)
-    if not resp.get("ok"):
-        if resp.get("disconnected") or _is_disconnected_error(resp.get("error", "")):
-            return CHROME_DISCONNECTED_MSG
-        return f"Failed to list Chrome tabs: {resp.get('error')}"
-    tabs = resp.get("result", [])
+def chrome_list_tabs(browser_filter: Optional[str] = None) -> str:
+    """List open tabs across all matching browsers using UIA (or connected Chrome IPC)."""
+    from execution.browser_uia import normalize_browser_filter, uia_list_browser_tabs
+
+    norm_browser = normalize_browser_filter(browser_filter)
+    if _should_use_chrome_ipc(norm_browser):
+        resp = _send_chrome_request("list_tabs", {}, timeout=3.0)
+        if resp.get("ok"):
+            tabs = resp.get("result", [])
+            if tabs:
+                lines = ["Open Chrome Tabs:"]
+                for t in tabs:
+                    if not isinstance(t, dict):
+                        continue
+                    marker = "*" if t.get("active") else " "
+                    lines.append(f"[{marker}] ID: {t.get('id')} - {t.get('title') or 'Untitled'} ({t.get('url') or ''})")
+                return "\n".join(lines)
+
+    tabs = uia_list_browser_tabs(browser_filter=norm_browser, timeout=3.0)
     if not tabs:
-        return "No Chrome tabs are currently open."
-    lines = ["Open Chrome Tabs:"]
-    for t in tabs:
-        if not isinstance(t, dict):
-            continue
+        return NO_BROWSER_MSG
+    lines = ["Open Browser Tabs:"]
+    for idx, t in enumerate(tabs, 1):
         marker = "*" if t.get("active") else " "
-        lines.append(f"[{marker}] ID: {t.get('id')} - {t.get('title') or 'Untitled'} ({t.get('url') or ''})")
+        b_label = str(t.get("browser") or "browser").title()
+        lines.append(f"{idx}. [{marker}] [{b_label}] {t.get('title') or 'Untitled'}")
     return "\n".join(lines)
 
 
-def chrome_get_active_page(include_content: bool = True) -> str:
-    """Get active Chrome tab title, URL, and optionally sanitized readable page text."""
-    page = fetch_active_chrome_page(include_content=include_content, timeout=3.0)
+def chrome_get_active_page(include_content: bool = True, browser_filter: Optional[str] = None) -> str:
+    """Get active browser tab title, URL, and optionally sanitized readable page text."""
+    page = fetch_active_chrome_page(
+        include_content=include_content,
+        timeout=3.0,
+        browser_filter=browser_filter,
+    )
     if not page.get("ok"):
-        return page.get("error") or CHROME_DISCONNECTED_MSG
+        return page.get("error") or NO_BROWSER_MSG
     if not include_content:
-        return f"Active Chrome Tab: {page.get('title') or 'Untitled'}\nURL: {page.get('url') or ''}"
+        b_label = str(page.get("browser") or "Chrome").title()
+        url_line = f"\nURL: {page.get('url')}" if page.get("url") else ""
+        return f"Active {b_label} Tab: {page.get('title') or 'Untitled'}{url_line}"
     return json.dumps({
         "success": True,
+        "browser": page.get("browser", "chrome"),
         "id": page.get("id"),
         "title": page.get("title", ""),
         "url": page.get("url", ""),
@@ -238,73 +305,96 @@ def chrome_get_active_page(include_content: bool = True) -> str:
     }, ensure_ascii=False)
 
 
-def chrome_open_tab(url: str) -> str:
-    """Open a validated http:// or https:// URL in a new Chrome tab."""
+def chrome_open_tab(url: str, browser_filter: Optional[str] = None) -> str:
+    """Open a validated http:// or https:// URL in a browser tab via IPC or OS/UIA."""
+    from execution.browser_uia import normalize_browser_filter, uia_open_browser_tab
+
     ok, normalized_or_err = validate_chrome_url(url)
     if not ok:
         return normalized_or_err
-    resp = _send_chrome_request("new_tab", {"url": normalized_or_err}, timeout=3.0)
-    if not resp.get("ok"):
-        if resp.get("disconnected") or _is_disconnected_error(resp.get("error", "")):
-            return CHROME_DISCONNECTED_MSG
-        return f"Failed to open Chrome tab: {resp.get('error')}"
-    res = resp.get("result") or {}
-    title = res.get("title") or normalized_or_err
-    final_url = res.get("url") or normalized_or_err
-    return f"Opened in Chrome: {title} ({final_url}) [Tab ID: {res.get('id')}]."
+
+    norm_browser = normalize_browser_filter(browser_filter)
+    if _should_use_chrome_ipc(norm_browser):
+        resp = _send_chrome_request("new_tab", {"url": normalized_or_err}, timeout=3.0)
+        if resp.get("ok"):
+            res = resp.get("result") or {}
+            title = res.get("title") or normalized_or_err
+            final_url = res.get("url") or normalized_or_err
+            return f"Opened in Chrome: {title} ({final_url}) [Tab ID: {res.get('id')}]."
+
+    uia_res = uia_open_browser_tab(normalized_or_err, browser_filter=norm_browser)
+    if not uia_res.get("ok"):
+        return uia_res.get("error") or "Failed to open URL in browser."
+    b_label = str(uia_res.get("browser") or "browser").title()
+    return f"Opened in {b_label}: {uia_res.get('url')}."
 
 
-def chrome_switch_tab(tab_id: Optional[int] = None, query: Optional[str] = None) -> str:
-    """Switch Chrome focus to a tab matched by tab_id or case-insensitive title/URL query."""
-    target_id = tab_id
-    if target_id is None and query:
-        list_resp = _send_chrome_request("list_tabs", {}, timeout=3.0)
-        if not list_resp.get("ok"):
-            if list_resp.get("disconnected") or _is_disconnected_error(list_resp.get("error", "")):
-                return CHROME_DISCONNECTED_MSG
-            return f"Failed to inspect Chrome tabs: {list_resp.get('error')}"
-        matched, _ = _match_chrome_tab(list_resp.get("result", []), query)
-        if matched is None:
-            return f"No open Chrome tab matched '{query}'."
-        target_id = matched.get("id")
-    if target_id is None:
-        return "Specify a Chrome tab ID or tab name/URL to switch to."
+def chrome_switch_tab(
+    tab_id: Optional[int] = None,
+    query: Optional[str] = None,
+    browser_filter: Optional[str] = None,
+) -> str:
+    """Switch browser focus to a tab matched by tab_id or case-insensitive title/URL query."""
+    from execution.browser_uia import normalize_browser_filter, uia_switch_browser_tab
 
-    resp = _send_chrome_request("activate_tab", {"tab_id": int(target_id)}, timeout=3.0)
-    if not resp.get("ok"):
-        if resp.get("disconnected") or _is_disconnected_error(resp.get("error", "")):
-            return CHROME_DISCONNECTED_MSG
-        return f"Failed to switch Chrome tab: {resp.get('error')}"
-    res = resp.get("result") or {}
-    return f"Switched to Chrome tab {res.get('id', target_id)}: {res.get('title') or ''} ({res.get('url') or ''})."
+    norm_browser = normalize_browser_filter(browser_filter)
+    if _should_use_chrome_ipc(norm_browser):
+        target_id = tab_id
+        if target_id is None and query:
+            list_resp = _send_chrome_request("list_tabs", {}, timeout=3.0)
+            if list_resp.get("ok"):
+                matched, _ = _match_chrome_tab(list_resp.get("result", []), query)
+                if matched is not None:
+                    target_id = matched.get("id")
+        if target_id is not None:
+            resp = _send_chrome_request("activate_tab", {"tab_id": int(target_id)}, timeout=3.0)
+            if resp.get("ok"):
+                res = resp.get("result") or {}
+                return f"Switched to Chrome tab {res.get('id', target_id)}: {res.get('title') or ''} ({res.get('url') or ''})."
+
+    q_str = str(query or (str(tab_id) if tab_id is not None else "")).strip()
+    if not q_str:
+        return "Specify a browser tab name or index to switch to."
+    uia_res = uia_switch_browser_tab(q_str, browser_filter=norm_browser, timeout=3.0)
+    if not uia_res.get("ok"):
+        return uia_res.get("error") or NO_BROWSER_MSG
+    b_label = str(uia_res.get("browser") or "browser").title()
+    return f"Switched to {b_label} tab: {uia_res.get('title')}."
 
 
-def chrome_close_tab(tab_id: Optional[int] = None, query: Optional[str] = None) -> str:
-    """Close ONLY a single matched Chrome tab by tab_id, title/URL query, or active tab."""
-    target_id = tab_id
-    matched_label = ""
-    if target_id is None and query:
-        list_resp = _send_chrome_request("list_tabs", {}, timeout=3.0)
-        if not list_resp.get("ok"):
-            if list_resp.get("disconnected") or _is_disconnected_error(list_resp.get("error", "")):
-                return CHROME_DISCONNECTED_MSG
-            return f"Failed to inspect Chrome tabs: {list_resp.get('error')}"
-        matched, all_matches = _match_chrome_tab(list_resp.get("result", []), query)
-        if not all_matches:
-            return f"No open Chrome tab matched '{query}'."
-        if len(all_matches) > 1:
-            preview = ", ".join(str(t.get("title") or t.get("url") or t.get("id")) for t in all_matches[:3])
-            return f"Multiple Chrome tabs matched '{query}' ({preview}). Specify a more exact tab name so only one tab is closed."
-        target_id = matched.get("id")
-        matched_label = f" ({matched.get('title') or matched.get('url') or target_id})"
+def chrome_close_tab(
+    tab_id: Optional[int] = None,
+    query: Optional[str] = None,
+    browser_filter: Optional[str] = None,
+) -> str:
+    """Close ONLY a single matched browser tab by tab_id, query, or active tab."""
+    from execution.browser_uia import normalize_browser_filter, uia_close_browser_tab
 
-    args = {"tab_id": int(target_id)} if target_id is not None else {}
-    resp = _send_chrome_request("close_tab", args, timeout=3.0)
-    if not resp.get("ok"):
-        if resp.get("disconnected") or _is_disconnected_error(resp.get("error", "")):
-            return CHROME_DISCONNECTED_MSG
-        return f"Failed to close Chrome tab: {resp.get('error')}"
-    return f"Closed Chrome tab{matched_label}."
+    norm_browser = normalize_browser_filter(browser_filter)
+    if _should_use_chrome_ipc(norm_browser):
+        target_id = tab_id
+        matched_label = ""
+        if target_id is None and query:
+            list_resp = _send_chrome_request("list_tabs", {}, timeout=3.0)
+            if list_resp.get("ok"):
+                matched, all_matches = _match_chrome_tab(list_resp.get("result", []), query)
+                if not all_matches:
+                    return f"No open Chrome tab matched '{query}'."
+                if len(all_matches) > 1:
+                    preview = ", ".join(str(t.get("title") or t.get("url") or t.get("id")) for t in all_matches[:3])
+                    return f"Multiple Chrome tabs matched '{query}' ({preview}). Specify a more exact tab name so only one tab is closed."
+                target_id = matched.get("id")
+                matched_label = f" ({matched.get('title') or matched.get('url') or target_id})"
+        args = {"tab_id": int(target_id)} if target_id is not None else {}
+        resp = _send_chrome_request("close_tab", args, timeout=3.0)
+        if resp.get("ok"):
+            return f"Closed Chrome tab{matched_label}."
+
+    uia_res = uia_close_browser_tab(query=query, browser_filter=norm_browser, timeout=3.0)
+    if not uia_res.get("ok"):
+        return uia_res.get("error") or NO_BROWSER_MSG
+    b_label = str(uia_res.get("browser") or "browser").title()
+    return f"Closed {b_label} tab: {uia_res.get('title')}."
 
 
 def get_browser_state() -> str:

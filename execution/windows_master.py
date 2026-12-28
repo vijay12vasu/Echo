@@ -946,12 +946,17 @@ def open_windows_settings(page: str = "home") -> str:
         "wifi": "ms-settings:network-wifi",
         "wi-fi": "ms-settings:network-wifi",
         "windows update": "ms-settings:windowsupdate",
+        "windowsupdate": "ms-settings:windowsupdate",
         "update": "ms-settings:windowsupdate",
         "display": "ms-settings:display",
+        "nightlight": "ms-settings:nightlight",
+        "night light": "ms-settings:nightlight",
         "sound": "ms-settings:sound",
         "audio": "ms-settings:sound",
         "apps": "ms-settings:appsfeatures",
         "battery": "ms-settings:batterysaver",
+        "batterysaver": "ms-settings:batterysaver",
+        "battery saver": "ms-settings:batterysaver",
         "power": "ms-settings:powersleep",
         "storage": "ms-settings:storagesense",
         "personalization": "ms-settings:personalization",
@@ -961,6 +966,14 @@ def open_windows_settings(page: str = "home") -> str:
         "taskbar": "ms-settings:taskbar",
         "notifications": "ms-settings:notifications",
         "startup": "ms-settings:startupapps",
+        "defender": "ms-settings:windowsdefender",
+        "windows defender": "ms-settings:windowsdefender",
+        "windows security": "ms-settings:windowsdefender",
+        "security": "ms-settings:windowsdefender",
+        "accounts": "ms-settings:accounts",
+        "time": "ms-settings:dateandtime",
+        "accessibility": "ms-settings:easeofaccess",
+        "gaming": "ms-settings:gaming",
         "about": "ms-settings:about",
     }
     key = str(page or "home").strip().casefold()
@@ -969,7 +982,7 @@ def open_windows_settings(page: str = "home") -> str:
         return _error(
             "open_windows_settings",
             "unsupported_page",
-            "Supported pages: home, Bluetooth, network, Wi-Fi, Windows Update, display, sound, apps, battery, power, storage, personalization, privacy, default apps, taskbar, notifications, startup, about",
+            "Supported pages: home, nightlight, batterysaver, windowsupdate, defender, sound, display, bluetooth, wifi, network, storage, apps, startup, privacy, personalization, taskbar, accounts, time, accessibility, gaming, about",
             recoverable=False,
         )
     if os.name != "nt":
@@ -1527,3 +1540,463 @@ def empty_recycle_bin(drive: str = "") -> str:
         return _result("empty_recycle_bin", drive=drive_label, message=f"Emptied Recycle Bin ({drive_label}).")
     except Exception as exc:
         return _error("empty_recycle_bin", "recycle_bin_failed", exc)
+
+
+class _SYSTEM_POWER_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", ctypes.c_ubyte),
+        ("BatteryFlag", ctypes.c_ubyte),
+        ("BatteryLifePercent", ctypes.c_ubyte),
+        ("SystemStatusFlag", ctypes.c_ubyte),
+        ("BatteryLifeTime", ctypes.c_ulong),
+        ("BatteryFullLifeTime", ctypes.c_ulong),
+    ]
+
+
+def _read_system_power_status() -> dict:
+    status = _SYSTEM_POWER_STATUS()
+    plugged_in = None
+    battery_percent = None
+    battery_saver_on = False
+    try:
+        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(status)):
+            if status.ACLineStatus in (0, 1):
+                plugged_in = (status.ACLineStatus == 1)
+            if status.BatteryLifePercent <= 100:
+                battery_percent = int(status.BatteryLifePercent)
+            battery_saver_on = bool(status.SystemStatusFlag & 1)
+    except Exception:
+        pass
+    if battery_percent is None or plugged_in is None:
+        try:
+            batt = psutil.sensors_battery()
+            if batt is not None:
+                if battery_percent is None:
+                    battery_percent = int(round(batt.percent))
+                if plugged_in is None:
+                    plugged_in = bool(batt.power_plugged)
+        except Exception:
+            pass
+    return {
+        "battery_saver_on": battery_saver_on,
+        "plugged_in": plugged_in,
+        "battery_percent": battery_percent,
+    }
+
+
+def _query_powercfg_timeouts(sub_guid: str, setting_guid: str) -> tuple[Optional[int], Optional[int]]:
+    """Query AC/DC timeout in minutes via `powercfg /query SCHEME_CURRENT ...`."""
+    try:
+        proc = subprocess.run(
+            ["powercfg", "/query", "SCHEME_CURRENT", sub_guid, setting_guid],
+            capture_output=True, text=True, timeout=4.0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = proc.stdout or ""
+        ac_m = re.search(r"Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)", out)
+        dc_m = re.search(r"Current DC Power Setting Index:\s*0x([0-9a-fA-F]+)", out)
+        ac_min = round(int(ac_m.group(1), 16) / 60) if ac_m else None
+        dc_min = round(int(dc_m.group(1), 16) / 60) if dc_m else None
+        return ac_min, dc_min
+    except Exception:
+        return None, None
+
+
+def get_power_and_battery_settings() -> str:
+    """Read live Windows 11 active power plan, Battery Saver state, charge status, and screen/sleep timeouts."""
+    if os.name != "nt":
+        return _error("get_power_and_battery_settings", "unsupported_os", "Power settings are available only on Windows.", recoverable=False)
+    try:
+        power_plan = "Balanced"
+        plan_guid = ""
+        try:
+            proc = subprocess.run(
+                ["powercfg", "/getactivescheme"],
+                capture_output=True, text=True, timeout=4.0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            m = re.search(r"GUID:\s*([0-9a-fA-F-]+)\s*\(([^)]+)\)", proc.stdout or "")
+            if m:
+                plan_guid = m.group(1).strip()
+                power_plan = m.group(2).strip()
+        except Exception:
+            pass
+
+        pwr = _read_system_power_status()
+        ac_screen, dc_screen = _query_powercfg_timeouts(
+            "7516b95f-f776-4464-8c53-06167f40cc99",
+            "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e",
+        )
+        ac_sleep, dc_sleep = _query_powercfg_timeouts(
+            "238c9fa8-0aad-41ed-83f4-97be242c8f20",
+            "29f6c1db-86da-48c5-9fdb-f2b67b1f44da",
+        )
+
+        saver_str = "ON" if pwr["battery_saver_on"] else "OFF"
+        plug_str = "Plugged in" if pwr["plugged_in"] is True else ("On battery" if pwr["plugged_in"] is False else "Unknown")
+        batt_str = f"{pwr['battery_percent']}%" if pwr["battery_percent"] is not None else "N/A"
+        lines = [
+            f"Power plan: {power_plan}",
+            f"Battery Saver: {saver_str} ({plug_str}, {batt_str})",
+        ]
+        if ac_screen is not None or dc_screen is not None:
+            lines.append(f"Screen timeout: {ac_screen if ac_screen is not None else '?'} min AC / {dc_screen if dc_screen is not None else '?'} min battery")
+        if ac_sleep is not None or dc_sleep is not None:
+            lines.append(f"Sleep timeout: {ac_sleep if ac_sleep is not None else '?'} min AC / {dc_sleep if dc_sleep is not None else '?'} min battery")
+
+        return _result(
+            "get_power_and_battery_settings",
+            power_plan=power_plan,
+            power_plan_guid=plan_guid,
+            battery_saver_on=pwr["battery_saver_on"],
+            plugged_in=pwr["plugged_in"],
+            battery_percent=pwr["battery_percent"],
+            ac_screen_timeout_min=ac_screen,
+            dc_screen_timeout_min=dc_screen,
+            ac_sleep_timeout_min=ac_sleep,
+            dc_sleep_timeout_min=dc_sleep,
+            summary="\n".join(lines),
+        )
+    except Exception as exc:
+        return _error("get_power_and_battery_settings", "power_query_failed", exc)
+
+
+class _DEVMODEW(ctypes.Structure):
+    _fields_ = [
+        ("dmDeviceName", ctypes.c_wchar * 32),
+        ("dmSpecVersion", ctypes.c_ushort),
+        ("dmDriverVersion", ctypes.c_ushort),
+        ("dmSize", ctypes.c_ushort),
+        ("dmDriverExtra", ctypes.c_ushort),
+        ("dmFields", ctypes.c_ulong),
+        ("dmPositionX", ctypes.c_long),
+        ("dmPositionY", ctypes.c_long),
+        ("dmDisplayOrientation", ctypes.c_ulong),
+        ("dmDisplayFixedOutput", ctypes.c_ulong),
+        ("dmColor", ctypes.c_short),
+        ("dmDuplex", ctypes.c_short),
+        ("dmYResolution", ctypes.c_short),
+        ("dmTTOption", ctypes.c_short),
+        ("dmCollate", ctypes.c_short),
+        ("dmFormName", ctypes.c_wchar * 32),
+        ("dmLogPixels", ctypes.c_ushort),
+        ("dmBitsPerPel", ctypes.c_ulong),
+        ("dmPelsWidth", ctypes.c_ulong),
+        ("dmPelsHeight", ctypes.c_ulong),
+        ("dmDisplayFlags", ctypes.c_ulong),
+        ("dmDisplayFrequency", ctypes.c_ulong),
+        ("dmICMMethod", ctypes.c_ulong),
+        ("dmICMIntent", ctypes.c_ulong),
+        ("dmMediaType", ctypes.c_ulong),
+        ("dmDitherType", ctypes.c_ulong),
+        ("dmReserved1", ctypes.c_ulong),
+        ("dmReserved2", ctypes.c_ulong),
+        ("dmPanningWidth", ctypes.c_ulong),
+        ("dmPanningHeight", ctypes.c_ulong),
+    ]
+
+
+def get_display_settings() -> str:
+    """Read live Windows 11 screen resolution, refresh rate (Hz), scale factor, and Light/Dark theme."""
+    if os.name != "nt":
+        return _error("get_display_settings", "unsupported_os", "Display settings are available only on Windows.", recoverable=False)
+    try:
+        width = 0
+        height = 0
+        refresh_hz = 0
+        dm = _DEVMODEW()
+        dm.dmSize = ctypes.sizeof(_DEVMODEW)
+        ENUM_CURRENT_SETTINGS = -1
+        if ctypes.windll.user32.EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
+            width = int(dm.dmPelsWidth)
+            height = int(dm.dmPelsHeight)
+            refresh_hz = int(dm.dmDisplayFrequency)
+
+        scale_percent = 100
+        try:
+            dpi = int(ctypes.windll.user32.GetDpiForSystem())
+            if dpi > 0:
+                scale_percent = int(round((dpi / 96.0) * 100))
+        except Exception:
+            pass
+
+        theme_mode = "Unknown"
+        try:
+            import winreg
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+                apps_light, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                theme_mode = "Light" if int(apps_light) == 1 else "Dark"
+        except Exception:
+            pass
+
+        resolution = f"{width}x{height}" if width and height else "Unknown"
+        summary = (
+            f"Display: {resolution} @ {refresh_hz} Hz\n"
+            f"Scale: {scale_percent}% | Theme: {theme_mode} mode"
+        )
+        return _result(
+            "get_display_settings",
+            width=width,
+            height=height,
+            resolution=resolution,
+            refresh_rate_hz=refresh_hz,
+            scale_percent=scale_percent,
+            theme_mode=theme_mode,
+            summary=summary,
+        )
+    except Exception as exc:
+        return _error("get_display_settings", "display_query_failed", exc)
+
+
+def get_startup_apps(query: str = "", limit: int = 50) -> str:
+    """List current user and machine startup apps from Registry Run keys and Startup folders cleanly."""
+    if os.name != "nt":
+        return _error("get_startup_apps", "unsupported_os", "Startup apps are available only on Windows.", recoverable=False)
+    try:
+        rows = _read_startup_registry_entries()
+        for folder_label, base in (("User Startup", os.getenv("APPDATA", "")), ("All Users Startup", os.getenv("PROGRAMDATA", ""))):
+            path = os.path.join(base, r"Microsoft\Windows\Start Menu\Programs\Startup") if base else ""
+            try:
+                for entry in os.scandir(path) if path and os.path.isdir(path) else []:
+                    rows.append({"name": entry.name[:200], "command": entry.path[:500], "source": folder_label})
+            except OSError:
+                continue
+        needle = str(query or "").strip().casefold()[:100]
+        if needle:
+            rows = [r for r in rows if needle in (r["name"] + " " + r["command"]).casefold()]
+        cap = max(1, min(int(limit or 50), 200))
+        sliced = rows[:cap]
+        lines = [f"Startup Apps ({len(rows)} found):"]
+        for idx, r in enumerate(sliced[:20], 1):
+            lines.append(f"{idx}. {r['name']} ({r['source']})")
+        if not rows:
+            lines = ["No startup apps found in Run keys or Startup folders."]
+        return _result("get_startup_apps", apps=sliced, programs=sliced, count=len(rows), summary="\n".join(lines))
+    except Exception as exc:
+        return _error("get_startup_apps", "startup_query_failed", exc)
+
+
+def get_connected_bluetooth_devices() -> str:
+    """List paired and currently connected Bluetooth devices cleanly alongside radio state."""
+    if os.name != "nt":
+        return _error("get_connected_bluetooth_devices", "unsupported_os", "Bluetooth inspection is available only on Windows.", recoverable=False)
+    try:
+        output = _run_powershell(
+            _winrt_radios_prelude()
+            + "$radios = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]::GetRadiosAsync(); "
+            "$list = $asTask.MakeGenericMethod([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]).Invoke($null, @($radios)).GetAwaiter().GetResult(); "
+            "$bt = $list | Where-Object { $_.Kind -eq 'Bluetooth' } | Select-Object -First 1; "
+            "$state = if ($bt) { [string]$bt.State } else { 'Unavailable' }; "
+            "$allDevs = @(Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -and $_.InstanceId -like 'BTHENUM\\DEV_*' }); "
+            "$connected = @($allDevs | Where-Object { $_.Status -eq 'OK' } | Select-Object -ExpandProperty FriendlyName -Unique); "
+            "$paired = @($allDevs | Select-Object -ExpandProperty FriendlyName -Unique); "
+            "[pscustomobject]@{ State=$state; Connected=$connected; Paired=$paired } | ConvertTo-Json -Depth 3 -Compress",
+            timeout_seconds=6.0,
+        )
+        parsed = json.loads(output.strip()) if output.strip() else {}
+        state = str(parsed.get("State") or "Unavailable")
+        radio_on = (state.lower() == "on")
+
+        def _norm_list(val):
+            if isinstance(val, str):
+                return [val.strip()] if val.strip() else []
+            return [str(v).strip() for v in (val or []) if str(v).strip()]
+
+        connected = _norm_list(parsed.get("Connected"))
+        paired = _norm_list(parsed.get("Paired"))
+        if not radio_on:
+            summary = f"Bluetooth is {state}. No devices connected."
+        elif connected:
+            summary = f"Bluetooth is ON. Connected device(s): {', '.join(connected)}."
+        elif paired:
+            summary = f"Bluetooth is ON. No active connections; paired devices: {', '.join(paired)}."
+        else:
+            summary = "Bluetooth is ON. No paired or connected devices found."
+        return _result(
+            "get_connected_bluetooth_devices",
+            radio_enabled=radio_on,
+            state=state,
+            connected_devices=connected,
+            paired_devices=paired,
+            count=len(connected),
+            summary=summary,
+        )
+    except Exception as exc:
+        return _error("get_connected_bluetooth_devices", "bluetooth_query_failed", exc)
+
+
+def set_power_mode(mode: str = "balanced") -> str:
+    """Switch Windows power scheme cleanly (power_saver, balanced, performance)."""
+    if os.name != "nt":
+        return _error("set_power_mode", "unsupported_os", "Power mode control is available only on Windows.", recoverable=False)
+    norm = " ".join(str(mode or "").strip().lower().replace("-", "_").split())
+    aliases = {
+        "power_saver": "power_saver", "power saver": "power_saver", "saver": "power_saver",
+        "battery_saver": "power_saver", "battery saver": "power_saver", "eco": "power_saver",
+        "balanced": "balanced",
+        "performance": "performance", "high_performance": "performance", "high performance": "performance",
+        "best_performance": "performance", "best performance": "performance",
+    }
+    target = aliases.get(norm)
+    if not target:
+        return _error("set_power_mode", "invalid_argument", "Supported power modes: power_saver, balanced, performance.", recoverable=False)
+    guid_map = {
+        "power_saver": "a1841308-3541-4fab-bc81-f71556f20b4a",
+        "balanced": "381b4222-f694-41f0-9685-ff5bb260df2e",
+        "performance": "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
+    }
+    try:
+        proc = subprocess.run(
+            ["powercfg", "/setactive", guid_map[target]],
+            capture_output=True, text=True, timeout=4.0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0:
+            label = target.replace("_", " ").title()
+            return _result("set_power_mode", mode=target, message=f"Set Windows power mode to {label}.")
+        # Modern Standby systems often expose only Balanced plan and use Settings UI overlay; open power settings honestly
+        open_windows_settings("power")
+        return _result(
+            "set_power_mode",
+            mode=target,
+            applied=False,
+            fallback_settings_opened=True,
+            message=f"Windows prevented setting scheme '{target}' silently (Modern Standby system); opened Power & Battery settings.",
+        )
+    except Exception as exc:
+        return _error("set_power_mode", "power_mode_failed", exc)
+
+
+def set_battery_saver(enabled: bool = True) -> str:
+    """Toggle Windows Battery Saver threshold cleanly or open Battery Saver settings honestly if plugged in."""
+    if os.name != "nt":
+        return _error("set_battery_saver", "unsupported_os", "Battery Saver control is available only on Windows.", recoverable=False)
+    if not isinstance(enabled, bool):
+        enabled = str(enabled).strip().lower() in {"1", "true", "on", "yes", "enable"}
+    try:
+        pwr = _read_system_power_status()
+        threshold = 100 if enabled else 20
+        subprocess.run(
+            ["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "SUB_ENERGYSAVER", "ESBATTTHRESHOLD", str(threshold)],
+            capture_output=True, text=True, timeout=4.0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        subprocess.run(
+            ["powercfg", "/setactive", "SCHEME_CURRENT"],
+            capture_output=True, text=True, timeout=4.0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        after = _read_system_power_status()
+        if enabled and pwr.get("plugged_in") is True and not after.get("battery_saver_on"):
+            open_windows_settings("batterysaver")
+            return _result(
+                "set_battery_saver",
+                enabled=enabled,
+                battery_saver_on=False,
+                fallback_settings_opened=True,
+                message="Your laptop is plugged in, so Windows prevents activating Battery Saver while charging; opened Battery Saver settings.",
+            )
+        state_word = "ON" if after.get("battery_saver_on") else "OFF"
+        return _result(
+            "set_battery_saver",
+            enabled=enabled,
+            battery_saver_on=bool(after.get("battery_saver_on")),
+            message=f"Battery Saver threshold updated (Battery Saver is now {state_word}).",
+        )
+    except Exception as exc:
+        return _error("set_battery_saver", "battery_saver_failed", exc)
+
+
+def set_night_light(enabled: bool = True) -> str:
+    """Toggle Night Light cleanly via CloudStore state when supported, or open Night Light settings honestly."""
+    if os.name != "nt":
+        return _error("set_night_light", "unsupported_os", "Night Light control is available only on Windows.", recoverable=False)
+    if not isinstance(enabled, bool):
+        enabled = str(enabled).strip().lower() in {"1", "true", "on", "yes", "enable"}
+    try:
+        import winreg
+        key_path = (
+            r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current"
+            r"\default$windows.data.bluelightreduction.bluelightreductionstate"
+            r"\windows.data.bluelightreduction.bluelightreductionstate"
+        )
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+                raw, reg_type = winreg.QueryValueEx(key, "Data")
+                data = bytearray(raw)
+                # Windows 11 CloudStore binary header: index 18 encodes enabled state (0x15 on / 0x13 off) when byte len > 24
+                if len(data) > 24 and data[18] in (0x13, 0x15):
+                    data[18] = 0x15 if enabled else 0x13
+                    winreg.SetValueEx(key, "Data", 0, reg_type, bytes(data))
+                    label = "ON" if enabled else "OFF"
+                    return _result("set_night_light", enabled=enabled, message=f"Updated Night Light state to {label}.")
+        except OSError:
+            pass
+
+        open_windows_settings("nightlight")
+        return _result(
+            "set_night_light",
+            enabled=enabled,
+            fallback_settings_opened=True,
+            message="Opened Windows Night Light settings (Windows restricts direct background Night Light toggling cleanly on this build).",
+        )
+    except Exception as exc:
+        return _error("set_night_light", "night_light_failed", exc)
+
+
+def set_taskbar_autohide(enabled: bool = True) -> str:
+    """Toggle Windows taskbar auto-hide via Explorer StuckRects3 registry setting and notify taskbar."""
+    if os.name != "nt":
+        return _error("set_taskbar_autohide", "unsupported_os", "Taskbar control is available only on Windows.", recoverable=False)
+    if not isinstance(enabled, bool):
+        enabled = str(enabled).strip().lower() in {"1", "true", "on", "yes", "enable"}
+    try:
+        import winreg
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+            raw, reg_type = winreg.QueryValueEx(key, "Settings")
+            data = bytearray(raw)
+            if len(data) <= 8:
+                return _error("set_taskbar_autohide", "taskbar_invalid_state", "Unexpected StuckRects3 buffer layout.")
+            if enabled:
+                data[8] |= 0x01
+            else:
+                data[8] &= ~0x01
+            winreg.SetValueEx(key, "Settings", 0, reg_type, bytes(data))
+
+        try:
+            HWND_BROADCAST = 0xFFFF
+            WM_SETTINGCHANGE = 0x001A
+            SMTO_ABORTIFHUNG = 0x0002
+            ctypes.windll.user32.SendMessageTimeoutW(
+                HWND_BROADCAST, WM_SETTINGCHANGE, 0, "TraySettings", SMTO_ABORTIFHUNG, 500, None
+            )
+        except Exception:
+            pass
+        state_word = "enabled" if enabled else "disabled"
+        return _result(
+            "set_taskbar_autohide",
+            enabled=enabled,
+            message=f"Taskbar auto-hide {state_word}. (If Windows Explorer doesn't refresh immediately, Taskbar Settings or Explorer restart applies it.)",
+        )
+    except Exception as exc:
+        return _error("set_taskbar_autohide", "taskbar_failed", exc)
+
+
+def set_screen_timeout(minutes: int) -> str:
+    """Set Windows AC and DC display monitor timeout in minutes (0 = Never, up to 480)."""
+    if os.name != "nt":
+        return _error("set_screen_timeout", "unsupported_os", "Screen timeout control is available only on Windows.", recoverable=False)
+    try:
+        m = int(minutes)
+    except (TypeError, ValueError):
+        return _error("set_screen_timeout", "invalid_argument", "Minutes must be a whole number between 0 and 480.", recoverable=False)
+    if m < 0 or m > 480:
+        return _error("set_screen_timeout", "invalid_argument", "Minutes must be between 0 (Never) and 480.", recoverable=False)
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        p1 = subprocess.run(["powercfg", "/change", "monitor-timeout-ac", str(m)], capture_output=True, text=True, timeout=4.0, creationflags=flags)
+        p2 = subprocess.run(["powercfg", "/change", "monitor-timeout-dc", str(m)], capture_output=True, text=True, timeout=4.0, creationflags=flags)
+        if p1.returncode != 0 and p2.returncode != 0:
+            err = (p1.stderr or p2.stderr or "powercfg rejected timeout change").strip()
+            return _error("set_screen_timeout", "screen_timeout_failed", err)
+        desc = "Never" if m == 0 else f"{m} minute(s)"
+        return _result("set_screen_timeout", minutes=m, message=f"Set AC and DC screen timeout to {desc}.")
+    except Exception as exc:
+        return _error("set_screen_timeout", "screen_timeout_failed", exc)
