@@ -226,14 +226,15 @@ class LocalLLMProvider(BaseModel):
                 body = response.read().decode('utf-8')
                 return json.loads(body)
             
-    def generate(self, prompt: str, timeout: float = None) -> str:
+    def generate(self, prompt: str, timeout: float = None, messages: list = None) -> str:
         self._ensure_running()
         
         # Override aggressive router timeouts (e.g. 10s) with local timeout
         actual_timeout = max(timeout, LOCAL_LLM_REQUEST_TIMEOUT) if timeout else LOCAL_LLM_REQUEST_TIMEOUT
         
+        chat_messages = list(messages) if messages else [{"role": "user", "content": prompt}]
         payload = {
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": chat_messages,
             "temperature": 0.1, # Slightly deterministic
             "stream": False
         }
@@ -244,13 +245,14 @@ class LocalLLMProvider(BaseModel):
         except (KeyError, IndexError) as e:
             raise ValueError(f"Malformed response from local API: {result}") from e
 
-    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None):
+    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None, messages: list = None):
         """Stream response deltas incrementally from llama-server SSE endpoint."""
         self._ensure_running()
 
         actual_timeout = max(timeout, LOCAL_LLM_REQUEST_TIMEOUT) if timeout else LOCAL_LLM_REQUEST_TIMEOUT
+        chat_messages = list(messages) if messages else [{"role": "user", "content": prompt}]
         payload = {
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": chat_messages,
             "temperature": 0.1,
             "stream": True,
         }
@@ -264,7 +266,7 @@ class LocalLLMProvider(BaseModel):
             error_prefix="Local API",
         )
             
-    def chat_with_tools(self, prompt: str, tools: list, tool_executor, timeout: float = None) -> tuple[str, list[str]]:
+    def chat_with_tools(self, prompt: str, tools: list, tool_executor, timeout: float = None, messages: list = None) -> tuple[str, list[str]]:
         self._ensure_running()
         
         actual_timeout = max(timeout, LOCAL_LLM_REQUEST_TIMEOUT) if timeout else LOCAL_LLM_REQUEST_TIMEOUT
@@ -277,7 +279,7 @@ class LocalLLMProvider(BaseModel):
             else:
                 oai_tools.append(t)
                 
-        messages = [{"role": "user", "content": prompt}]
+        messages = list(messages) if messages else [{"role": "user", "content": prompt}]
         tools_used = []
         
         for _ in range(self.MAX_TOOL_ROUNDS):

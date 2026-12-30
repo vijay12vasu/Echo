@@ -58,7 +58,10 @@ def test_casual_text_does_not_resume_or_cancel_unrelated_pending_file_action():
 
 def test_affirmative_only_confirms_a_specific_pending_action():
     classifier = IntentClassifier()
-    assert classifier.classify("yes").intent == Intent.CLARIFICATION
+    yes_no_pending = classifier.classify("yes")
+    assert yes_no_pending.intent == Intent.TASK_CONTINUATION
+    assert yes_no_pending.intent != Intent.CONFIRMATION_RESPONSE
+    assert classifier.classify("no").intent == Intent.TASK_CONTINUATION
     assert classifier.classify("yes, continue", has_pending_confirmation=True).intent == Intent.CONFIRMATION_RESPONSE
     cancellation = classifier.classify("Cancel the download task")
     assert cancellation.intent == Intent.CANCELLATION

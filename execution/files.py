@@ -1047,18 +1047,12 @@ def _normalize_file_category(category: str) -> str:
     return _CATEGORY_ALIASES.get(raw, raw)
 
 
-def _get_category_scan_roots(scope: str = "all") -> tuple[str, list[str]]:
+def _get_category_scan_roots(scope: str = "all", *, deep: bool = False) -> tuple[str, list[str]]:
     raw = str(scope or "all").strip().strip('"\'')
     low = raw.lower()
     if low in {"", "all", "*", "laptop", "my laptop", "pc", "my pc", "this pc", "computer"}:
         roots: list[str] = []
-        home = os.path.expanduser("~")
-        if home and os.path.isdir(home):
-            roots.append(home)
-        else:
-            users_dir = r"C:\Users"
-            if os.path.isdir(users_dir):
-                roots.append(users_dir)
+        # 1. Secondary local data drives FIRST (D:\, E:\, etc.) so phone sync folders never starve D:\
         if os.name == "nt":
             sys_drive = (os.environ.get("SystemDrive", "C:") or "C:").rstrip("\\/").upper()
             mounted: list[str] = []
@@ -1069,7 +1063,7 @@ def _get_category_scan_roots(scope: str = "all") -> tuple[str, list[str]]:
                     if "cdrom" in opts:
                         continue
                     mp = str(getattr(part, "mountpoint", "") or "")
-                    if mp and mp[:2].upper() != sys_drive and os.path.isdir(mp):
+                    if mp and mp.rstrip("\\/").upper() != sys_drive and os.path.isdir(mp):
                         mounted.append(mp)
             except Exception:
                 mounted = []
@@ -1079,6 +1073,39 @@ def _get_category_scan_roots(scope: str = "all") -> tuple[str, list[str]]:
                     if f"{ch}:" != sys_drive and os.path.isdir(cand):
                         mounted.append(cand)
             roots.extend(mounted)
+
+        # 2. Primary user libraries under ~ (skipping AppData & CrossDevice here)
+        home = os.path.expanduser("~")
+        if home and os.path.isdir(home):
+            seen_roots = {os.path.normcase(os.path.abspath(r)) for r in roots}
+            for lib in ("Videos", "Downloads", "Desktop", "Documents", "Music", "Pictures"):
+                cand = os.path.join(home, lib)
+                norm = os.path.normcase(os.path.abspath(cand))
+                if os.path.isdir(cand) and norm not in seen_roots:
+                    seen_roots.add(norm)
+                    roots.append(cand)
+            # Remaining custom non-system subfolders under ~ (defer CrossDevice to end)
+            try:
+                with os.scandir(home) as it:
+                    for entry in it:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        nlow = entry.name.lower()
+                        if nlow.startswith(".") or nlow in _CATEGORY_SKIP_DIRS or nlow == "crossdevice":
+                            continue
+                        norm = os.path.normcase(os.path.abspath(entry.path))
+                        if norm not in seen_roots:
+                            seen_roots.add(norm)
+                            roots.append(entry.path)
+            except OSError:
+                pass
+            # 3. Deferred synced phone storage ONLY on deep=True (at the very end)
+            if deep:
+                cd_path = os.path.join(home, "CrossDevice")
+                if os.path.isdir(cd_path):
+                    roots.append(cd_path)
+        elif os.path.isdir(r"C:\Users"):
+            roots.append(r"C:\Users")
         return "This PC", roots
 
     m_drv = re.fullmatch(r"([a-z])(?:\s*:?\s*(?:\\|drive))?", low, re.I)
@@ -1131,6 +1158,7 @@ def scan_user_files_by_category(
     scope: str = "all",
     max_results: int = 50,
     min_size_mb: Optional[float] = None,
+    deep: bool = False,
 ) -> str:
     """Scan local user drives/folders cleanly by everyday file category (movies, music, photos, pdfs, etc.)."""
     import json
@@ -1147,7 +1175,13 @@ def scan_user_files_by_category(
             "message": f"Unknown file category '{category}'. Supported categories: {supported}.",
         }, ensure_ascii=False)
 
-    scope_label, roots = _get_category_scan_roots(scope)
+    deep_mode = bool(deep)
+    try:
+        scope_label, roots = _get_category_scan_roots(scope, deep=deep_mode)
+    except TypeError:
+        # Backward compatibility when tests monkeypatch 1-arg _get_category_scan_roots(scope)
+        scope_label, roots = _get_category_scan_roots(scope)
+
     if not roots:
         return json.dumps({
             "success": False,
@@ -1157,13 +1191,19 @@ def scan_user_files_by_category(
             "message": f"Scan location not found: {scope_label}.",
         }, ensure_ascii=False)
 
+    # Order roots so CrossDevice is always deferred behind real local drives/libraries
+    non_cd_roots = [r for r in roots if os.path.basename(r.rstrip("\\/")).lower() != "crossdevice"]
+    cd_roots = [r for r in roots if os.path.basename(r.rstrip("\\/")).lower() == "crossdevice"]
+    ordered_roots = non_cd_roots + (cd_roots if deep_mode else [])
+
     exts = spec["extensions"]
     min_bytes = int(float(min_size_mb) * 1024 * 1024) if min_size_mb is not None else int(spec["default_min_bytes"])
     cap = max(1, min(int(max_results or 50), 200))
 
     started = time.monotonic()
-    deadline = started + 4.0
-    max_entries = 120_000
+    budget_seconds = 18.0 if deep_mode else 4.0
+    deadline = started + budget_seconds
+    max_entries = 400_000 if deep_mode else 120_000
     visited = 0
     truncated = False
 
@@ -1172,8 +1212,10 @@ def scan_user_files_by_category(
     total_count = 0
     total_size_bytes = 0
     smaller_skipped_count = 0
+    deferred_cd_dirs: list[str] = []
 
-    for root_dir in roots:
+    def _scan_dir_root(root_dir: str, allow_crossdevice: bool):
+        nonlocal visited, truncated, total_count, total_size_bytes, smaller_skipped_count
         stack = [root_dir]
         while stack:
             if time.monotonic() >= deadline or visited >= max_entries:
@@ -1196,6 +1238,11 @@ def scan_user_files_by_category(
                             if entry.is_dir(follow_symlinks=False):
                                 if name_low in _CATEGORY_SKIP_DIRS:
                                     continue
+                                if name_low == "crossdevice":
+                                    if not allow_crossdevice:
+                                        if deep_mode:
+                                            deferred_cd_dirs.append(entry.path)
+                                        continue
                                 stack.append(entry.path)
                                 continue
                             _, ext = os.path.splitext(name_low)
@@ -1226,9 +1273,20 @@ def scan_user_files_by_category(
                             continue
             except (OSError, PermissionError):
                 continue
+
+    for root_dir in ordered_roots:
+        is_explicit_cd = os.path.basename(root_dir.rstrip("\\/")).lower() == "crossdevice"
+        _scan_dir_root(root_dir, allow_crossdevice=is_explicit_cd)
         if time.monotonic() >= deadline or visited >= max_entries:
             truncated = True
             break
+
+    if deep_mode and not truncated and deferred_cd_dirs:
+        for cd_dir in deferred_cd_dirs:
+            _scan_dir_root(cd_dir, allow_crossdevice=True)
+            if time.monotonic() >= deadline or visited >= max_entries:
+                truncated = True
+                break
 
     matched_items.sort(key=lambda x: x["size_bytes"], reverse=True)
     returned_items = matched_items[:cap]
@@ -1249,8 +1307,10 @@ def scan_user_files_by_category(
         lines.append(f"...and {total_count - 15} more (say 'list them' or check saved results).")
     if smaller_skipped_count > 0:
         lines.append(f"Excluded {smaller_skipped_count} smaller clip(s) below {int(threshold_mb)} MB.")
-    if truncated:
-        lines.append("Scan hit the quick time budget; results reflect files scanned so far.")
+    if truncated and not deep_mode:
+        lines.append("Quick scan hit the 4s limit — reply 'yes' or say 'run a deeper scan' to search all drives thoroughly.")
+    elif truncated:
+        lines.append("Deep scan reached its safety bound; results reflect files scanned so far.")
 
     primary_path = returned_items[0]["path"] if returned_items else (roots[0] if len(roots) == 1 else "")
     folder_path = os.path.dirname(returned_items[0]["path"]) if returned_items else ""
@@ -1260,6 +1320,7 @@ def scan_user_files_by_category(
         "operation": "scan_user_files_by_category",
         "category": norm_cat,
         "scope": scope_label,
+        "deep": deep_mode,
         "min_size_mb": threshold_mb,
         "total_count": total_count,
         "count": total_count,

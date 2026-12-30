@@ -100,10 +100,13 @@ class IntentClassifier:
                 or re.fullmatch(r"no+\s+(?:ned|thanks?|thank\s+you|way|need)", skeleton)
             ):
                 return IntentAssessment(Intent.CANCELLATION, 0.98, emotion)
+        if not has_pending_confirmation:
+            if normalized in self._CONFIRMATIONS:
+                return IntentAssessment(Intent.TASK_CONTINUATION, 0.85, emotion, reason="conversational_affirmation")
+            if normalized in {"no", "nope", "nah", "no thanks", "not really"}:
+                return IntentAssessment(Intent.TASK_CONTINUATION, 0.85, emotion, reason="conversational_negation")
         if normalized in self._CONFIRMATIONS and has_pending_confirmation:
             return IntentAssessment(Intent.CONFIRMATION_RESPONSE, 1.0, emotion)
-        if normalized in self._CONFIRMATIONS:
-            return IntentAssessment(Intent.CLARIFICATION, 0.92, emotion, reason="no pending confirmation")
         if normalized in self._GREETINGS:
             return IntentAssessment(Intent.GREETING, 1.0, emotion)
 

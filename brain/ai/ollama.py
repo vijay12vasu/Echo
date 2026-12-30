@@ -147,30 +147,27 @@ class OllamaModel(BaseModel):
         except Exception:
             return False
 
-    def generate(self, prompt: str, timeout: float = None) -> str:
+    def generate(self, prompt: str, timeout: float = None, messages: list = None) -> str:
 
+        chat_messages = list(messages) if messages else [{"role": "user", "content": prompt}]
         response = self._chat(
             timeout=timeout,
             model=self.model,
-            messages=[
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ]
+            messages=chat_messages,
         )
 
         return strip_think_tags(response["message"]["content"])
 
-    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None):
+    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None, messages: list = None):
         """Stream response deltas from Ollama while stripping any `<think>` blocks."""
         if ollama is None:
             raise RuntimeError("The Ollama Python package is not installed.")
         actual_timeout = max(timeout, OLLAMA_TIMEOUT) if timeout is not None else OLLAMA_TIMEOUT
         client = ollama.Client(host=self.HOST, timeout=actual_timeout)
+        chat_messages = list(messages) if messages else [{"role": "user", "content": prompt}]
         kwargs = {
             "model": self.model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": chat_messages,
             "stream": True,
         }
         try:
@@ -197,7 +194,7 @@ class OllamaModel(BaseModel):
                 on_chunk(trailing)
             yield trailing
 
-    def chat_with_tools(self, prompt: str, tools: list, tool_executor, timeout: float = None) -> tuple[str, list[str]]:
+    def chat_with_tools(self, prompt: str, tools: list, tool_executor, timeout: float = None, messages: list = None) -> tuple[str, list[str]]:
         """Same shared-executor pattern as Gemini/Groq, so a
         confirmation-gated tool is respected even on the last fallback.
 
@@ -205,7 +202,7 @@ class OllamaModel(BaseModel):
         brain/ai/groq.py.
         """
 
-        messages = [
+        messages = list(messages) if messages else [
             {
                 "role": "user",
                 "content": prompt
