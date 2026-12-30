@@ -99,19 +99,21 @@ class CerebrasModel(BaseModel):
         except Exception:
             return False
 
-    def generate(self, prompt: str, timeout: float | None = None) -> str:
+    def generate(self, prompt: str, timeout: float | None = None, messages: list | None = None) -> str:
         if not self.api_key:
             raise ValueError("CEREBRAS_API_KEY is not set.")
-        payload = self._build_payload([{"role": "user", "content": prompt}])
+        chat_messages = copy.deepcopy(messages) if messages else [{"role": "user", "content": prompt}]
+        payload = self._build_payload(chat_messages)
         data = self._post(payload, timeout=timeout)
         content = data["choices"][0]["message"].get("content") or ""
         return strip_think_tags(content) or content
 
-    def generate_stream(self, prompt: str, on_chunk=None, timeout: float | None = None):
+    def generate_stream(self, prompt: str, on_chunk=None, timeout: float | None = None, messages: list | None = None):
         """Stream incremental deltas from Cerebras's OpenAI-compatible SSE endpoint."""
         if not self.api_key:
             raise ValueError("CEREBRAS_API_KEY is not set.")
-        payload = self._build_payload([{"role": "user", "content": prompt}], stream=True)
+        chat_messages = copy.deepcopy(messages) if messages else [{"role": "user", "content": prompt}]
+        payload = self._build_payload(chat_messages, stream=True)
         yield from stream_openai_sse(
             self.url,
             self._headers("text/event-stream"),
@@ -127,11 +129,12 @@ class CerebrasModel(BaseModel):
         tool_schemas: list,
         executor,
         timeout: float | None = None,
+        messages: list | None = None,
     ) -> tuple[str, list[str]]:
         if not self.api_key:
             raise ValueError("CEREBRAS_API_KEY is not set.")
 
-        messages: list[dict] = [{"role": "user", "content": prompt}]
+        messages = copy.deepcopy(messages) if messages else [{"role": "user", "content": prompt}]
         tools_used: list[str] = []
 
         safe_schemas = None

@@ -122,16 +122,48 @@ class GeminiModel(BaseModel):
             ),
         )
 
-    def generate(self, prompt: str, timeout: float = None) -> str:
+    def _prepare_gemini_inputs(self, prompt: str, messages: list = None):
+        """Convert optional ChatGPT-style messages into Gemini Content list + system_instruction."""
+        if not messages:
+            return [types.Content(role="user", parts=[types.Part(text=prompt)])], None
+        sys_parts = []
+        contents = []
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "user").lower()
+            text = str(m.get("content") or "")
+            if not text:
+                continue
+            if role == "system":
+                sys_parts.append(text)
+            elif role == "assistant":
+                contents.append(types.Content(role="model", parts=[types.Part(text=text)]))
+            else:
+                contents.append(types.Content(role="user", parts=[types.Part(text=text)]))
+        if not contents:
+            contents = [types.Content(role="user", parts=[types.Part(text=prompt)])]
+        sys_inst = "\n\n".join(sys_parts) if sys_parts else None
+        return contents, sys_inst
+
+    def generate(self, prompt: str, timeout: float = None, messages: list = None) -> str:
         if not self.client:
             raise ValueError("GEMINI_API_KEY is not set.")
 
         client = self._client_for_timeout(timeout)
-
-        response = client.models.generate_content(
-            model=self.model,
-            contents=prompt
-        )
+        if messages:
+            contents, sys_inst = self._prepare_gemini_inputs(prompt, messages)
+            cfg = types.GenerateContentConfig(system_instruction=sys_inst) if sys_inst else None
+            response = client.models.generate_content(
+                model=self.model,
+                contents=contents,
+                config=cfg,
+            )
+        else:
+            response = client.models.generate_content(
+                model=self.model,
+                contents=prompt
+            )
 
         return self._extract_text(response)
 
@@ -174,7 +206,7 @@ class GeminiModel(BaseModel):
 
         return self._extract_text(response)
 
-    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None):
+    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None, messages: list = None):
         """Stream incremental text chunks from Gemini while filtering think tags."""
         if not self.client:
             raise ValueError("GEMINI_API_KEY is not set.")
@@ -184,7 +216,7 @@ class GeminiModel(BaseModel):
         tag_filter = ThinkTagStreamFilter()
         stream_fn = getattr(client.models, "generate_content_stream", None)
         if not callable(stream_fn):
-            text = self.generate(prompt, timeout=timeout)
+            text = self.generate(prompt, timeout=timeout, messages=messages)
             if text:
                 if on_chunk:
                     on_chunk(text)
@@ -192,7 +224,13 @@ class GeminiModel(BaseModel):
             return
 
         emitted_any = False
-        for chunk in stream_fn(model=self.model, contents=prompt):
+        if messages:
+            contents, sys_inst = self._prepare_gemini_inputs(prompt, messages)
+            cfg = types.GenerateContentConfig(system_instruction=sys_inst) if sys_inst else None
+            stream_iter = stream_fn(model=self.model, contents=contents, config=cfg)
+        else:
+            stream_iter = stream_fn(model=self.model, contents=prompt)
+        for chunk in stream_iter:
             delta = getattr(chunk, "text", None) or ""
             if delta:
                 clean = tag_filter.feed(delta)
@@ -210,83 +248,57 @@ class GeminiModel(BaseModel):
         if not emitted_any:
             raise ValueError("Gemini stream returned no text")
 
-    def chat_with_tools(self, prompt: str, tools: list, executor, timeout: float = None) -> tuple[str, list[str]]:
-        """Send a prompt with tools available, run any tools the model
-        asks for through the shared ToolExecutor, and return the final
-        natural-language reply.
-
-        Args:
-            prompt: The full prompt Brain built for this message.
-            tools: Raw Python functions (see brain/ai/tools.py) - used
-                only so the SDK can build each tool's schema from its
-                type hints/docstring; the functions are never called
-                directly by the SDK anymore.
-            executor: The single ToolExecutor shared across all
-                providers - see brain/ai/tool_executor.py.
-
-        Returns:
-            A tuple of (final_reply, tool_names_used).
-        """
+    def chat_with_tools(self, prompt: str, tools: list, executor, timeout: float = None, messages: list = None) -> tuple[str, list[str]]:
+        """Send a prompt/messages with tools available, run tool calls through ToolExecutor (max 3 rounds)."""
 
         if not self.client:
             raise ValueError("GEMINI_API_KEY is not set.")
 
-        config = types.GenerateContentConfig(
-            tools=tools,
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(
-                disable=True
-            )
-        )
-
-        contents = [
-            types.Content(role="user", parts=[types.Part(text=prompt)])
-        ]
+        contents, sys_inst = self._prepare_gemini_inputs(prompt, messages)
+        cfg_kwargs = {
+            "tools": tools,
+            "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
+        }
+        if sys_inst:
+            cfg_kwargs["system_instruction"] = sys_inst
+        config = types.GenerateContentConfig(**cfg_kwargs)
 
         client = self._client_for_timeout(timeout)
-
-        response = client.models.generate_content(
-            model=self.model,
-            contents=contents,
-            config=config
-        )
-
-        candidate_content = response.candidates[0].content
-
-        function_calls = [
-            part.function_call
-            for part in candidate_content.parts
-            if part.function_call
-        ]
-
-        if not function_calls:
-            return self._extract_text(response), []
-
-        contents.append(candidate_content)
-
         tools_used = []
-        response_parts = []
+        max_rounds = 3
 
-        for call in function_calls:
-
-            arguments = dict(call.args) if call.args else {}
-
-            result = executor.execute(call.name, arguments)
-
-            tools_used.append(call.name)
-
-            response_parts.append(
-                types.Part.from_function_response(
-                    name=call.name,
-                    response={"result": result}
-                )
+        for _ in range(max_rounds):
+            response = client.models.generate_content(
+                model=self.model,
+                contents=contents,
+                config=config,
             )
+            candidate_content = response.candidates[0].content
+            function_calls = [
+                part.function_call
+                for part in (candidate_content.parts or [])
+                if part.function_call
+            ]
+            if not function_calls:
+                return self._extract_text(response), tools_used
 
-        contents.append(types.Content(role="user", parts=response_parts))
+            contents.append(candidate_content)
+            response_parts = []
+            for call in function_calls:
+                arguments = dict(call.args) if call.args else {}
+                result = executor.execute(call.name, arguments)
+                tools_used.append(call.name)
+                response_parts.append(
+                    types.Part.from_function_response(
+                        name=call.name,
+                        response={"result": result},
+                    )
+                )
+            contents.append(types.Content(role="user", parts=response_parts))
 
         final_response = client.models.generate_content(
             model=self.model,
             contents=contents,
-            config=config
+            config=config,
         )
-
         return self._extract_text(final_response), tools_used

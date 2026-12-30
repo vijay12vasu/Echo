@@ -47,31 +47,30 @@ class GroqModel(BaseModel):
         except Exception:
             return False
 
-    def generate(self, prompt: str, timeout: float = None) -> str:
+    def generate(self, prompt: str, timeout: float = None, messages: list = None) -> str:
         if not self.client:
             raise ValueError("GROQ_API_KEY is not set.")
 
+        import copy
+        chat_messages = copy.deepcopy(messages) if messages else [{"role": "user", "content": prompt}]
         response = self.client.chat.completions.create(
             model=self.model,
-            messages=[
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ],
+            messages=chat_messages,
             timeout=timeout or self.REQUEST_TIMEOUT_SECONDS
         )
 
         return response.choices[0].message.content
 
-    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None):
+    def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None, messages: list = None):
         """Stream incremental token deltas from Groq chat completions."""
         if not self.client:
             raise ValueError("GROQ_API_KEY is not set.")
 
+        import copy
+        chat_messages = copy.deepcopy(messages) if messages else [{"role": "user", "content": prompt}]
         stream = self.client.chat.completions.create(
             model=self.model,
-            messages=[{"role": "user", "content": prompt}],
+            messages=chat_messages,
             stream=True,
             timeout=timeout or self.REQUEST_TIMEOUT_SECONDS,
         )
@@ -94,7 +93,7 @@ class GroqModel(BaseModel):
                 on_chunk(trailing)
             yield trailing
 
-    def chat_with_tools(self, prompt: str, tool_schemas: list, executor, timeout: float = None) -> tuple[str, list[str]]:
+    def chat_with_tools(self, prompt: str, tool_schemas: list, executor, timeout: float = None, messages: list = None) -> tuple[str, list[str]]:
         """Send a prompt with tools available, run any tools the model
         asks for through the shared ToolExecutor, and return its final
         natural-language reply.
@@ -119,7 +118,8 @@ class GroqModel(BaseModel):
         if not self.client:
             raise ValueError("GROQ_API_KEY is not set.")
 
-        messages = [
+        import copy
+        messages = copy.deepcopy(messages) if messages else [
             {
                 "role": "user",
                 "content": prompt
@@ -128,7 +128,6 @@ class GroqModel(BaseModel):
 
         tools_used = []
 
-        import copy
         safe_schemas = copy.deepcopy(tool_schemas)
         for schema in safe_schemas:
             props = schema.get("function", {}).get("parameters", {}).get("properties", {})

@@ -37,8 +37,13 @@ class UnifiedMemoryContextBuilder:
 
     OFFLINE_RECENT_TURNS = 6
     ONLINE_RECENT_TURNS = 10
+    ONLINE_MESSAGE_TURNS = 12
     OFFLINE_CAPS = (160, 200)
     ONLINE_CAPS = (400, 650)
+    ZERO_EMPTY_PROMISES_RULE = (
+        "Only offer follow-up actions you can genuinely execute with your local/browser tools; "
+        "never ask filler follow-up questions on simple facts, and always ground follow-ups in recent turns and real tool outputs."
+    )
 
     def __init__(self, memory=None, conversation_state=None, personality=None, ai_router=None):
         self.memory = memory
@@ -261,9 +266,11 @@ class UnifiedMemoryContextBuilder:
         *,
         is_online: bool,
         is_temporal_recall: bool,
+        max_online_turns: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Pull shared ConversationMemory window across all providers."""
-        max_recent = self.ONLINE_RECENT_TURNS if is_online else self.OFFLINE_RECENT_TURNS
+        online_limit = max_online_turns if max_online_turns is not None else self.ONLINE_RECENT_TURNS
+        max_recent = online_limit if is_online else self.OFFLINE_RECENT_TURNS
         conv_mem = getattr(self.memory, "conversation", None) if self.memory else None
         if not conv_mem:
             return []
@@ -396,7 +403,7 @@ class UnifiedMemoryContextBuilder:
 
         return retrieved_history
 
-    def build_prompt(
+    def _assemble_context(
         self,
         user_message: str,
         *,
@@ -412,15 +419,16 @@ class UnifiedMemoryContextBuilder:
         internal_signals: str = "",
         extra_context: str = "",
         include_tool_rules: bool = False,
-    ) -> str:
-        """Build a unified, model-agnostic prompt containing persona, summary, topics, chat, and recall."""
+        include_promise_rule: bool = False,
+        max_online_turns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Shared context/budget assembly used by both build_prompt() and build_messages()."""
         is_identity = self.is_identity_question(user_message)
         is_temporal = self.is_temporal_recall_query(user_message)
         confirmed_online = self._is_confirmed_online()
         has_attachments = "=== ATTACHMENTS ===" in str(user_message or "")
         will_use_cloud = confirmed_online and (not personal_query) and (not has_attachments)
         is_online_budget = confirmed_online and not has_attachments
-        u_cap, a_cap = self.ONLINE_CAPS if is_online_budget else self.OFFLINE_CAPS
 
         skip_memory_history = (
             is_standalone_greeting
@@ -428,7 +436,6 @@ class UnifiedMemoryContextBuilder:
             or self.is_live_system_or_math_question(user_message)
         )
 
-        # Include full personal summary & facts whenever local, personal, or identity query
         include_sensitive_personal = bool(personal_query or not will_use_cloud)
         profile_sections = self.format_profile_and_summary(
             user_message,
@@ -442,6 +449,7 @@ class UnifiedMemoryContextBuilder:
                 user_message,
                 is_online=is_online_budget,
                 is_temporal_recall=is_temporal,
+                max_online_turns=max_online_turns,
             )
             retrieved_history = self.retrieve_relevant_memories(
                 user_message,
@@ -455,13 +463,13 @@ class UnifiedMemoryContextBuilder:
 
         from brain.cognition.personality_engine import PersonalityEngine
 
-        parts: List[str] = []
+        head_parts: List[str] = []
         if guidance:
             if "NOT separate AIs" not in guidance:
                 guidance = f"{guidance}\n- {PersonalityEngine.MAIN_AI_IDENTITY_RULE}"
-            parts.append(f"=== ECHO PERSONALITY ===\n{guidance}")
+            head_parts.append(f"=== ECHO PERSONALITY ===\n{guidance}")
         else:
-            parts.append(
+            head_parts.append(
                 "=== ECHO PERSONALITY ===\n"
                 f"- {PersonalityEngine.MAIN_AI_IDENTITY_RULE}\n"
                 f"- {PersonalityEngine.NATURAL_RECALL_RULE}"
@@ -469,19 +477,19 @@ class UnifiedMemoryContextBuilder:
 
         if personal_query:
             if not profile_sections["about_user"] and not profile_sections["preferences"] and not retrieved_history:
-                parts.append(
+                head_parts.append(
                     "=== ECHO PERSONAL CONTEXT (LOCAL-ONLY) ===\n"
                     "Handled locally. No personal user facts or preferences are saved yet — answer warmly as Echo "
                     "(e.g., 'I don't know much about you yet — tell me a bit about yourself and I'll remember it!')."
                 )
             else:
-                parts.append("=== ECHO PERSONAL CONTEXT (LOCAL-ONLY) ===\nHandled locally using Echo's saved memory.")
+                head_parts.append("=== ECHO PERSONAL CONTEXT (LOCAL-ONLY) ===\nHandled locally using Echo's saved memory.")
 
         if profile_sections["about_user"]:
-            parts.append(f"=== ABOUT THIS USER ===\n{profile_sections['about_user']}")
+            head_parts.append(f"=== ABOUT THIS USER ===\n{profile_sections['about_user']}")
 
         if profile_sections["preferences"]:
-            parts.append(f"=== EXPLICIT USER PREFERENCES ===\n{profile_sections['preferences']}")
+            head_parts.append(f"=== EXPLICIT USER PREFERENCES ===\n{profile_sections['preferences']}")
 
         if is_identity:
             owner_name = ""
@@ -518,7 +526,7 @@ class UnifiedMemoryContextBuilder:
                 "Local and cloud language models (Qwen, Ollama, Groq, Cerebras, Gemini) are strictly internal knowledge "
                 "and reasoning tools that you use behind the scenes — they are NOT separate AIs."
             )
-            parts.append(
+            head_parts.append(
                 "=== ECHO IDENTITY ===\n"
                 + identity_core + " "
                 + creator_line
@@ -527,49 +535,20 @@ class UnifiedMemoryContextBuilder:
             )
 
         if topic_sections["thread"]:
-            parts.append(f"=== ACTIVE CONVERSATION THREAD ===\n{topic_sections['thread']}")
+            head_parts.append(f"=== ACTIVE CONVERSATION THREAD ===\n{topic_sections['thread']}")
         if topic_sections["stack"]:
-            parts.append(f"=== ACTIVE TOPICS ===\n{topic_sections['stack']}")
+            head_parts.append(f"=== ACTIVE TOPICS ===\n{topic_sections['stack']}")
 
         if situational_context:
-            parts.append(f"=== SITUATION ===\n{situational_context}")
+            head_parts.append(f"=== SITUATION ===\n{situational_context}")
         if result_context:
-            parts.append(f"=== RELEVANT PREVIOUS RESULT ===\n{result_context}")
+            head_parts.append(f"=== RELEVANT PREVIOUS RESULT ===\n{result_context}")
         if system_context:
-            parts.append(f"=== SYSTEM CONTEXT ===\n{system_context}")
+            head_parts.append(f"=== SYSTEM CONTEXT ===\n{system_context}")
         if recent_events:
-            parts.append(f"=== RECENT EVENTS ===\n{recent_events}")
+            head_parts.append(f"=== RECENT EVENTS ===\n{recent_events}")
         if internal_signals:
-            parts.append(f"=== INTERNAL SIGNALS ===\n{internal_signals}")
-
-        if recent_chat:
-            if is_online_budget:
-                rendered_turns = [
-                    f"User: {str(item.get('user', ''))[:u_cap]}\nEcho: {str(item.get('assistant', ''))[:a_cap]}"
-                    for item in recent_chat
-                ]
-            else:
-                # Smart offline character budgeting: keep all 6 turns within ~1200 chars
-                # so total prompt fits comfortably inside local_qwen's 2048-token window.
-                rendered_turns = []
-                total_turns = len(recent_chat)
-                for idx, item in enumerate(recent_chat):
-                    from_end = total_turns - 1 - idx
-                    tu_cap, ta_cap = (105, 120) if from_end < 2 else (55, 70)
-                    rendered_turns.append(
-                        f"User: {str(item.get('user', ''))[:tu_cap]}\nEcho: {str(item.get('assistant', ''))[:ta_cap]}"
-                    )
-            exchanges = "\n".join(rendered_turns)
-            parts.append(f"=== RELEVANT RECENT CHAT ===\n{exchanges}")
-
-        if retrieved_history:
-            parts.append(f"=== RELEVANT PAST CONVERSATIONS (RETRIEVED) ===\n" + "\n".join(retrieved_history))
-
-        if extra_context:
-            parts.append(str(extra_context).strip())
-
-        parts.append(f"=== USER MESSAGE ===\n{user_message}")
-        parts.append(f"=== INTENT ===\n{intent_label}")
+            head_parts.append(f"=== INTERNAL SIGNALS ===\n{internal_signals}")
 
         trust_target = (
             "=== ABOUT THIS USER ===, === EXPLICIT USER PREFERENCES ===, or retrieved memories"
@@ -582,6 +561,8 @@ class UnifiedMemoryContextBuilder:
             f"- Trust {trust_target} as real user memory, NEVER claim they were a hallucination.",
             "- NEVER invent, fabricate, or assume facts not in memory; if unknown, honestly state that you don't recall.",
         ]
+        if include_promise_rule:
+            guidance_lines.append(f"- {self.ZERO_EMPTY_PROMISES_RULE}")
         if include_tool_rules:
             guidance_lines.append(
                 "- If a tool's result says it requires confirmation, ask the user to confirm - do NOT say it's already done."
@@ -596,5 +577,153 @@ class UnifiedMemoryContextBuilder:
             guidance_lines.append(
                 "- The user requested a detailed explanation. Provide a thorough, comprehensive, step-by-step answer."
             )
-        parts.append("\n".join(guidance_lines))
+
+        return {
+            "head_parts": head_parts,
+            "recent_chat": recent_chat,
+            "retrieved_history": retrieved_history,
+            "guidance_block": "\n".join(guidance_lines),
+            "is_online_budget": is_online_budget,
+            "intent_label": intent_label,
+            "extra_context": str(extra_context or "").strip(),
+        }
+
+    def build_prompt(
+        self,
+        user_message: str,
+        *,
+        intent_label: str,
+        guidance: str = "",
+        is_standalone_greeting: bool = False,
+        personal_query: bool = False,
+        active_project: Optional[str] = None,
+        situational_context: str = "",
+        result_context: str = "",
+        system_context: str = "",
+        recent_events: str = "",
+        internal_signals: str = "",
+        extra_context: str = "",
+        include_tool_rules: bool = False,
+    ) -> str:
+        """Build a unified, model-agnostic prompt containing persona, summary, topics, chat, and recall."""
+        ctx = self._assemble_context(
+            user_message,
+            intent_label=intent_label,
+            guidance=guidance,
+            is_standalone_greeting=is_standalone_greeting,
+            personal_query=personal_query,
+            active_project=active_project,
+            situational_context=situational_context,
+            result_context=result_context,
+            system_context=system_context,
+            recent_events=recent_events,
+            internal_signals=internal_signals,
+            extra_context=extra_context,
+            include_tool_rules=include_tool_rules,
+            include_promise_rule=False,
+            max_online_turns=self.ONLINE_RECENT_TURNS,
+        )
+        parts: List[str] = list(ctx["head_parts"])
+        recent_chat = ctx["recent_chat"]
+        is_online_budget = ctx["is_online_budget"]
+        u_cap, a_cap = self.ONLINE_CAPS if is_online_budget else self.OFFLINE_CAPS
+
+        if recent_chat:
+            if is_online_budget:
+                rendered_turns = [
+                    f"User: {str(item.get('user', ''))[:u_cap]}\nEcho: {str(item.get('assistant', ''))[:a_cap]}"
+                    for item in recent_chat
+                ]
+            else:
+                rendered_turns = []
+                total_turns = len(recent_chat)
+                for idx, item in enumerate(recent_chat):
+                    from_end = total_turns - 1 - idx
+                    tu_cap, ta_cap = (105, 120) if from_end < 2 else (55, 70)
+                    rendered_turns.append(
+                        f"User: {str(item.get('user', ''))[:tu_cap]}\nEcho: {str(item.get('assistant', ''))[:ta_cap]}"
+                    )
+            parts.append("=== RELEVANT RECENT CHAT ===\n" + "\n".join(rendered_turns))
+
+        if ctx["retrieved_history"]:
+            parts.append("=== RELEVANT PAST CONVERSATIONS (RETRIEVED) ===\n" + "\n".join(ctx["retrieved_history"]))
+
+        if ctx["extra_context"]:
+            parts.append(ctx["extra_context"])
+
+        parts.append(f"=== USER MESSAGE ===\n{user_message}")
+        parts.append(f"=== INTENT ===\n{intent_label}")
+        parts.append(ctx["guidance_block"])
         return "\n".join(parts)
+
+    def build_messages(
+        self,
+        user_message: str,
+        *,
+        intent_label: str,
+        guidance: str = "",
+        is_standalone_greeting: bool = False,
+        personal_query: bool = False,
+        active_project: Optional[str] = None,
+        situational_context: str = "",
+        result_context: str = "",
+        system_context: str = "",
+        recent_events: str = "",
+        internal_signals: str = "",
+        extra_context: str = "",
+        include_tool_rules: bool = False,
+    ) -> List[Dict[str, str]]:
+        """Build structured multi-turn ChatGPT/Gemini-style messages preserving the last Echo turn in full."""
+        ctx = self._assemble_context(
+            user_message,
+            intent_label=intent_label,
+            guidance=guidance,
+            is_standalone_greeting=is_standalone_greeting,
+            personal_query=personal_query,
+            active_project=active_project,
+            situational_context=situational_context,
+            result_context=result_context,
+            system_context=system_context,
+            recent_events=recent_events,
+            internal_signals=internal_signals,
+            extra_context=extra_context,
+            include_tool_rules=include_tool_rules,
+            include_promise_rule=True,
+            max_online_turns=self.ONLINE_MESSAGE_TURNS,
+        )
+
+        system_parts: List[str] = list(ctx["head_parts"])
+        if ctx["retrieved_history"]:
+            system_parts.append("=== RELEVANT PAST CONVERSATIONS (RETRIEVED) ===\n" + "\n".join(ctx["retrieved_history"]))
+        system_parts.append(ctx["guidance_block"])
+
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": "\n\n".join(system_parts)}
+        ]
+
+        recent_chat = ctx["recent_chat"]
+        is_online_budget = ctx["is_online_budget"]
+        u_cap, a_cap = self.ONLINE_CAPS if is_online_budget else self.OFFLINE_CAPS
+        total_turns = len(recent_chat)
+        for idx, item in enumerate(recent_chat):
+            is_immediately_previous = (idx == total_turns - 1)
+            if is_immediately_previous:
+                # Never truncate away Echo's immediately preceding offer or tool output
+                tu_cap = 500 if is_online_budget else 240
+                ta_cap = 2000 if is_online_budget else 800
+            elif is_online_budget:
+                tu_cap, ta_cap = u_cap, a_cap
+            else:
+                from_end = total_turns - 1 - idx
+                tu_cap, ta_cap = (120, 180) if from_end < 3 else (70, 95)
+
+            u_txt = str(item.get("user", "") or "").strip()[:tu_cap]
+            a_txt = str(item.get("assistant", "") or "").strip()[:ta_cap]
+            if u_txt:
+                messages.append({"role": "user", "content": u_txt})
+            if a_txt:
+                messages.append({"role": "assistant", "content": a_txt})
+
+        final_user = f"{ctx['extra_context']}\n\n{user_message}" if ctx["extra_context"] else str(user_message)
+        messages.append({"role": "user", "content": final_user})
+        return messages

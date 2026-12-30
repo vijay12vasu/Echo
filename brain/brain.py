@@ -62,6 +62,8 @@ def clean_conversational_reply(text: str) -> str:
     lowered = reply.lower()
     if "confirmation required" in lowered or "nothing has been deleted" in lowered:
         return reply
+    if re.search(r"\b(?:deep(?:er)?\s+scan|scan\s+all\s+drives|search\s+all\s+drives)\b", lowered):
+        return reply
 
     cleaned = _GENERIC_FOLLOWUP_TAIL_RE.sub("", reply).strip()
     # Keep original if stripping would erase the entire message (standalone question).
@@ -79,6 +81,7 @@ class Brain:
 
     def __init__(self, presence_engine=None):
         self.running = True
+        self._last_offered_action = None
 
         # Start Chrome IPC Server
         from brain.chrome.ipc_server import ChromeIPCServer
@@ -433,15 +436,21 @@ class Brain:
             return "There is no pending action or active task to cancel."
 
         if assessment.intent == Intent.CLARIFICATION:
-            if assessment.reason == "no pending confirmation":
-                return "What were you answering yes to? There isn't a pending confirmation."
             if assessment.reason == "no unambiguous recent file result":
                 return "Which file would you like me to open?"
             if assessment.reason == "ambiguous recent file results":
                 return "Which file do you mean? I found more than one recent file."
             # A correction to this turn stays ephemeral and forces a fresh,
             # conversational interpretation; it never becomes authorization.
-            return self._think_fast_conversation(user_message, assessment=assessment, on_chunk=on_chunk, on_reset=on_reset)
+            return self._think_unified_turn(
+                user_message,
+                assessment=assessment,
+                on_chunk=on_chunk,
+                on_reset=on_reset,
+                extra_context=extra_context,
+                ephemeral=True,
+                allow_tools=False,
+            )
 
         proactive_history = self._answer_proactive_history(user_message)
         if proactive_history is not None:
@@ -451,6 +460,11 @@ class Brain:
             deterministic_response = self._try_deterministic_route(user_message, ephemeral=ephemeral)
             if deterministic_response is not None:
                 return deterministic_response
+
+        if self._pending_action is None and assessment.reason == "conversational_affirmation":
+            offered_response = self._try_affirmative_offer_route(user_message, ephemeral=ephemeral)
+            if offered_response is not None:
+                return offered_response
 
         from brain.ai.router import parse_chrome_page_qa_intent
         if parse_chrome_page_qa_intent(user_message):
@@ -469,6 +483,11 @@ class Brain:
         profile_mem = getattr(getattr(self, "memory", None), "profile", None)
         personal_query = is_personal_or_private_query(user_message, profile_mem)
         internet_request = False if personal_query else requires_internet(user_message)
+        is_explicit_continuation = (
+            assessment.intent == Intent.TASK_CONTINUATION
+            and assessment.reason not in {"conversational_affirmation", "conversational_negation"}
+            and bool(getattr(assessment, "referent_available", False))
+        )
         if (
             personal_query
             or assessment.intent in {
@@ -476,14 +495,16 @@ class Brain:
                 Intent.EMOTIONAL_EXPRESSION, Intent.GENERAL_QUESTION,
                 Intent.REQUEST_FOR_ADVICE,
             }
-        ) and not internet_request and assessment.intent != Intent.TASK_CONTINUATION:
-            return self._think_fast_conversation(
+            or (assessment.intent == Intent.TASK_CONTINUATION and not is_explicit_continuation)
+        ) and not internet_request:
+            return self._think_unified_turn(
                 user_message,
                 assessment=assessment,
                 on_chunk=on_chunk,
                 on_reset=on_reset,
                 extra_context=extra_context,
                 ephemeral=ephemeral,
+                allow_tools=not personal_query,
             )
 
         # --------------------------------------------------
@@ -940,18 +961,32 @@ class Brain:
         t_fast_end = time.perf_counter()
         print(f"[Brain Profiling] Fast Path routed in {t_fast_end - t_fast_start:.3f}s")
 
+        turn_records = self._get_turn_tool_results() if not ephemeral else None
         if not ephemeral:
-            self._record_completed_turn(
-                user_message,
-                response,
-                active_project=None,
-                intent="DETERMINISTIC",
-                tools_used=tools_used,
-                update_state=False,
-                consolidate=False,
-            )
+            if tools_used and self.memory and getattr(self.memory, "events", None):
+                try:
+                    self.memory.events.add({"type": "tool_used", "tools": tools_used})
+                except Exception:
+                    pass
+            save_kwargs = {
+                "project": None,
+                "intent": "DETERMINISTIC",
+                "tool_results": turn_records,
+            }
+            raw_provider = getattr(getattr(self, "ai", None), "last_used_provider", None)
+            if isinstance(raw_provider, str) and raw_provider.strip():
+                save_kwargs["provider"] = raw_provider
+            if self.memory and getattr(self.memory, "conversation", None):
+                try:
+                    save_res = self.memory.conversation.save(user_message, response, **save_kwargs)
+                except TypeError:
+                    save_kwargs.pop("provider", None)
+                    save_res = self.memory.conversation.save(user_message, response, **save_kwargs)
+                if isinstance(save_res, tuple) and len(save_res) == 2 and save_res[1] and getattr(self, "summarizer", None):
+                    self.summarizer.summarize_session_async(save_res[1], None)
             self._record_deterministic_topic(user_message, response, tools_used)
 
+        self._update_offered_action_from_turn(user_message, response, tools_used, turn_records)
         return response
 
     def _try_chrome_page_qa(
@@ -1168,7 +1203,158 @@ class Brain:
             query, include_sensitive_personal=True
         )["preferences"]
 
-    def _think_fast_conversation(
+    def _update_offered_action_from_turn(self, user_message: str, response: str, tools_used, turn_records=None):
+        """Track explicit executable offers (such as deep category scans) cleanly across turns."""
+        import json as _json
+        tools = set(tools_used or [])
+
+        # Check live tool result from this turn first
+        if "scan_user_files_by_category" in tools and isinstance(turn_records, list):
+            for rec in reversed(turn_records):
+                if isinstance(rec, dict) and rec.get("operation") == "scan_user_files_by_category":
+                    sdata = rec.get("structured_data") or {}
+                    if isinstance(sdata, dict) and sdata.get("truncated") and not sdata.get("deep"):
+                        cat = str(sdata.get("category") or "movies")
+                        scope_raw = str((rec.get("arguments") or {}).get("scope") or "all")
+                        self._last_offered_action = {
+                            "tool": "scan_user_files_by_category",
+                            "arguments": {"category": cat, "scope": scope_raw, "deep": True},
+                        }
+                        return
+
+        # Check if Echo just verbally offered a deeper scan (e.g. during follow-up "what only 2?")
+        low_resp = str(response or "").lower()
+        if re.search(r"\b(?:deep(?:er)?\s+scan|scan\s+all\s+drives|search\s+all\s+drives|scan\s+more\s+thoroughly)\b", low_resp):
+            existing = getattr(self, "_last_offered_action", None)
+            if isinstance(existing, dict) and existing.get("tool") == "scan_user_files_by_category":
+                return
+            conv = getattr(getattr(self, "memory", None), "conversation", None)
+            latest = conv.latest_tool_result(list_result=None) if conv and hasattr(conv, "latest_tool_result") else None
+            if isinstance(latest, dict) and isinstance(latest.get("result"), dict):
+                snap = latest["result"]
+                if snap.get("operation") == "scan_user_files_by_category":
+                    sdata = snap.get("structured_data") or {}
+                    args = snap.get("arguments") or {}
+                    cat = str(sdata.get("category") or args.get("category") or "movies")
+                    scope = str(args.get("scope") or "all")
+                    self._last_offered_action = {
+                        "tool": "scan_user_files_by_category",
+                        "arguments": {"category": cat, "scope": scope, "deep": True},
+                    }
+                    return
+            for cat in ("movies", "videos", "music", "photos", "pdfs", "documents", "installers"):
+                if cat in low_resp or cat in str(user_message or "").lower():
+                    self._last_offered_action = {
+                        "tool": "scan_user_files_by_category",
+                        "arguments": {"category": cat, "scope": "all", "deep": True},
+                    }
+                    return
+
+        self._last_offered_action = None
+
+    def _try_affirmative_offer_route(self, user_message: str, *, ephemeral: bool = False):
+        """When Echo explicitly offered a follow-up tool action (e.g., deeper scan), execute it on 'yes'/'ok'."""
+        import json as _json
+        offer = getattr(self, "_last_offered_action", None)
+
+        if not offer:
+            conv = getattr(getattr(self, "memory", None), "conversation", None)
+            if conv and hasattr(conv, "load"):
+                try:
+                    history = conv.load() or []
+                    last_asst = str(history[-1].get("assistant") or "").lower() if history and isinstance(history[-1], dict) else ""
+                    if re.search(r"\b(?:deep(?:er)?\s+scan|scan\s+all\s+drives|search\s+all\s+drives)\b", last_asst):
+                        latest = conv.latest_tool_result(list_result=None) if hasattr(conv, "latest_tool_result") else None
+                        if isinstance(latest, dict) and isinstance(latest.get("result"), dict):
+                            snap = latest["result"]
+                            if snap.get("operation") == "scan_user_files_by_category":
+                                sdata = snap.get("structured_data") or {}
+                                args = snap.get("arguments") or {}
+                                offer = {
+                                    "tool": "scan_user_files_by_category",
+                                    "arguments": {
+                                        "category": str(sdata.get("category") or args.get("category") or "movies"),
+                                        "scope": str(args.get("scope") or "all"),
+                                        "deep": True,
+                                    },
+                                }
+                except Exception:
+                    offer = None
+
+        if not isinstance(offer, dict) or not offer.get("tool"):
+            return None
+
+        tool_name = str(offer["tool"])
+        args = dict(offer.get("arguments") or {})
+        self._last_offered_action = None
+
+        raw = self.tool_executor.execute(tool_name, args)
+        pending = self.tool_executor.take_pending()
+        if pending:
+            self._pending_action = pending
+        reply = str(raw or "")
+        try:
+            parsed = _json.loads(raw)
+            if isinstance(parsed, dict):
+                reply = parsed.get("summary") or parsed.get("message") or raw
+        except (TypeError, ValueError):
+            pass
+
+        prefix = "Offline • " if getattr(self.ai, "online_provider_available", None) is False else ""
+        notify = getattr(self.ai, "_notify", None)
+        if callable(notify):
+            notify(f"{prefix}Local • Tools")
+
+        if not ephemeral:
+            self._record_completed_turn(
+                user_message,
+                reply,
+                active_project=None,
+                intent="DETERMINISTIC",
+                tools_used=[tool_name],
+                update_state=False,
+                consolidate=False,
+            )
+        return reply
+
+    def _select_unified_tools(self, user_message: str, assessment, *, is_standalone_greeting: bool = False, personal_query: bool = False) -> list:
+        """Select a compact, safe tool subset for conversational follow-ups without bloating pure greetings."""
+        from brain.cognition.intent_classifier import Intent
+        if is_standalone_greeting or personal_query:
+            return []
+        if assessment is not None and assessment.intent == Intent.EMOTIONAL_EXPRESSION:
+            return []
+
+        from brain.memory.unified_context import UnifiedMemoryContextBuilder
+        if UnifiedMemoryContextBuilder.is_identity_question(user_message):
+            return []
+
+        from brain.ai.tools import TOOL_FUNCTIONS
+
+        unified_names = (
+            "scan_user_files_by_category",
+            "search_files_anywhere",
+            "browse_folder",
+            "open_file",
+            "open_folder",
+            "open_in_explorer",
+            "analyze_drive_storage",
+            "inspect_storage_category",
+            "chrome_list_tabs",
+            "chrome_get_active_page",
+            "chrome_open_tab",
+            "chrome_switch_tab",
+            "chrome_close_tab",
+            "get_power_and_battery_settings",
+            "get_display_settings",
+            "get_startup_apps",
+            "set_power_mode",
+            "set_screen_timeout",
+            "open_windows_settings",
+        )
+        return [TOOL_FUNCTIONS[n] for n in unified_names if n in TOOL_FUNCTIONS]
+
+    def _think_unified_turn(
         self,
         user_message: str,
         assessment=None,
@@ -1177,8 +1363,9 @@ class Brain:
         *,
         extra_context: str = "",
         ephemeral: bool = False,
+        allow_tools: bool = True,
     ):
-        """Answer chat/question intents without observing or injecting stale task context."""
+        """Unified multi-turn ChatGPT/Gemini-style loop with chronological messages + bounded tool capability."""
         from brain.cognition.executive import ExecutiveGate
         from brain.cognition.intent_classifier import Intent, IntentAssessment
         from brain.ai.router import is_personal_or_private_query
@@ -1188,8 +1375,7 @@ class Brain:
 
         t0 = time.perf_counter()
         complexity = ExecutiveGate().estimate_complexity(user_message)
-        t_executive = time.perf_counter()
-        print(f"[Brain Profiling] ExecutiveGate took: {t_executive - t0:.3f}s ({complexity.value})")
+        print(f"[Brain Profiling] ExecutiveGate took: {time.perf_counter() - t0:.3f}s ({complexity.value})")
         print("[Brain Profiling] Desktop and task context retrieval skipped for independent conversation.")
 
         self._learn_user_preference(user_message)
@@ -1218,29 +1404,66 @@ class Brain:
         personal_query = is_personal_or_private_query(
             user_message, getattr(getattr(self, "memory", None), "profile", None)
         )
+        active_tools = (
+            self._select_unified_tools(
+                user_message,
+                assessment,
+                is_standalone_greeting=is_standalone_greeting,
+                personal_query=personal_query,
+            )
+            if allow_tools
+            else []
+        )
+
         builder = self._get_unified_context_builder()
         builder.personality = personality
-        prompt = builder.build_prompt(
-            user_message,
+        build_kwargs = dict(
             intent_label=assessment.intent.value,
             guidance=guidance,
             is_standalone_greeting=is_standalone_greeting,
             personal_query=personal_query,
             active_project=None,
             extra_context=extra_context,
-            include_tool_rules=False,
+            include_tool_rules=bool(active_tools),
         )
-        t_prompt_end = time.perf_counter()
-        print(f"[Brain Profiling] Prompt construction took: {t_prompt_end - t_prompt_start:.3f}s")
+        prompt = builder.build_prompt(user_message, **build_kwargs)
+        messages = builder.build_messages(user_message, **build_kwargs)
+        print(f"[Brain Profiling] Prompt construction took: {time.perf_counter() - t_prompt_start:.3f}s")
 
         t_llm_start = time.perf_counter()
-        response, tools_used = self.ai.generate_with_tools(prompt, tools=[], on_chunk=on_chunk, on_reset=on_reset)
-        if assessment.intent != Intent.GREETING and not tools_used:
+        try:
+            response, tools_used = self.ai.generate_with_tools(
+                prompt,
+                tools=active_tools,
+                on_chunk=on_chunk,
+                on_reset=on_reset,
+                messages=messages,
+            )
+        except TypeError:
+            response, tools_used = self.ai.generate_with_tools(
+                prompt,
+                tools=active_tools,
+                on_chunk=on_chunk,
+                on_reset=on_reset,
+            )
+
+        tool_ex = getattr(self, "tool_executor", None)
+        pending = tool_ex.take_pending() if tool_ex and hasattr(tool_ex, "take_pending") else None
+        if pending:
+            self._pending_action = pending
+        elif assessment.intent != Intent.GREETING and not tools_used and isinstance(response, str):
             response = clean_conversational_reply(response)
-        t_llm_end = time.perf_counter()
-        print(f"[Brain Profiling] LLM routing and generation took: {t_llm_end - t_llm_start:.3f}s")
+
+        print(f"[Brain Profiling] LLM routing and generation took: {time.perf_counter() - t_llm_start:.3f}s")
 
         t_persist_start = time.perf_counter()
+        peek_records = None
+        if tool_ex and hasattr(tool_ex, "get_turn_records"):
+            try:
+                peek_records = tool_ex.get_turn_records(clear=False)
+            except Exception:
+                peek_records = None
+
         if not ephemeral:
             self._record_completed_turn(
                 user_message,
@@ -1251,8 +1474,31 @@ class Brain:
                 update_state=True,
                 consolidate=not is_standalone_greeting,
             )
+
+        self._update_offered_action_from_turn(user_message, response, tools_used, peek_records)
         print(f"[Brain Profiling] Response persistence and state enqueue took: {time.perf_counter() - t_persist_start:.3f}s")
         return response
+
+    def _think_fast_conversation(
+        self,
+        user_message: str,
+        assessment=None,
+        on_chunk=None,
+        on_reset=None,
+        *,
+        extra_context: str = "",
+        ephemeral: bool = False,
+    ):
+        """Answer chat/question intents via unified multi-turn context without changing existing callers."""
+        return self._think_unified_turn(
+            user_message,
+            assessment=assessment,
+            on_chunk=on_chunk,
+            on_reset=on_reset,
+            extra_context=extra_context,
+            ephemeral=ephemeral,
+            allow_tools=False,
+        )
 
     def think_with_ui(self, user_message: str, on_chunk=None, on_reset=None):
         """

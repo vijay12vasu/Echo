@@ -773,7 +773,7 @@ def parse_file_category_query(prompt: str) -> Optional[dict]:
         r"pdfs?(?:\s+files?)?|documents?|docs|installers?|setups?)"
     )
     has_cue = bool(
-        re.search(r"\b(?:how\s+many|do\s+i\s+have|have\s+i\s+got|are\s+there\s+any|find|search|scan|show|list|check|count)\b", low_clean)
+        re.search(r"\b(?:how\s+many|do\s+i\s+have|have\s+i\s+got|are\s+there\s+any|find|search|scan|deep\s+scan|deeper\s+scan|show|list|check|count)\b", low_clean)
     )
     if not has_cue:
         return None
@@ -782,7 +782,7 @@ def parse_file_category_query(prompt: str) -> Optional[dict]:
         return None
     # For generic "how many X do i have", ensure local laptop/drive/my/show/find ownership cues exist for non-PC-specific words
     ownership_or_scope = bool(
-        re.search(r"\b(?:lap(?:top)?|pc|computer|drive|desktop|downloads|documents|pictures|videos|music|my|i\s+have|find\s+all|list\s+my|show\s+my|on\s+[a-z]|in\s+[a-z])\b", low_clean)
+        re.search(r"\b(?:lap(?:top)?|pc|computer|all\s+drives|drive|desktop|downloads|documents|pictures|videos|music|my|i\s+have|find\s+all|list\s+my|show\s+my|deep(?:er)?\s+scan|on\s+[a-z]|in\s+[a-z])\b", low_clean)
     )
     if not ownership_or_scope:
         return None
@@ -798,7 +798,11 @@ def parse_file_category_query(prompt: str) -> Optional[dict]:
         drv_m = re.fullmatch(r"([a-z])(?:\s+drive|:)", scope_tok)
         scope = f"{drv_m.group(1).upper()}:" if drv_m else scope_tok.title()
 
-    return {"category": cat_raw, "scope": scope}
+    is_deep = bool(re.search(r"\b(?:deep\s+scan|deeper\s+scan|thorough\s+scan|search\s+all\s+drives)\b", low_clean))
+    args = {"category": cat_raw, "scope": scope}
+    if is_deep:
+        args["deep"] = True
+    return args
 
 
 def _extract_drive_analysis_target(prompt_clean: str, raw_prompt: str = "") -> Optional[str]:
@@ -3453,8 +3457,15 @@ class AIRouter:
         is_planning: bool = False,
         on_chunk: Optional[Callable[[str], None]] = None,
         on_reset: Optional[Callable[[], None]] = None,
+        messages: Optional[list] = None,
     ):
-        private_attachments = _contains_private_attachments(prompt)
+        msg_blob = (
+            "\n".join(str(m.get("content", "")) for m in messages if isinstance(m, dict))
+            if messages
+            else prompt
+        )
+        privacy_blob = f"{prompt}\n{msg_blob}" if messages else prompt
+        private_attachments = _contains_private_attachments(privacy_blob)
         profile_mem = getattr(getattr(self, "memory", None), "profile", None)
         personal_query = is_personal_or_private_query(prompt, profile_mem)
         local_only = private_attachments or personal_query
@@ -3524,19 +3535,32 @@ class AIRouter:
                 # If non-tool query and streaming requested and provider supports streaming
                 if not current_tools and on_chunk is not None and hasattr(provider, "generate_stream"):
                     stream_chunks = []
-                    for c in provider.generate_stream(prompt, on_chunk=chunk_cb, timeout=effective_timeout):
+                    try:
+                        stream_iter = provider.generate_stream(prompt, on_chunk=chunk_cb, timeout=effective_timeout, messages=messages)
+                    except TypeError:
+                        stream_iter = provider.generate_stream(prompt, on_chunk=chunk_cb, timeout=effective_timeout)
+                    for c in stream_iter:
                         stream_chunks.append(c)
                     answer_text = "".join(stream_chunks).strip()
                     if not answer_text:
                         raise ValueError("Provider returned empty stream")
                     result = (answer_text, [])
                 else:
-                    result = provider.chat_with_tools(
-                        prompt,
-                        current_tools,
-                        self.tool_executor,
-                        timeout=effective_timeout
-                    )
+                    try:
+                        result = provider.chat_with_tools(
+                            prompt,
+                            current_tools,
+                            self.tool_executor,
+                            timeout=effective_timeout,
+                            messages=messages,
+                        )
+                    except TypeError:
+                        result = provider.chat_with_tools(
+                            prompt,
+                            current_tools,
+                            self.tool_executor,
+                            timeout=effective_timeout,
+                        )
                     # For non-tool conversational replies without streaming support, deliver full answer via on_chunk if requested
                     if not current_tools and on_chunk and isinstance(result, tuple) and result[0]:
                         on_chunk(result[0])
@@ -3592,5 +3616,6 @@ class AIRouter:
         is_planning: bool = False,
         on_chunk: Optional[Callable[[str], None]] = None,
         on_reset: Optional[Callable[[], None]] = None,
+        messages: Optional[list] = None,
     ):
-        return self.generate_with_tools(prompt, tools, is_planning=is_planning, on_chunk=on_chunk, on_reset=on_reset)
+        return self.generate_with_tools(prompt, tools, is_planning=is_planning, on_chunk=on_chunk, on_reset=on_reset, messages=messages)
