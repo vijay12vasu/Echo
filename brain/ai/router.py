@@ -2618,6 +2618,101 @@ class AIRouter:
             return f"The task (`{task_label}`) failed because: {failure['error']}", ["task_failure_memory"]
         return None
 
+    def _resolve_deep_scan_followup(self, prompt: str):
+        """Route bare 'run a deeper scan' / 'check all drives' follow-ups to the latest file category scan."""
+        low = " ".join(str(prompt or "").lower().strip().rstrip(".!?").split())
+        if not low:
+            return None
+        cat_pat = (
+            r"(?:screen\s+recordings?|movies?|films?|videos?|music|songs?|audio|"
+            r"photos?|images?|pictures?|screenshots?|pdfs?|documents?|docs|installers?|setups?)"
+        )
+        if re.search(rf"\b{cat_pat}\b", low):
+            return None
+        if re.search(r"\b(?:junk|useless|bloat|cleanup|clean\s*up|storage)\b", low):
+            return None
+
+        is_bare_deep = bool(
+            re.fullmatch(
+                r"(?:(?:please|ok|okay|oki|yes|yeah|sure|can\s+you)\s+)*"
+                r"(?:(?:run|do|start|try|perform|execute|make)\s+)?(?:(?:a|the)\s+)?"
+                r"(?:deep(?:er)?\s+scan|thorough\s+scan|full\s+scan|scan\s+deeper|"
+                r"check\s+all\s+drives|search\s+all\s+drives|scan\s+all\s+drives)"
+                r"(?:\s+(?:on|in|across)\s+(?:all\s+drives|[a-z]\s+drive|[a-z]:))?"
+                r"(?:\s+(?:now|please|for\s+(?:those|them|that|it)))?",
+                low,
+            )
+        )
+        if not is_bare_deep:
+            return None
+
+        conv = getattr(getattr(self, "memory", None), "conversation", None)
+        last_scan = None
+        if conv is not None:
+            recent_fn = getattr(conv, "recent_tool_results", None)
+            if callable(recent_fn):
+                try:
+                    for item in recent_fn(limit=10):
+                        res = (item or {}).get("result") or {}
+                        if isinstance(res, dict) and res.get("operation") == "scan_user_files_by_category":
+                            last_scan = res
+                            break
+                except Exception:
+                    last_scan = None
+            if last_scan is None:
+                latest_fn = getattr(conv, "latest_tool_result", None)
+                if callable(latest_fn):
+                    try:
+                        latest = latest_fn(list_result=None)
+                        res = (latest or {}).get("result") or {}
+                        if isinstance(res, dict) and res.get("operation") == "scan_user_files_by_category":
+                            last_scan = res
+                    except Exception:
+                        last_scan = None
+
+        category = ""
+        scope = "all"
+        if isinstance(last_scan, dict):
+            sdata = last_scan.get("structured_data") or {}
+            args = last_scan.get("arguments") or {}
+            category = str(sdata.get("category") or args.get("category") or "").strip()
+            scope = str(args.get("scope") or "all").strip() or "all"
+
+        if not category:
+            conv_state = getattr(self, "conversation_state", None)
+            if conv_state is not None and hasattr(conv_state, "get_context"):
+                try:
+                    ctx = conv_state.get_context() or {}
+                    topics = [str(ctx.get("current_topic") or "")]
+                    for t in (ctx.get("topic_stack") or [])[-3:]:
+                        topics.append(str(t.get("topic") or "") if isinstance(t, dict) else str(t or ""))
+                    m_topic = re.search(rf"\b({cat_pat})\b", " ".join(topics).lower())
+                    if m_topic:
+                        category = m_topic.group(1)
+                except Exception:
+                    pass
+
+        if not category:
+            return (
+                "What type of files (for example, movies, PDFs, or photos) or which drive would you like me to scan?",
+                ["scan_followup_clarify"],
+            )
+
+        if "all drives" in low:
+            scope = "all"
+        else:
+            m_drv = re.search(r"\b([a-z])(?:\s+drive|:)\b", low)
+            if m_drv:
+                scope = f"{m_drv.group(1).upper()}:"
+
+        return (
+            self._run_windows_tool(
+                "scan_user_files_by_category",
+                {"category": category, "scope": scope, "deep": True},
+            ),
+            ["scan_user_files_by_category"],
+        )
+
     def _deterministic_route(self, prompt: str):
         """Pre-router for instant local-first execution of predictable intents."""
         import re
@@ -2641,6 +2736,10 @@ class AIRouter:
         failure_result = self._resolve_task_failure_question(prompt)
         if failure_result:
             return failure_result
+
+        deep_scan_result = self._resolve_deep_scan_followup(prompt)
+        if deep_scan_result is not None:
+            return deep_scan_result
 
         leader_cmd = parse_temp_box_leader_command(prompt)
         if leader_cmd is not None and not leader_cmd.get("requires_open_boxes"):

@@ -222,6 +222,15 @@ class BrainBridge(QObject):
         elif event == "task_completed":
             status_text = "Ready"
             presence_state = "idle"
+            summary_text = str(event_data.get("result_summary") or "").strip() or f"Completed: {task}"
+            replaced = False
+            if callable(getattr(self.chat, "replace_latest_working_bubble", None)):
+                replaced = bool(self.chat.replace_latest_working_bubble(summary_text, append_if_missing=False))
+            is_hidden = not bool(callable(getattr(self.chat, "isVisible", None)) and self.chat.isVisible())
+            if is_hidden:
+                notif_handler = getattr(self, "proactive_notify_handler", None)
+                if callable(notif_handler):
+                    notif_handler("Echo", summary_text, task_id=task_id or None, notification_type="task_completed")
         elif event == "task_failed":
             status_text = "Task failed"
             presence_state = "attention"
@@ -234,10 +243,14 @@ class BrainBridge(QObject):
                         break
             clean_err = raw_err or "The background task did not complete."
             display_err = clean_err if clean_err.lower().startswith("task failed") else f"Task failed: {clean_err}"
+            replaced = False
             if callable(getattr(self.chat, "replace_latest_working_bubble", None)):
-                self.chat.replace_latest_working_bubble(display_err)
-            else:
-                self.chat.append_message(display_err)
+                replaced = bool(self.chat.replace_latest_working_bubble(display_err, append_if_missing=False))
+            is_hidden = not bool(callable(getattr(self.chat, "isVisible", None)) and self.chat.isVisible())
+            if is_hidden or not replaced:
+                notif_handler = getattr(self, "proactive_notify_handler", None)
+                if callable(notif_handler):
+                    notif_handler("Echo", display_err, task_id=task_id or None, notification_type="task_failed")
             failure_handler = getattr(self, "task_failure_handler", None)
             if callable(failure_handler):
                 try:
@@ -247,14 +260,38 @@ class BrainBridge(QObject):
         elif event == "task_cancelled":
             status_text = "Ready"
             presence_state = "idle"
+            cancel_text = str(event_data.get("result_summary") or "").strip() or "Task cancelled."
+            if callable(getattr(self.chat, "replace_latest_working_bubble", None)):
+                self.chat.replace_latest_working_bubble(cancel_text, append_if_missing=False)
+            is_hidden = not bool(callable(getattr(self.chat, "isVisible", None)) and self.chat.isVisible())
+            if is_hidden:
+                notif_handler = getattr(self, "proactive_notify_handler", None)
+                if callable(notif_handler):
+                    notif_handler("Echo", cancel_text, task_id=task_id or None, notification_type="task_cancelled")
         else:
             return
 
         self.chat.set_status(status_text)
     @Slot(object, str)
     def _on_proactive_message(self, event, message):
-        """Display an event-originated SYSTEM EVENT on the Qt thread."""
-        self.chat.append_message(f"🔔 {message}", is_system=True, is_proactive=True)
+        """Route Echo-initiated SYSTEM EVENT strictly to Windows notifications (never ChatWindow)."""
+        clean_msg = str(message or "").strip()
+        if not clean_msg:
+            return
+        event_id = getattr(event, "event_id", None) if event is not None else None
+        data = getattr(event, "data", None)
+        task_id = data.get("task_id") or data.get("run_id") if isinstance(data, dict) else None
+        notif_handler = getattr(self, "proactive_notify_handler", None)
+        if callable(notif_handler):
+            notif_handler("Echo", clean_msg, event_id=event_id, task_id=task_id)
+            return
+        from interfaces.notifications import notification_manager
+        kwargs = {"is_focused": False}
+        if event_id is not None:
+            kwargs["event_id"] = event_id
+        if task_id is not None:
+            kwargs["task_id"] = task_id
+        notification_manager.notify_task_update(clean_msg, **kwargs)
 
     @Slot(object, str)
     def _on_proactive_chat_message(self, event, message):
@@ -441,6 +478,7 @@ class EchoUIController(QObject):
         self.bridge.self_state_signal.connect(self.self_state_window.update_state, Qt.QueuedConnection)
         self.bridge.toast_activation_handler = self._on_toast_activation
         self.bridge.proactive_chat_handler = self._on_proactive_chat_message
+        self.bridge.proactive_notify_handler = self.notify_proactive
         self.bridge.task_failure_handler = self._on_task_failure
         self.bridge.popout_handler = self.open_temp_chatbox
         self.bridge.temp_chunk_handler = self._deliver_temp_chunk
@@ -544,12 +582,71 @@ class EchoUIController(QObject):
         from brain.presence.proactive_policy import effective_event_type
         return effective_event_type(event)
 
+    def notify_proactive(
+        self,
+        title: str,
+        message: str,
+        *,
+        event_id=None,
+        task_id=None,
+        notification_type=None,
+    ) -> bool:
+        """Send all Echo-initiated / unsolicited messages strictly via Windows notifications.
+
+        NEVER appends a bubble to ChatWindow, NEVER saves to ui_state.json,
+        and NEVER force-shows or steals focus with ChatWindow.
+        """
+        clean_title = str(title or "Echo").strip()[:80] or "Echo"
+        clean_msg = str(message or "").strip()
+        if not clean_msg:
+            return False
+
+        # Briefly deduplicate identical task notifications emitted by both bridge & presence bus.
+        if task_id and notification_type:
+            now_mono = time.monotonic()
+            recent = getattr(self, "_recent_task_notifs", None)
+            if not isinstance(recent, dict):
+                recent = {}
+                self._recent_task_notifs = recent
+            dedup_key = (str(task_id), str(notification_type))
+            prev_ts = recent.get(dedup_key)
+            if prev_ts is not None and (now_mono - prev_ts) < 5.0:
+                return False
+            recent[dedup_key] = now_mono
+
+        notified = False
+        try:
+            from interfaces.notifications import notification_manager
+            kwargs = {"is_focused": False}
+            if event_id is not None:
+                kwargs["event_id"] = event_id
+            if task_id is not None:
+                kwargs["task_id"] = task_id
+            if notification_type is not None:
+                kwargs["notification_type"] = notification_type
+            if clean_title != "Echo":
+                kwargs["title"] = clean_title
+            res = notification_manager.notify_task_update(clean_msg, **kwargs)
+            notified = True if res is None else bool(res)
+        except Exception as exc:
+            _startup_log(f"proactive toast failed error={type(exc).__name__}")
+
+        if not notified:
+            tray = getattr(self, "tray", None)
+            show_msg = getattr(tray, "showMessage", None) if tray is not None else None
+            if callable(show_msg):
+                try:
+                    show_msg(clean_title, clean_msg, QSystemTrayIcon.MessageIcon.Information, 5000)
+                    notified = True
+                except Exception:
+                    pass
+        return notified
+
     def _show_presence_toast(self, event):
-        from interfaces.notifications import notification_manager
         data = event.data if isinstance(event.data, dict) else {}
-        notification_manager.notify_task_update(
+        self.notify_proactive(
+            "Echo",
             event.message or "Echo has an update.",
-            is_focused=False,
             event_id=event.event_id,
             task_id=data.get("task_id") or data.get("run_id"),
             notification_type=self._notification_event_type(event),
@@ -665,21 +762,21 @@ class EchoUIController(QObject):
             scheduler.submit(Priority.LOW, proactive_engine.check_and_trigger, state)
 
     def _on_proactive_chat_message(self, event, message):
-        """Open the one existing chat only after policy allows conversational delivery."""
-        if not self.chat.isVisible() or self.chat.isMinimized():
-            _restore_and_activate_window(
-                self.chat,
-                foreground_request=_request_windows_foreground if sys.platform == "win32" else None,
-            )
-        elif not self.chat.isActiveWindow():
-            _restore_and_activate_window(
-                self.chat,
-                foreground_request=_request_windows_foreground if sys.platform == "win32" else None,
-            )
-        self.chat_state = ChatState.VISIBLE
-        self.chat.append_message(message)
-        self.chat.input_field.setFocus()
-        self._sync_presence_focus()
+        """Route Echo-initiated proactive messages strictly to Windows notifications."""
+        clean_msg = str(message or "").strip()
+        if not clean_msg:
+            return
+        event_id = getattr(event, "event_id", None) if event is not None else None
+        data = getattr(event, "data", None)
+        task_id = data.get("task_id") or data.get("run_id") if isinstance(data, dict) else None
+        notification_type = self._notification_event_type(event) if event is not None else "proactive_conversation"
+        self.notify_proactive(
+            "Echo",
+            clean_msg,
+            event_id=event_id,
+            task_id=task_id,
+            notification_type=notification_type,
+        )
 
     @staticmethod
     def _publish_reminder_event(message):
@@ -1337,23 +1434,19 @@ class EchoUIController(QObject):
             )
 
     def _announce_restart_result(self, message, notification_type, *, lifecycle_error_code=None):
-        """Publish a restart result in the replacement's chat and toast UI once."""
+        """Publish a restart result strictly as a Windows notification once (never into ChatWindow)."""
         if self._restart_completion_notified:
             return False
         self._restart_completion_notified = True
         try:
-            append_notice = getattr(self.chat, "append_restart_notice", None)
-            if callable(append_notice):
-                append_notice(message)
+            notifier = getattr(self, "notify_proactive", None)
+            if callable(notifier):
+                notifier("Echo", message, notification_type=notification_type)
             else:
-                self.chat.append_message(message)
-        except Exception as exc:
-            _startup_log(f"restart chat notice failed error={type(exc).__name__}")
-        try:
-            from interfaces.notifications import notification_manager
-            notification_manager.notify_task_update(
-                message, is_focused=False, notification_type=notification_type,
-            )
+                from interfaces.notifications import notification_manager
+                notification_manager.notify_task_update(
+                    message, is_focused=False, notification_type=notification_type,
+                )
         except Exception as exc:
             _startup_log(f"restart toast failed error={type(exc).__name__}")
         if lifecycle_error_code:
