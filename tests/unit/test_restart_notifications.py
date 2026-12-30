@@ -57,7 +57,8 @@ def test_completion_notification_is_deduplicated(monkeypatch):
         controller, "I'm back! Restart complete.", "restart_complete"
     ) is False
 
-    controller.chat.append_restart_notice.assert_called_once_with("I'm back! Restart complete.")
+    controller.chat.append_restart_notice.assert_not_called()
+    controller.chat.append_message.assert_not_called()
     notifications.assert_called_once_with(
         "I'm back! Restart complete.", is_focused=False,
         notification_type="restart_complete",
@@ -97,7 +98,8 @@ def test_parent_exit_timeout_reports_failure_without_success(monkeypatch):
     qt_app.EchoUIController._check_restart_parent_exit(controller)
 
     failure_message = "Echo is ready, but the previous process did not close cleanly. Please close it before trying another restart."
-    controller.chat.append_restart_notice.assert_called_once_with(failure_message)
+    controller.chat.append_restart_notice.assert_not_called()
+    controller.chat.append_message.assert_not_called()
     notifications.assert_called_once_with(
         failure_message, is_focused=False,
         notification_type="restart_parent_exit_timeout",

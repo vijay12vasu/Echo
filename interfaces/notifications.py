@@ -66,22 +66,24 @@ class NotificationManager:
 
     def notify_task_update(
         self, message: str, is_focused: bool = False, *,
-        event_id=None, task_id=None, notification_type=None,
-    ):
-        """Show a native Echo toast for a background task event when Echo is unfocused."""
+        event_id=None, task_id=None, notification_type=None, title: str = "Echo",
+    ) -> bool:
+        """Show a native Echo toast for a background/proactive event without opening ChatWindow."""
         if not config.settings.DESKTOP_NOTIFICATIONS_ENABLED or is_focused:
-            return
+            return False
         try:
             toast = Toast()
             toast.audio = ToastAudio(silent=True)
-            toast.text_fields = ["Echo", message[:180]]
+            toast.text_fields = [str(title or "Echo")[:80] or "Echo", message[:180]]
             activation_payload = self._activation_payload(event_id, task_id, notification_type)
             # This callback stays in the already-running Echo process. Do not
             # set a protocol launch action, which could start a second process.
             toast.on_activated = lambda _args, payload=activation_payload: self._queue_activation(payload)
             self._toaster.show_toast(toast)
+            return True
         except Exception as e:
             print(f"[NotificationManager] Failed to show task toast: {e}")
+            return False
 
 # Global singleton
 notification_manager = NotificationManager()
