@@ -2026,3 +2026,37 @@ def set_screen_timeout(minutes: int) -> str:
         return _result("set_screen_timeout", minutes=m, message=f"Set AC and DC screen timeout to {desc}.")
     except Exception as exc:
         return _error("set_screen_timeout", "screen_timeout_failed", exc)
+
+
+def read_clipboard_text() -> str:
+    """Read current clipboard text locally with a sensitive-content caution when keys/OTPs/cards appear."""
+    try:
+        from execution.clipboard import read_clipboard
+        raw = str(read_clipboard() or "")
+        if not raw or raw == "Clipboard is empty or does not contain text.":
+            return _result("read_clipboard_text", empty=True, text="", summary="Your clipboard is currently empty (or doesn't contain text).")
+        if raw.startswith("Failed to read clipboard:"):
+            return _error("read_clipboard_text", "clipboard_failed", raw)
+        from brain.ai.privacy_scrubber import contains_sensitive_text
+        has_secret = contains_sensitive_text(raw)
+        caution = " (Caution: clipboard appears to contain a key, OTP, card, or password — kept strictly local.)" if has_secret else ""
+        preview = raw[:1500] + ("...(truncated)" if len(raw) > 1500 else "")
+        return _result(
+            "read_clipboard_text",
+            empty=False,
+            has_sensitive=has_secret,
+            length=len(raw),
+            text=preview,
+            summary=f"Clipboard content{caution}:\n{preview}",
+        )
+    except Exception as exc:
+        return _error("read_clipboard_text", "clipboard_failed", exc)
+
+
+def describe_screen_locally(question: str = "Describe what is on this screen concisely.") -> str:
+    """Capture screenshot locally and inspect via Ollama Vision or local OCR/context fallback."""
+    try:
+        from execution.screen_vision import describe_screen_locally as _run_describe
+        return _run_describe(question=question)
+    except Exception as exc:
+        return _error("describe_screen_locally", "vision_failed", exc)

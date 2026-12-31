@@ -179,13 +179,13 @@ class CapabilityRegistry:
             id="screen_vision",
             name="Screen Vision",
             category=CapabilityCategory.VISION,
-            description="Capture and analyze the screen using vision models.",
-            tools=["describe_screen", "analyze_screen", "find_on_screen"],
-            requires_internet=True, # Depending on vision model, but generally true for cloud
-            offline_capable=False,
+            description="Capture and analyze the screen locally using Ollama vision models or local OCR fallback.",
+            tools=["describe_screen_locally", "describe_screen", "analyze_screen", "find_on_screen"],
+            requires_internet=False,
+            offline_capable=True,
             requires_gui=True,
-            resource_cost="high",
-            tags=["look", "see", "screenshot", "screen", "visual", "where is", "read the screen"]
+            resource_cost="medium",
+            tags=["look", "see", "screenshot", "screen", "visual", "where is", "read the screen", "whats on my screen"]
         ))
         
         # 8. Terminal
@@ -221,7 +221,7 @@ class CapabilityRegistry:
             name="Clipboard Access",
             category=CapabilityCategory.CORE, # Often needed alongside text
             description="Read and write OS clipboard.",
-            tools=["read_clipboard", "write_clipboard"],
+            tools=["read_clipboard_text", "read_clipboard", "write_clipboard"],
             requires_internet=False,
             offline_capable=True,
             resource_cost="low",
