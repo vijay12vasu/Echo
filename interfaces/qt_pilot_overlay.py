@@ -58,17 +58,21 @@ class PilotCursorMarker(QWidget):
 
 
 class PilotStatusPill(QWidget):
-    """Tiny top-center obsidian capsule showing current Pilot step and clickable STOP button."""
+    """Tiny top-center obsidian capsule showing Pilot status with Pause/Resume and End buttons."""
 
+    pause_requested = Signal()
     stop_requested = Signal()
 
     def __init__(
         self,
         stop_callback: Optional[Callable[[], None]] = None,
+        pause_callback: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
         self._stop_callback = stop_callback
+        self._pause_callback = pause_callback
+        self._is_paused = False
         self.setWindowFlags(
             Qt.FramelessWindowHint
             | Qt.Tool
@@ -92,7 +96,7 @@ class PilotStatusPill(QWidget):
         """)
         pill_layout = QHBoxLayout(self.pill)
         pill_layout.setContentsMargins(14, 7, 10, 7)
-        pill_layout.setSpacing(10)
+        pill_layout.setSpacing(8)
 
         self.dot = QLabel("●", self.pill)
         self.dot.setStyleSheet("color: #ef4444; font-size: 11px; background: transparent;")
@@ -104,9 +108,17 @@ class PilotStatusPill(QWidget):
         )
         pill_layout.addWidget(self.status_label)
 
-        self.stop_btn = QPushButton("STOP (Esc×2)", self.pill)
+        self.pause_btn = QPushButton("Pause", self.pill)
+        self.pause_btn.setObjectName("pilotPauseBtn")
+        self.pause_btn.setCursor(Qt.PointingHandCursor)
+        self.pause_btn.setToolTip("Pause / Resume Pilot")
+        self.pause_btn.clicked.connect(self.trigger_pause_toggle)
+        pill_layout.addWidget(self.pause_btn)
+
+        self.stop_btn = QPushButton("End", self.pill)
         self.stop_btn.setObjectName("pilotStopBtn")
         self.stop_btn.setCursor(Qt.PointingHandCursor)
+        self.stop_btn.setToolTip("End (Esc)")
         self.stop_btn.setStyleSheet("""
             QPushButton#pilotStopBtn {
                 background-color: rgba(239, 68, 68, 0.90);
@@ -124,13 +136,75 @@ class PilotStatusPill(QWidget):
         self.stop_btn.clicked.connect(self.trigger_stop)
         pill_layout.addWidget(self.stop_btn)
 
+        self._apply_pause_visuals(False)
         layout.addWidget(self.pill)
         self.adjustSize()
 
     def set_stop_callback(self, cb: Optional[Callable[[], None]]) -> None:
         self._stop_callback = cb
 
+    def set_pause_callback(self, cb: Optional[Callable[[], None]]) -> None:
+        self._pause_callback = cb
+
+    def _apply_pause_visuals(self, paused: bool) -> None:
+        self._is_paused = bool(paused)
+        if self._is_paused:
+            self.dot.setStyleSheet("color: #f59e0b; font-size: 11px; background: transparent;")
+            self.pause_btn.setText("Resume")
+            self.pause_btn.setStyleSheet("""
+                QPushButton#pilotPauseBtn {
+                    background-color: rgba(139, 92, 246, 0.90);
+                    color: #ffffff;
+                    border: none;
+                    border-radius: 11px;
+                    padding: 4px 10px;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                QPushButton#pilotPauseBtn:hover {
+                    background-color: rgba(124, 58, 237, 1.0);
+                }
+            """)
+        else:
+            self.dot.setStyleSheet("color: #ef4444; font-size: 11px; background: transparent;")
+            self.pause_btn.setText("Pause")
+            self.pause_btn.setStyleSheet("""
+                QPushButton#pilotPauseBtn {
+                    background-color: rgba(255, 255, 255, 0.12);
+                    color: #f4f4f6;
+                    border: none;
+                    border-radius: 11px;
+                    padding: 4px 10px;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                QPushButton#pilotPauseBtn:hover {
+                    background-color: rgba(255, 255, 255, 0.22);
+                }
+            """)
+
+    def trigger_pause_toggle(self) -> None:
+        self.pause_requested.emit()
+        if callable(self._pause_callback):
+            try:
+                res = self._pause_callback()
+                if isinstance(res, bool):
+                    self._apply_pause_visuals(res)
+                else:
+                    self._apply_pause_visuals(not self._is_paused)
+            except Exception:
+                pass
+        else:
+            try:
+                from execution.pilot_mode import toggle_pause_active_pilot
+                paused_now = toggle_pause_active_pilot()
+                self._apply_pause_visuals(bool(paused_now))
+            except Exception:
+                pass
+        self.adjustSize()
+
     def trigger_stop(self) -> None:
+        self.hide()
         self.stop_requested.emit()
         if callable(self._stop_callback):
             try:
@@ -140,15 +214,17 @@ class PilotStatusPill(QWidget):
         else:
             try:
                 from execution.pilot_mode import stop_active_pilot
-                stop_active_pilot("Stopped via Pilot STOP pill.")
+                stop_active_pilot("Stopped via Pilot End button.")
             except Exception:
                 pass
 
-    def show_status(self, text: str) -> None:
+    def show_status(self, text: str, *, paused: Optional[bool] = None) -> None:
         clean = str(text or "Pilot • Active").strip()
         if len(clean) > 64:
             clean = clean[:61].rstrip() + "..."
         self.status_label.setText(clean)
+        inferred_paused = clean.lower().startswith("paused") if paused is None else bool(paused)
+        self._apply_pause_visuals(inferred_paused)
         self.adjustSize()
         app = QApplication.instance()
         screen = app.primaryScreen() if app else None

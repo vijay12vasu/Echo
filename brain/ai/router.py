@@ -2752,10 +2752,17 @@ class AIRouter:
         )
 
     def _try_pilot_route(self, prompt: str, p: str, p_clean: str):
-        """Route explicit Safe Pilot GUI automation commands cleanly without hijacking boxes, tabs, or hardware."""
+        """Route natural or explicit Safe Pilot GUI commands cleanly without hijacking boxes, tabs, or hardware."""
         raw = " ".join(str(prompt or "").strip().split())
         norm = " ".join(str(p_clean or "").lower().split())
         if not raw or not norm:
+            return None
+
+        # Never hijack conceptual explanations / coding questions.
+        if _is_conceptual_explanation_query(norm) or re.search(
+            r"\b(?:in\s+python|in\s+javascript|in\s+css|in\s+html|mean|means|definition|syntax)\b",
+            norm,
+        ):
             return None
 
         # Never hijack Echo secondary boxes, Chrome tabs, hardware, files, clipboard, or screen reads.
@@ -2768,6 +2775,26 @@ class AIRouter:
 
         if re.fullmatch(r"(?:please\s+)?(?:stop|abort|halt|cancel|end|exit)\s+(?:the\s+)?pilot(?:\s+mode|\s+task)?", norm):
             return self._run_windows_tool("stop_pilot_task", {}), ["stop_pilot_task"]
+        if re.fullmatch(r"(?:please\s+)?pause\s+(?:the\s+)?pilot(?:\s+mode|\s+task)?", norm):
+            return self._run_windows_tool("pause_pilot_task", {}), ["pause_pilot_task"]
+        if re.fullmatch(r"(?:please\s+)?(?:resume|continue|unpause)\s+(?:the\s+)?pilot(?:\s+mode|\s+task)?", norm):
+            return self._run_windows_tool("resume_pilot_task", {}), ["resume_pilot_task"]
+
+        # Bare "pause" / "resume" / "stop" / "end" control Pilot ONLY while a Pilot task is actively running.
+        try:
+            from execution.pilot_mode import get_active_pilot_controller, set_pilot_ai_router
+            active_pilot = get_active_pilot_controller()
+        except Exception:
+            active_pilot = None
+            set_pilot_ai_router = None
+
+        if active_pilot is not None:
+            if norm in {"pause", "pause it", "hold on", "wait"}:
+                return self._run_windows_tool("pause_pilot_task", {}), ["pause_pilot_task"]
+            if norm in {"resume", "continue", "keep going", "unpause"}:
+                return self._run_windows_tool("resume_pilot_task", {}), ["resume_pilot_task"]
+            if norm in {"stop", "end", "abort", "cancel"}:
+                return self._run_windows_tool("stop_pilot_task", {}), ["stop_pilot_task"]
 
         m_explicit = re.match(
             r"^(?:pilot\s*[:,-]\s*|use\s+pilot(?:\s+mode)?\s+to\s+|in\s+pilot(?:\s+mode)?\s*[,:]?\s*)(.+)$",
@@ -2777,27 +2804,36 @@ class AIRouter:
         if m_explicit:
             goal = m_explicit.group(1).strip()
             if goal:
-                try:
-                    from execution.pilot_mode import set_pilot_ai_router
-                    set_pilot_ai_router(self)
-                except Exception:
-                    pass
+                if callable(set_pilot_ai_router):
+                    try:
+                        set_pilot_ai_router(self)
+                    except Exception:
+                        pass
                 return self._run_windows_tool("run_pilot_task", {"instruction": goal}), ["run_pilot_task"]
 
         if re.fullmatch(r"(?:please\s+)?click\s+(?:the\s+)?start\s+button[.!]?", p):
             return None
 
-        is_gui_cmd = bool(
-            re.match(r"^(?:please\s+)?(?:double\s+|right\s+)?click\s+(?:on\s+)?(?:the\s+)?.+\s+(?:in|on)\s+.+$", norm)
-            or re.match(r"^(?:please\s+)?scroll\s+(?:down|up)\s+in\s+.+$", norm)
-            or re.match(r"^(?:please\s+)?type\s+.+\s+into\s+.+$", norm)
+        is_natural_scroll = bool(
+            re.fullmatch(
+                r"(?:please\s+)?scroll\s+(?:to\s+(?:the\s+)?(?:bottom|top)|"
+                r"(?:down|up)(?:\s+(?:a\s+little|a\s+bit|slightly|more|a\s+lot|farther|further))?)"
+                r"(?:\s+(?:a\s+little|a\s+bit|slightly|more|a\s+lot))?"
+                r"(?:\s+(?:in|on)\s+(?:the\s+)?.+)?",
+                norm,
+            )
+        )
+        is_gui_cmd = is_natural_scroll or bool(
+            re.match(r"^(?:please\s+)?(?:double\s+|right\s+)?click\b.+\band\s+type\b.+$", norm)
+            or re.match(r"^(?:please\s+)?(?:double\s+|right\s+)?click\s+(?:on\s+)?(?:the\s+)?.+\s+(?:in|on)\s+.+$", norm)
+            or re.match(r"^(?:please\s+)?type\s+.+\s+(?:in|into)\s+.+$", norm)
         )
         if is_gui_cmd:
-            try:
-                from execution.pilot_mode import set_pilot_ai_router
-                set_pilot_ai_router(self)
-            except Exception:
-                pass
+            if callable(set_pilot_ai_router):
+                try:
+                    set_pilot_ai_router(self)
+                except Exception:
+                    pass
             return self._run_windows_tool("run_pilot_task", {"instruction": raw}), ["run_pilot_task"]
 
         return None

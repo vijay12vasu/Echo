@@ -125,8 +125,8 @@ def drag_to(x: int, y: int, button: str = "left", duration: float = 0.4) -> str:
     
     return f"Dragged {button} to ({x}, {y})."
 
-def scroll(amount: int, x: int = None, y: int = None) -> str:
-    """Scrolls the mouse wheel, optionally positioning the cursor at (x, y) first."""
+def scroll_units(delta: int, x: int = None, y: int = None) -> str:
+    """Scrolls the mouse wheel by raw Win32 wheel units (120 = 1 notch), optionally moving cursor first."""
     if x is not None and y is not None:
         move_res = move_cursor(int(x), int(y))
         if "Error" in move_res:
@@ -134,9 +134,14 @@ def scroll(amount: int, x: int = None, y: int = None) -> str:
         time.sleep(0.06)
     extra = ctypes.c_ulong(0)
     ii = INPUT_I()
-    # Windows mouse data expects 120 per click, negative is down.
-    ii.mi = MOUSEINPUT(0, 0, ctypes.c_ulong(int(amount) * 120), MOUSEEVENTF_WHEEL, 0, ctypes.pointer(extra))
+    ii.mi = MOUSEINPUT(0, 0, ctypes.c_ulong(int(delta)), MOUSEEVENTF_WHEEL, 0, ctypes.pointer(extra))
     inp = INPUT(ctypes.c_ulong(INPUT_MOUSE), ii)
-    
+
     user32.SendInput(1, ctypes.pointer(inp), ctypes.sizeof(inp))
+    return f"Scrolled by {delta} wheel units."
+
+
+def scroll(amount: int, x: int = None, y: int = None) -> str:
+    """Scrolls the mouse wheel by notch count, optionally positioning the cursor at (x, y) first."""
+    scroll_units(int(amount) * 120, x=x, y=y)
     return f"Scrolled by {amount} units."
