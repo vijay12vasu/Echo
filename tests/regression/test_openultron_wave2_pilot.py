@@ -343,3 +343,176 @@ def test_pilot_routing_isolation_from_browser_movies_brightness_clipboard_and_bo
     assert ans == "Pilot ran: click search bar and type echo"
     assert not ans.strip().startswith("{")
     assert pilot_calls == ["click search bar and type echo"]
+
+
+def test_pilot_scroll_focuses_targets_safe_content_area_and_releases_lock():
+    # Echo's visible window sits over the default 60%, 50% center (600, 400) inside Chrome's rect
+    chrome_rect = (0, 0, 1200, 900)
+    echo_rects = [(550, 350, 900, 600)]
+    pt = pilot_screen_mod.compute_safe_content_point(chrome_rect, echo_rects)
+    assert pt is not None
+    assert 0 <= pt[0] <= 1200 and 0 <= pt[1] <= 900
+    assert not (550 <= pt[0] <= 900 and 350 <= pt[1] <= 600)
+
+    focused = []
+    moved = []
+    scrolled = []
+    hidden = []
+
+    ctrl = pilot_mod.PilotController(max_steps=8)
+    res = ctrl.run(
+        "scroll down in chrome",
+        focus_fn=lambda app: focused.append(app) or True,
+        inspector_fn=lambda **_kw: {
+            "success": True,
+            "window_title": "Project Page — Google Chrome",
+            "app": "chrome",
+            "url": "https://example.com",
+            "rect": chrome_rect,
+            "elements": [],
+        },
+        echo_rects_fn=lambda: echo_rects,
+        move_fn=lambda x, y: moved.append((x, y)),
+        scroll_fn=lambda direction, amount, x=None, y=None: scrolled.append((direction, amount, x, y)),
+        on_hide=lambda: hidden.append("hide"),
+        start_monitor=True,
+    )
+    assert res["success"] is True
+    assert res["steps_executed"] == 1
+    assert focused == ["chrome"]
+    assert moved == [pt]
+    assert scrolled == [("down", 5, pt[0], pt[1])]
+    assert hidden == ["hide"]
+    assert pilot_mod.get_active_pilot_controller() is None
+
+    # A second Pilot scroll task must run immediately afterward without "already running" lockups
+    ctrl2 = pilot_mod.PilotController(max_steps=8)
+    res2 = ctrl2.run(
+        "scroll up in chrome",
+        focus_fn=lambda app: focused.append(app) or True,
+        inspector_fn=lambda **_kw: {
+            "success": True,
+            "window_title": "Project Page — Google Chrome",
+            "app": "chrome",
+            "url": "https://example.com",
+            "rect": chrome_rect,
+            "elements": [],
+        },
+        echo_rects_fn=lambda: echo_rects,
+        move_fn=lambda x, y: moved.append((x, y)),
+        scroll_fn=lambda direction, amount, x=None, y=None: scrolled.append((direction, amount, x, y)),
+        on_hide=lambda: hidden.append("hide2"),
+        start_monitor=False,
+    )
+    assert res2["success"] is True
+    assert scrolled[-1][0] == "up"
+    assert pilot_mod.get_active_pilot_controller() is None
+
+
+def test_pilot_timeout_and_exception_cleanup_releases_lock_and_hides_overlay():
+    import threading
+    import time
+
+    hidden = []
+
+    # 1. Crashing inspector -> cleans up lock, stops monitor, hides overlay
+    ctrl_crash = pilot_mod.PilotController(max_steps=4)
+
+    def _boom(**_kw):
+        raise RuntimeError("UIA COM crash")
+
+    res_crash = ctrl_crash.run(
+        "click Save",
+        inspector_fn=_boom,
+        on_hide=lambda: hidden.append("crash_hide"),
+        start_monitor=False,
+    )
+    assert res_crash["success"] is False
+    assert "RuntimeError" in res_crash["summary"]
+    assert hidden == ["crash_hide"]
+    assert pilot_mod.get_active_pilot_controller() is None
+
+    # 2. Planner exceeding hard deadline -> times out cleanly and releases lock
+    ctrl_timeout = pilot_mod.PilotController(max_steps=4, step_timeout=0.5, total_timeout_s=1.0)
+    ctrl_timeout.deadline_at = 0.0  # force clean timeout via slow router
+    fake_router = MagicMock()
+    fake_router.generate.side_effect = lambda *_a, **_kw: time.sleep(1.5) or '{"action":"done","summary":"late"}'
+    res_to = ctrl_timeout.run(
+        "click Search",
+        ai_router=fake_router,
+        inspector_fn=lambda **_kw: {
+            "success": True,
+            "window_title": "Notepad",
+            "app": "notepad",
+            "url": "",
+            "rect": (0, 0, 800, 600),
+            "elements": [{"id": 1, "name": "Search", "control_type": "Edit", "bbox": [10, 10, 100, 40], "is_password": False}],
+        },
+        on_hide=lambda: hidden.append("timeout_hide"),
+        start_monitor=False,
+    )
+    assert res_to["success"] is False
+    assert "timed out" in res_to["summary"].lower()
+    assert "timeout_hide" in hidden
+    assert pilot_mod.get_active_pilot_controller() is None
+
+    # 3. Stale dead-thread lock guard: simulate orphaned controller from a crashed thread -> auto-cleared cleanly
+    stale = pilot_mod.PilotController()
+    dead_thread = threading.Thread(target=lambda: None)
+    dead_thread.start()
+    dead_thread.join()
+    stale.owner_thread = dead_thread
+    stale.deadline_at = time.monotonic() + 60.0
+    pilot_mod._ACTIVE_PILOT_CONTROLLER = stale
+    try:
+        fresh = pilot_mod.PilotController()
+        res_fresh = fresh.run(
+            "click Done",
+            inspector_fn=lambda **_kw: {
+                "success": True,
+                "window_title": "Chrome",
+                "app": "chrome",
+                "url": "https://example.com",
+                "rect": (0, 0, 800, 600),
+                "elements": [{"id": 1, "name": "Done", "control_type": "Button", "bbox": [10, 10, 60, 40], "is_password": False}],
+            },
+            planner_fn=lambda **_kw: {"action": "done", "summary": "Recovered stale lock."},
+            start_monitor=False,
+        )
+        assert res_fresh["success"] is True
+        assert res_fresh["summary"] == "Recovered stale lock."
+    finally:
+        pilot_mod._ACTIVE_PILOT_CONTROLLER = None
+
+
+def test_failed_tool_json_responses_never_leak_raw_json(monkeypatch):
+    b = _make_brain()
+    tools_mod = __import__("brain.ai.tools", fromlist=["TOOL_FUNCTIONS"])
+    monkeypatch.setitem(
+        tools_mod.TOOL_FUNCTIONS,
+        "run_pilot_task",
+        lambda instruction, max_steps=8: json.dumps({
+            "success": False,
+            "summary": "Another Pilot task is already running. Say 'stop pilot' or press Esc twice to stop it.",
+        }),
+    )
+    monkeypatch.setitem(
+        tools_mod.TOOL_FUNCTIONS,
+        "read_clipboard_text",
+        lambda: json.dumps({
+            "success": False,
+            "error": "Clipboard access temporarily denied.",
+        }),
+    )
+    b.tool_executor = ToolExecutor()
+    b.ai.tool_executor = b.tool_executor
+
+    pilot_fail = b.think("pilot: scroll down in chrome")
+    assert not pilot_fail.strip().startswith("{")
+    assert '"success"' not in pilot_fail
+    assert "Another Pilot task is already running" in pilot_fail
+
+    clip_fail = b.think("what's in my clipboard?")
+    assert not clip_fail.strip().startswith("{")
+    assert '"success"' not in clip_fail
+    assert "Clipboard access temporarily denied." in clip_fail

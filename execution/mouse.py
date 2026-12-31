@@ -125,13 +125,17 @@ def drag_to(x: int, y: int, button: str = "left", duration: float = 0.4) -> str:
     
     return f"Dragged {button} to ({x}, {y})."
 
-def scroll(amount: int) -> str:
-    """Scrolls the mouse wheel."""
+def scroll(amount: int, x: int = None, y: int = None) -> str:
+    """Scrolls the mouse wheel, optionally positioning the cursor at (x, y) first."""
+    if x is not None and y is not None:
+        move_res = move_cursor(int(x), int(y))
+        if "Error" in move_res:
+            return move_res
+        time.sleep(0.06)
     extra = ctypes.c_ulong(0)
     ii = INPUT_I()
     # Windows mouse data expects 120 per click, negative is down.
-    # amount is typically passed as a logical unit, so we'll multiply by 120
-    ii.mi = MOUSEINPUT(0, 0, ctypes.c_ulong(amount * 120), MOUSEEVENTF_WHEEL, 0, ctypes.pointer(extra))
+    ii.mi = MOUSEINPUT(0, 0, ctypes.c_ulong(int(amount) * 120), MOUSEEVENTF_WHEEL, 0, ctypes.pointer(extra))
     inp = INPUT(ctypes.c_ulong(INPUT_MOUSE), ii)
     
     user32.SendInput(1, ctypes.pointer(inp), ctypes.sizeof(inp))

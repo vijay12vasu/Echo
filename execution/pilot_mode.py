@@ -155,6 +155,7 @@ class PilotSafetyMonitor:
         self.double_esc_window_s = float(double_esc_window_s)
         self.poll_interval_s = float(poll_interval_s)
         self.expected_cursor: Optional[Tuple[int, int]] = None
+        self._pilot_moving = False
         self._esc_presses: List[float] = []
         self._esc_was_down = False
         self._stop_polling = threading.Event()
@@ -170,6 +171,19 @@ class PilotSafetyMonitor:
     def mark_expected_cursor(self, x: int, y: int) -> None:
         with self._lock:
             self.expected_cursor = (int(x), int(y))
+
+    def record_pilot_cursor(self, x: int, y: int) -> None:
+        """Record Pilot's intentional cursor target before/after moves so Pilot never self-aborts."""
+        self.mark_expected_cursor(x, y)
+
+    def begin_pilot_move(self) -> None:
+        with self._lock:
+            self._pilot_moving = True
+
+    def end_pilot_move(self, x: int, y: int) -> None:
+        with self._lock:
+            self.expected_cursor = (int(x), int(y))
+            self._pilot_moving = False
 
     def poll_once(
         self,
@@ -199,8 +213,9 @@ class PilotSafetyMonitor:
 
         # 2. Physical human mouse movement check (> 45 px away from Pilot's expected cursor)
         with self._lock:
+            moving = self._pilot_moving
             exp = self.expected_cursor
-        if exp is not None:
+        if not moving and exp is not None:
             cx, cy = _get_cursor_pos_win() if cursor_pos is None else (int(cursor_pos[0]), int(cursor_pos[1]))
             dist = math.hypot(cx - exp[0], cy - exp[1])
             if dist > self.mouse_threshold_px:
@@ -285,18 +300,43 @@ def _default_focus_window(title_query: str) -> bool:
     if os.name != "nt":
         return False
     try:
-        from execution.pilot_screen import _find_window_by_title_or_topmost
-        import win32gui
-        win = _find_window_by_title_or_topmost(target_title=title_query)
-        hwnd = int((win or {}).get("hwnd") or 0)
-        if not hwnd:
-            return False
-        if win32gui.IsIconic(hwnd):
-            win32gui.ShowWindow(hwnd, 9)  # SW_RESTORE
-        win32gui.SetForegroundWindow(hwnd)
-        return True
+        from execution.pilot_screen import focus_target_window
+        return bool(focus_target_window(app_query=title_query))
     except Exception:
         return False
+
+
+def _parse_simple_scroll_command(instruction: str) -> Optional[Dict[str, Any]]:
+    """Detect unambiguous single-step scroll commands so they execute directly in <1s without multi-step LLM hangs."""
+    raw = " ".join(str(instruction or "").strip().split())
+    if not raw:
+        return None
+    low = raw.lower().rstrip(".!?")
+    # Multi-clause commands go through normal planner loop
+    if re.search(r"\b(?:then|and|click|type|open|close|search)\b", low):
+        return None
+
+    m = re.fullmatch(
+        r"(?:please\s+)?scroll\s+(?:(to\s+(?:the\s+)?bottom|to\s+(?:the\s+)?top)|"
+        r"(down|up)(?:\s+(more|a\s+lot|farther|further))?)"
+        r"(?:\s+(?:more|a\s+lot))?"
+        r"(?:\s+(?:in|on)\s+(?:the\s+)?(.+?))?",
+        low,
+    )
+    if not m:
+        return None
+
+    edge = m.group(1)
+    if edge:
+        direction = "down" if "bottom" in edge else "up"
+        amount = 25
+    else:
+        direction = str(m.group(2) or "down").lower()
+        boost = bool(m.group(3) or re.search(r"\b(?:more|a\s+lot)\b", low))
+        amount = 10 if boost else 5
+
+    target_app = (m.group(4) or "").strip() or None
+    return {"direction": direction, "amount": amount, "target_app": target_app}
 
 
 def _default_key_press(keys_str: str) -> str:
@@ -316,13 +356,27 @@ class PilotController:
         self,
         *,
         max_steps: int = 8,
-        step_timeout: float = 5.0,
+        step_timeout: float = 8.0,
+        total_timeout_s: float = 25.0,
         monitor: Optional[PilotSafetyMonitor] = None,
     ):
         self.max_steps = max(1, min(int(max_steps or 8), 8))
-        self.step_timeout = max(1.0, min(float(step_timeout or 5.0), 15.0))
+        self.step_timeout = max(0.5, min(float(step_timeout or 8.0), 15.0))
+        self.total_timeout_s = max(1.0, min(float(total_timeout_s or 25.0), 60.0))
         self.monitor = monitor or PilotSafetyMonitor()
         self._preferred_target_title: Optional[str] = None
+        self._last_plan_timed_out = False
+        self.owner_thread: Optional[threading.Thread] = None
+        self.deadline_at: float = 0.0
+
+    def is_alive(self) -> bool:
+        """Return True only if owner thread is still live and before the hard deadline."""
+        if self.deadline_at > 0 and time.monotonic() >= self.deadline_at:
+            return False
+        t = self.owner_thread
+        if t is not None and not t.is_alive():
+            return False
+        return True
 
     def stop(self, reason: str = "Stopped by user.") -> None:
         self.monitor.trigger_abort(reason)
@@ -388,12 +442,58 @@ class PilotController:
             url=str(screen.get("url") or ""),
             elements_text=self._format_elements_for_planner(screen.get("elements") or []),
         )
-        # AIRouter.generate() scrubs any accidental keys/OTPs/cards before cloud calls; zero images ever leave device.
-        try:
-            raw = router.generate("fast_response", prompt)
-        except Exception:
+        # Bound router LLM call cleanly so a stalled provider never freezes Pilot past step_timeout
+        self._last_plan_timed_out = False
+        result_box: Dict[str, Any] = {}
+
+        def _call_router():
+            try:
+                result_box["raw"] = router.generate("fast_response", prompt)
+            except Exception as exc:
+                result_box["err"] = exc
+
+        wait_budget = self.step_timeout
+        if self.deadline_at > 0:
+            wait_budget = min(wait_budget, max(0.2, self.deadline_at - time.monotonic()))
+        worker = threading.Thread(target=_call_router, name="EchoPilotPlanner", daemon=True)
+        worker.start()
+        worker.join(timeout=wait_budget)
+        if worker.is_alive():
+            self._last_plan_timed_out = True
             return None
-        return _parse_planner_action(str(raw or ""))
+        if "err" in result_box:
+            return None
+        return _parse_planner_action(str(result_box.get("raw") or ""))
+
+    @staticmethod
+    def _invoke_scroll(scroll_fn, direction: str, amount: int, x: Optional[int], y: Optional[int]) -> None:
+        if x is not None and y is not None:
+            try:
+                scroll_fn(direction, amount, x=x, y=y)
+                return
+            except TypeError:
+                pass
+        scroll_fn(direction, amount)
+
+    def _move_cursor_safely(self, move_fn, ui_cursor, x: int, y: int) -> bool:
+        """Emit reticle, move cursor under move-guard, and update expected cursor without self-aborting."""
+        if callable(ui_cursor):
+            try:
+                ui_cursor(x, y)
+            except Exception:
+                pass
+        if self.monitor.abort_event.is_set():
+            return False
+        self.monitor.begin_pilot_move()
+        try:
+            if callable(move_fn):
+                try:
+                    move_fn(x, y)
+                except Exception:
+                    pass
+        finally:
+            self.monitor.end_pilot_move(x, y)
+        return not self.monitor.abort_event.is_set()
 
     def run(
         self,
@@ -407,21 +507,37 @@ class PilotController:
         key_fn=None,
         scroll_fn=None,
         focus_fn=None,
+        move_fn=None,
+        echo_rects_fn=None,
         on_status=None,
         on_cursor=None,
         on_hide=None,
         start_monitor: bool = True,
     ) -> Dict[str, Any]:
         global _ACTIVE_PILOT_CONTROLLER
-        from execution.pilot_screen import detect_sensitive_context, inspect_active_window_elements
+        from execution.pilot_screen import (
+            compute_safe_content_point,
+            detect_sensitive_context,
+            focus_target_window,
+            get_echo_window_rects,
+            inspect_active_window_elements,
+        )
         from execution.keyboard import type_text as _default_type
-        from execution.mouse import click as _default_click, scroll as _default_scroll
+        from execution.mouse import click as _default_click, move_cursor as _default_move, scroll as _default_scroll
 
         inspect = inspector_fn or inspect_active_window_elements
         do_click = click_fn or _default_click
         do_type = type_fn or _default_type
         do_keys = key_fn or _default_key_press
-        do_scroll = scroll_fn or (lambda direction, amount=3: _default_scroll(-abs(int(amount)) if str(direction).lower() == "down" else abs(int(amount))))
+        do_move = move_fn or _default_move
+        do_echo_rects = echo_rects_fn or get_echo_window_rects
+        do_scroll = scroll_fn or (
+            lambda direction, amount=5, x=None, y=None: _default_scroll(
+                -abs(int(amount)) if str(direction).lower() == "down" else abs(int(amount)),
+                x=x,
+                y=y,
+            )
+        )
         do_focus = focus_fn or _default_focus_window
 
         with _UI_CALLBACKS_LOCK:
@@ -438,12 +554,27 @@ class PilotController:
                     pass
 
         with _ACTIVE_PILOT_LOCK:
-            if _ACTIVE_PILOT_CONTROLLER is not None and _ACTIVE_PILOT_CONTROLLER is not self:
-                return {
-                    "success": False,
-                    "operation": "run_pilot_task",
-                    "summary": "Another Pilot task is already running. Say 'stop pilot' or press Esc twice to stop it.",
-                }
+            prev = _ACTIVE_PILOT_CONTROLLER
+            if prev is not None and prev is not self:
+                if prev.is_alive():
+                    return {
+                        "success": False,
+                        "operation": "run_pilot_task",
+                        "summary": "Another Pilot task is already running. Say 'stop pilot' or press Esc twice to stop it.",
+                    }
+                # Stale / expired previous controller: clear cleanly so Echo never wedges
+                try:
+                    prev.monitor.trigger_abort("Replaced by new Pilot task.")
+                    prev.monitor.stop()
+                except Exception:
+                    pass
+                if callable(ui_hide):
+                    try:
+                        ui_hide()
+                    except Exception:
+                        pass
+            self.owner_thread = threading.current_thread()
+            self.deadline_at = time.monotonic() + self.total_timeout_s
             _ACTIVE_PILOT_CONTROLLER = self
 
         history: List[str] = []
@@ -451,8 +582,79 @@ class PilotController:
             self.monitor.start()
 
         try:
+            # Fast 1-step direct path for unambiguous scroll requests ("scroll down in chrome", "scroll up")
+            simple_scroll = _parse_simple_scroll_command(instruction) if planner_fn is None else None
+            if simple_scroll is not None:
+                direction = simple_scroll["direction"]
+                amount = simple_scroll["amount"]
+                target_app = simple_scroll["target_app"]
+                if target_app:
+                    _emit_status(f"Pilot • Focusing {target_app}...")
+                    do_focus(target_app)
+
+                # Use custom inspector if injected (in tests), else fast focus/metadata lookup without full UIA walk
+                screen_meta: Dict[str, Any] = {}
+                if inspector_fn is not None:
+                    screen_meta = inspect(exclude_pids={os.getpid()}, target_title=target_app) or {}
+                else:
+                    screen_meta = focus_target_window(app_query=target_app, exclude_pids={os.getpid()}) or {}
+                    if screen_meta:
+                        screen_meta = {
+                            "success": True,
+                            "window_title": screen_meta.get("title", ""),
+                            "app": screen_meta.get("app", ""),
+                            "hwnd": screen_meta.get("hwnd", 0),
+                            "pid": screen_meta.get("pid", 0),
+                            "rect": screen_meta.get("rect"),
+                            "url": "",
+                            "elements": [],
+                        }
+
+                if self.monitor.abort_event.is_set():
+                    reason = self.monitor.abort_reason or "Stopped by user."
+                    return {"success": False, "aborted": True, "operation": "run_pilot_task", "summary": f"Pilot aborted: {reason}"}
+
+                win_title = str(screen_meta.get("window_title") or target_app or "active window")
+                url = str(screen_meta.get("url") or "")
+                elements = list(screen_meta.get("elements") or [])
+                blocked, block_reason = detect_sensitive_context(win_title, url, elements)
+                if blocked:
+                    return {"success": False, "blocked": True, "operation": "run_pilot_task", "summary": f"Pilot blocked for your security: {block_reason}"}
+
+                echo_rects = do_echo_rects() if callable(do_echo_rects) else []
+                safe_pt = compute_safe_content_point(screen_meta.get("rect"), echo_rects)
+                cx, cy = safe_pt if safe_pt else (None, None)
+                _emit_status(f"Pilot • Scrolling {direction}")
+                if cx is not None and cy is not None:
+                    if not self._move_cursor_safely(do_move, ui_cursor, cx, cy):
+                        reason = self.monitor.abort_reason or "Stopped by user."
+                        return {"success": False, "aborted": True, "operation": "run_pilot_task", "summary": f"Pilot aborted: {reason}"}
+                self._invoke_scroll(do_scroll, direction, amount, cx, cy)
+                target_label = str(screen_meta.get("app") or target_app or win_title or "window")
+                summary = f"Scrolled {direction} in {target_label}."
+                if callable(ui_finished):
+                    try:
+                        ui_finished(summary)
+                    except Exception:
+                        pass
+                return {
+                    "success": True,
+                    "operation": "run_pilot_task",
+                    "steps_executed": 1,
+                    "scroll_point": safe_pt,
+                    "history": [f"scrolled {direction} in {target_label}"],
+                    "summary": summary,
+                }
+
             _emit_status("Pilot • Inspecting screen...")
             for step in range(1, self.max_steps + 1):
+                if time.monotonic() >= self.deadline_at:
+                    return {
+                        "success": False,
+                        "timed_out": True,
+                        "operation": "run_pilot_task",
+                        "summary": "Pilot timed out cleanly and stopped.",
+                    }
                 if self.monitor.abort_event.is_set():
                     reason = self.monitor.abort_reason or "Stopped by user."
                     return {
@@ -468,6 +670,14 @@ class PilotController:
                         "success": False,
                         "operation": "run_pilot_task",
                         "summary": "I couldn't inspect any controls on the target window.",
+                    }
+
+                if time.monotonic() >= self.deadline_at:
+                    return {
+                        "success": False,
+                        "timed_out": True,
+                        "operation": "run_pilot_task",
+                        "summary": "Pilot timed out cleanly and stopped.",
                     }
 
                 win_title = str(screen.get("window_title") or "")
@@ -492,10 +702,17 @@ class PilotController:
                     planner_fn=planner_fn,
                 )
                 if not plan or not isinstance(plan, dict):
+                    did_timeout = bool(self._last_plan_timed_out or time.monotonic() >= self.deadline_at)
+                    msg = (
+                        "Pilot timed out while planning the next step."
+                        if did_timeout
+                        else "Pilot could not determine the next safe GUI step."
+                    )
                     return {
                         "success": False,
+                        "timed_out": did_timeout,
                         "operation": "run_pilot_task",
-                        "summary": "Pilot could not determine the next safe GUI step.",
+                        "summary": msg,
                     }
 
                 if self.monitor.abort_event.is_set():
@@ -571,13 +788,7 @@ class PilotController:
                             "summary": f"Target UI element #{eid} is missing or has no bounding box.",
                         }
                     cx, cy = center
-                    if callable(ui_cursor):
-                        try:
-                            ui_cursor(cx, cy)
-                        except Exception:
-                            pass
-                    self.monitor.mark_expected_cursor(cx, cy)
-                    if self.monitor.abort_event.is_set():
+                    if not self._move_cursor_safely(do_move, ui_cursor, cx, cy):
                         return {
                             "success": False,
                             "aborted": True,
@@ -589,6 +800,7 @@ class PilotController:
                     btn = str(plan.get("button") or "left").lower()
                     clicks = max(1, min(2, int(plan.get("clicks") or 1)))
                     do_click(cx, cy, button=btn, clicks=clicks)
+                    self.monitor.record_pilot_cursor(cx, cy)
                     history.append(f"clicked {label}")
                 elif action == "type_text":
                     txt = str(plan.get("text") or "")
@@ -598,13 +810,7 @@ class PilotController:
                         center = self._element_center(elem)
                         if center:
                             cx, cy = center
-                            if callable(ui_cursor):
-                                try:
-                                    ui_cursor(cx, cy)
-                                except Exception:
-                                    pass
-                            self.monitor.mark_expected_cursor(cx, cy)
-                            if self.monitor.abort_event.is_set():
+                            if not self._move_cursor_safely(do_move, ui_cursor, cx, cy):
                                 return {
                                     "success": False,
                                     "aborted": True,
@@ -612,6 +818,7 @@ class PilotController:
                                     "summary": f"Pilot aborted: {self.monitor.abort_reason or 'Stopped by user.'}",
                                 }
                             do_click(cx, cy, button="left", clicks=1)
+                            self.monitor.record_pilot_cursor(cx, cy)
                     _emit_status("Pilot • Typing text")
                     do_type(txt)
                     history.append(f"typed into #{eid or 'active'}")
@@ -624,9 +831,20 @@ class PilotController:
                     history.append(f"pressed {keys}")
                 elif action == "scroll":
                     direction = str(plan.get("direction") or "down").lower()
-                    amount = max(1, min(15, int(plan.get("amount") or 3)))
+                    amount = max(5, min(25, int(plan.get("amount") or 5)))
+                    echo_rects = do_echo_rects() if callable(do_echo_rects) else []
+                    safe_pt = compute_safe_content_point(screen.get("rect"), echo_rects)
+                    cx, cy = safe_pt if safe_pt else (None, None)
                     _emit_status(f"Pilot • Scrolling {direction}")
-                    do_scroll(direction, amount)
+                    if cx is not None and cy is not None:
+                        if not self._move_cursor_safely(do_move, ui_cursor, cx, cy):
+                            return {
+                                "success": False,
+                                "aborted": True,
+                                "operation": "run_pilot_task",
+                                "summary": f"Pilot aborted: {self.monitor.abort_reason or 'Stopped by user.'}",
+                            }
+                    self._invoke_scroll(do_scroll, direction, amount, cx, cy)
                     history.append(f"scrolled {direction}")
                 else:
                     return {
@@ -661,6 +879,12 @@ class PilotController:
                 "steps_executed": self.max_steps,
                 "history": history,
                 "summary": done_summary,
+            }
+        except Exception as exc:
+            return {
+                "success": False,
+                "operation": "run_pilot_task",
+                "summary": f"Pilot stopped safely after error: {type(exc).__name__}.",
             }
         finally:
             self.monitor.stop()

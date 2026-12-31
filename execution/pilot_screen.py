@@ -217,12 +217,118 @@ def detect_sensitive_context(
     return False, ""
 
 
+def get_echo_window_rects(exclude_pids: Optional[set] = None) -> List[Tuple[int, int, int, int]]:
+    """Return bounding rects of Echo's own visible windows so Pilot avoids scrolling/clicking over them."""
+    if os.name != "nt":
+        return []
+    try:
+        import win32gui
+        import win32process
+    except Exception:
+        return []
+
+    own_pids = {os.getpid()}
+    if exclude_pids:
+        own_pids.update(int(p) for p in exclude_pids if p)
+    rects: List[Tuple[int, int, int, int]] = []
+
+    def _cb(hwnd, _extra):
+        try:
+            if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+                return True
+            cls_name = (win32gui.GetClassName(hwnd) or "").lower()
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if (pid and int(pid) in own_pids) or cls_name.startswith("qt"):
+                r = win32gui.GetWindowRect(hwnd)
+                l, t, right, b = int(r[0]), int(r[1]), int(r[2]), int(r[3])
+                if (right - l) >= 40 and (b - t) >= 40:
+                    rects.append((l, t, right, b))
+        except Exception:
+            pass
+        return True
+
+    try:
+        win32gui.EnumWindows(_cb, None)
+    except Exception:
+        pass
+    return rects
+
+
+def compute_safe_content_point(
+    window_rect: Optional[Tuple[int, int, int, int]],
+    echo_rects: Optional[List[Tuple[int, int, int, int]]] = None,
+) -> Optional[Tuple[int, int]]:
+    """Pick a safe coordinate inside the target window's main content area (~60% X, ~50% Y), avoiding Echo windows."""
+    if not window_rect or len(window_rect) != 4:
+        return None
+    l, t, r, b = [int(v) for v in window_rect]
+    w, h = r - l, b - t
+    if w < 40 or h < 40:
+        return ((l + r) // 2, (t + b) // 2)
+
+    avoid = list(echo_rects or [])
+
+    def _overlaps_echo(px: int, py: int) -> bool:
+        for el, et, er, eb in avoid:
+            if el <= px <= er and et <= py <= eb:
+                return True
+        return False
+
+    # Prefer main content pane (~60% width skips left sidebars, ~50% height skips toolbars)
+    candidates = [(0.60, 0.50)]
+    for fx in (0.65, 0.45, 0.78, 0.30, 0.55):
+        for fy in (0.50, 0.35, 0.70, 0.25, 0.80):
+            candidates.append((fx, fy))
+
+    for fx, fy in candidates:
+        px = l + int(w * fx)
+        py = t + int(h * fy)
+        if not _overlaps_echo(px, py):
+            return (px, py)
+    return (l + int(w * 0.60), t + int(h * 0.50))
+
+
+def focus_target_window(
+    app_query: Optional[str] = None,
+    exclude_pids: Optional[set] = None,
+) -> Dict[str, Any]:
+    """Locate a matching non-Echo window (or topmost non-Echo), restore & foreground it cleanly."""
+    target = _find_window_by_title_or_topmost(target_title=app_query, exclude_pids=exclude_pids)
+    if not target:
+        return {}
+    hwnd = int(target.get("hwnd") or 0)
+    if os.name == "nt" and hwnd:
+        try:
+            import win32gui
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, 9)  # SW_RESTORE
+            try:
+                win32gui.BringWindowToTop(hwnd)
+            except Exception:
+                pass
+            try:
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            time.sleep(0.05)
+            # Refresh rect after restore/foreground
+            fresh_rect = _window_rect(hwnd)
+            if fresh_rect:
+                target["rect"] = fresh_rect
+        except Exception:
+            pass
+    return target
+
+
 def inspect_active_window_elements(
     exclude_pids: Optional[set] = None,
     max_elements: int = 80,
     target_title: Optional[str] = None,
+    timeout_s: float = 2.5,
 ) -> Dict[str, Any]:
-    """Return UIA accessibility elements (+ bounded WinRT OCR fallback if sparse) from the topmost non-Echo window."""
+    """Return UIA accessibility elements (+ bounded WinRT OCR fallback) with hard COM worker timeout."""
+    import threading
+
     target = _find_window_by_title_or_topmost(target_title=target_title, exclude_pids=exclude_pids)
     if not target:
         return {
@@ -231,6 +337,7 @@ def inspect_active_window_elements(
             "app": "",
             "hwnd": 0,
             "pid": 0,
+            "rect": None,
             "url": "",
             "elements": [],
             "used_ocr": False,
@@ -244,68 +351,77 @@ def inspect_active_window_elements(
     detected_url = ""
     started = time.monotonic()
 
-    with _uia_com_scope() as auto:
-        if auto is not None and hwnd:
+    def _run_uia_walk():
+        nonlocal detected_url
+        with _uia_com_scope() as auto:
+            if auto is None or not hwnd:
+                return
             try:
                 root_ctrl = auto.ControlFromHandle(hwnd)
-                if root_ctrl is not None:
-                    queue = deque([(root_ctrl, 0)])
-                    visited = 0
-                    while queue and len(elements) < max_elements and visited < 500:
-                        if time.monotonic() - started > 1.5:
-                            break
-                        ctrl, depth = queue.popleft()
-                        visited += 1
-                        try:
-                            ctype = str(getattr(ctrl, "ControlTypeName", "") or "").replace("Control", "")
-                            name = str(getattr(ctrl, "Name", "") or "").strip()
-                            is_enabled = bool(getattr(ctrl, "IsEnabled", True))
-                            is_pwd = bool(getattr(ctrl, "IsPassword", False))
-                            rect = getattr(ctrl, "BoundingRectangle", None)
-                            bbox = None
-                            if rect is not None:
-                                l = int(getattr(rect, "left", 0))
-                                t = int(getattr(rect, "top", 0))
-                                r = int(getattr(rect, "right", 0))
-                                b = int(getattr(rect, "bottom", 0))
-                                if (r - l) > 1 and (b - t) > 1:
-                                    bbox = [l, t, r, b]
+                if root_ctrl is None:
+                    return
+                queue = deque([(root_ctrl, 0)])
+                visited = 0
+                while queue and len(elements) < max_elements and visited < 500:
+                    if time.monotonic() - started > min(1.5, float(timeout_s)):
+                        break
+                    ctrl, depth = queue.popleft()
+                    visited += 1
+                    try:
+                        ctype = str(getattr(ctrl, "ControlTypeName", "") or "").replace("Control", "")
+                        name = str(getattr(ctrl, "Name", "") or "").strip()
+                        is_enabled = bool(getattr(ctrl, "IsEnabled", True))
+                        is_pwd = bool(getattr(ctrl, "IsPassword", False))
+                        rect = getattr(ctrl, "BoundingRectangle", None)
+                        bbox = None
+                        if rect is not None:
+                            l = int(getattr(rect, "left", 0))
+                            t = int(getattr(rect, "top", 0))
+                            r = int(getattr(rect, "right", 0))
+                            b = int(getattr(rect, "bottom", 0))
+                            if (r - l) > 1 and (b - t) > 1:
+                                bbox = [l, t, r, b]
 
-                            if not detected_url and ctype == "Edit" and _BROWSER_ADDRESS_NAMES.search(name):
-                                try:
-                                    vp = ctrl.GetValuePattern()
-                                    if vp and vp.Value:
-                                        detected_url = str(vp.Value).strip()[:300]
-                                except Exception:
-                                    pass
+                        if not detected_url and ctype == "Edit" and _BROWSER_ADDRESS_NAMES.search(name):
+                            try:
+                                vp = ctrl.GetValuePattern()
+                                if vp and vp.Value:
+                                    detected_url = str(vp.Value).strip()[:300]
+                            except Exception:
+                                pass
 
-                            if (
-                                bbox is not None
-                                and depth > 0
-                                and (name or is_pwd or ctype in {"Edit", "Document", "ComboBox"})
-                                and (ctype in _INTERACTIVE_UIA_TYPES or is_pwd)
-                            ):
-                                elements.append({
-                                    "id": len(elements) + 1,
-                                    "name": (name or ctype)[:140],
-                                    "control_type": ctype or "Control",
-                                    "bbox": bbox,
-                                    "enabled": is_enabled,
-                                    "is_password": is_pwd or bool(_PASSWORD_NAME_RE.search(name)),
-                                    "source": "uia",
-                                })
+                        if (
+                            bbox is not None
+                            and depth > 0
+                            and (name or is_pwd or ctype in {"Edit", "Document", "ComboBox"})
+                            and (ctype in _INTERACTIVE_UIA_TYPES or is_pwd)
+                        ):
+                            elements.append({
+                                "id": len(elements) + 1,
+                                "name": (name or ctype)[:140],
+                                "control_type": ctype or "Control",
+                                "bbox": bbox,
+                                "enabled": is_enabled,
+                                "is_password": is_pwd or bool(_PASSWORD_NAME_RE.search(name)),
+                                "source": "uia",
+                            })
 
-                            if depth < 10:
-                                child = ctrl.GetFirstChildControl()
-                                child_count = 0
-                                while child is not None and child_count < 45:
-                                    queue.append((child, depth + 1))
-                                    child = child.GetNextSiblingControl()
-                                    child_count += 1
-                        except Exception:
-                            continue
+                        if depth < 10:
+                            child = ctrl.GetFirstChildControl()
+                            child_count = 0
+                            while child is not None and child_count < 45:
+                                queue.append((child, depth + 1))
+                                child = child.GetNextSiblingControl()
+                                child_count += 1
+                    except Exception:
+                        continue
             except Exception:
                 pass
+
+    # Run UIA in a short bounded thread so a wedged COM tree never hangs Pilot
+    worker = threading.Thread(target=_run_uia_walk, name="EchoPilotUIA", daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.5, float(timeout_s)))
 
     used_ocr = False
     if len(elements) < 4 and hwnd:
@@ -325,6 +441,7 @@ def inspect_active_window_elements(
         "app": app_name,
         "hwnd": hwnd,
         "pid": int(target.get("pid") or 0),
+        "rect": win_rect,
         "url": detected_url,
         "elements": elements[:max_elements],
         "used_ocr": used_ocr,
