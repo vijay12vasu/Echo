@@ -273,13 +273,32 @@ class AttachmentTray(QWidget):
         return bool(self._attachments)
 
 
+class _HistoryLineEdit(QLineEdit):
+    """QLineEdit supporting Up-arrow empty-input recall and Down-arrow reset."""
+
+    def __init__(self, on_up, on_down, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._on_up = on_up
+        self._on_down = on_down
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Up and callable(self._on_up) and self._on_up():
+            event.accept()
+            return
+        if event.key() == Qt.Key_Down and callable(self._on_down) and self._on_down():
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class ChatComposer(QFrame):
     """
     Modern floating chat input composer for Echo.
     Encapsulates:
+    - Compact WhatsApp-style Reply quote strip (hidden unless replying to a bubble)
     - Plus (+) button with expandable interactions menu
     - Attachment tray with chips
-    - Input text line
+    - Input text line with Up-arrow quick recall
     - Dynamic send button
     """
 
@@ -289,6 +308,11 @@ class ChatComposer(QFrame):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self._history: List[str] = []
+        self._history_idx: int = -1
+        self._quote_sender: str = ""
+        self._quote_text: str = ""
+        self._pending_submitted_quote: Optional[tuple] = None
         self._init_ui()
 
     def _init_ui(self):
@@ -298,6 +322,45 @@ class ChatComposer(QFrame):
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(8, 6, 8, 6)
         main_layout.setSpacing(4)
+
+        # 0. Compact Quote-Reply Preview Strip (hidden at rest)
+        self.quote_bar = QFrame(self)
+        self.quote_bar.setObjectName("quotePreviewBar")
+        self.quote_bar.setStyleSheet("""
+            QFrame#quotePreviewBar {
+                background-color: rgba(123, 92, 255, 0.14);
+                border-left: 2px solid #7b5cff;
+                border-radius: 8px;
+            }
+        """)
+        q_layout = QHBoxLayout(self.quote_bar)
+        q_layout.setContentsMargins(8, 3, 6, 3)
+        q_layout.setSpacing(6)
+        self.quote_label = QLabel("")
+        self.quote_label.setStyleSheet("color: #d4d4d8; font-size: 11px; background: transparent;")
+        self.quote_label.setWordWrap(False)
+        q_layout.addWidget(self.quote_label, 1)
+        self.quote_close_btn = QPushButton("✕")
+        self.quote_close_btn.setFixedSize(18, 18)
+        self.quote_close_btn.setCursor(Qt.PointingHandCursor)
+        self.quote_close_btn.setToolTip("Clear reply quote")
+        self.quote_close_btn.setStyleSheet("""
+            QPushButton {
+                background: transparent;
+                color: #a1a1aa;
+                border: none;
+                border-radius: 9px;
+                font-size: 10px;
+            }
+            QPushButton:hover {
+                background-color: rgba(255, 255, 255, 0.12);
+                color: #ffffff;
+            }
+        """)
+        self.quote_close_btn.clicked.connect(self.clear_reply_quote)
+        q_layout.addWidget(self.quote_close_btn)
+        self.quote_bar.hide()
+        main_layout.addWidget(self.quote_bar)
 
         # 1. Attachment Tray (top row, hidden when empty)
         self.tray = AttachmentTray(self)
@@ -336,8 +399,8 @@ class ChatComposer(QFrame):
         self.plus_btn.clicked.connect(self._open_plus_menu)
         input_row.addWidget(self.plus_btn)
 
-        # Text Input Field
-        self.input_field = QLineEdit()
+        # Text Input Field with Up/Down quick recall
+        self.input_field = _HistoryLineEdit(self._recall_previous, self._recall_next, self)
         self.input_field.setPlaceholderText("Talk to Echo...")
         self.input_field.setStyleSheet("""
             QLineEdit {
@@ -350,6 +413,7 @@ class ChatComposer(QFrame):
                 selection-background-color: #7b5cff;
             }
         """)
+        self.input_field.textEdited.connect(self._on_manual_text_edited)
         self.input_field.textChanged.connect(self._on_text_changed)
         self.input_field.returnPressed.connect(self.submit)
         input_row.addWidget(self.input_field)
@@ -536,6 +600,67 @@ class ChatComposer(QFrame):
         self.input_field.setPlaceholderText(f"Notice: {message}")
         QTimer.singleShot(4000, lambda: self.input_field.setPlaceholderText(original_placeholder))
 
+    def _recall_previous(self) -> bool:
+        """Load previous sent message when input is empty or already stepping through history."""
+        if not self._history:
+            return False
+        if self._history_idx == -1 and self.input_field.text().strip():
+            # Never overwrite an active non-empty draft the user is typing
+            return False
+        if self._history_idx == -1:
+            self._history_idx = len(self._history) - 1
+        elif self._history_idx > 0:
+            self._history_idx -= 1
+        self.input_field.setText(self._history[self._history_idx])
+        self.input_field.end(False)
+        return True
+
+    def _recall_next(self) -> bool:
+        """Step forward through history or clear back to empty when pressing Down."""
+        if self._history_idx < 0:
+            return False
+        if self._history_idx < len(self._history) - 1:
+            self._history_idx += 1
+            self.input_field.setText(self._history[self._history_idx])
+            self.input_field.end(False)
+        else:
+            self._history_idx = -1
+            self.input_field.clear()
+        return True
+
+    def _on_manual_text_edited(self, _text: str):
+        self._history_idx = -1
+
+    def set_reply_quote(self, sender: str, text: str) -> None:
+        """Attach a compact WhatsApp-style quote preview above the composer."""
+        clean_sender = str(sender or "Echo").strip()
+        clean_text = " ".join(str(text or "").strip().split())
+        if not clean_text:
+            return
+        self._quote_sender = clean_sender
+        self._quote_text = clean_text
+        preview = clean_text if len(clean_text) <= 58 else clean_text[:55].rstrip() + "..."
+        self.quote_label.setText(f"Replying to {clean_sender}: {preview}")
+        self.quote_bar.show()
+        self.composer_resized.emit()
+
+    def clear_reply_quote(self) -> None:
+        self._quote_sender = ""
+        self._quote_text = ""
+        self.quote_label.clear()
+        self.quote_bar.hide()
+        self.composer_resized.emit()
+
+    def active_quote(self) -> Optional[tuple]:
+        if self._quote_text:
+            return (self._quote_sender or "Echo", self._quote_text)
+        return None
+
+    def consume_submitted_quote(self) -> Optional[tuple]:
+        q = self._pending_submitted_quote
+        self._pending_submitted_quote = None
+        return q
+
     def submit(self):
         text = self.input_field.text().strip()
         attachments = self.tray.attachments
@@ -543,10 +668,18 @@ class ChatComposer(QFrame):
         if not text and not attachments:
             return
 
+        if text and (not self._history or self._history[-1] != text):
+            self._history.append(text)
+            if len(self._history) > 25:
+                self._history = self._history[-25:]
+        self._history_idx = -1
+        self._pending_submitted_quote = self.active_quote()
+
         # Emit the message
         self.message_submitted.emit(text, attachments)
 
-        # Clear input field and attachments
+        # Clear input field, quote strip, and attachments
+        self.clear_reply_quote()
         self.input_field.clear()
         self.tray.clear()
         self._set_send_button_state(False)

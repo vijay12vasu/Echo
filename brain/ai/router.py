@@ -14,7 +14,7 @@ import threading
 import json
 import ntpath
 from datetime import datetime
-from typing import Optional, Callable
+from typing import Optional, Callable, Dict, Tuple
 
 from brain.ai.ollama import OllamaModel
 from brain.ai.gemini import GeminiModel
@@ -710,10 +710,11 @@ def parse_chrome_intent(prompt: str) -> Optional[dict]:
         args.update(_browser_filter_args(b))
         return {"action": "chrome_close_tab", "args": args}
 
-    # 5. Open URL/site in browser tab
+    # 5. Open URL/site in browser tab (normalize casual 'yt' -> 'youtube')
+    target_cleaned = re.sub(r"\byt\b", "youtube", cleaned_norm, flags=re.I)
     m_open = (
-        re.fullmatch(rf"(?:open|visit|launch|load|go\s+to)\s+(?:a\s+new\s+{_BROWSER_NAMES_PAT}\s+tab\s+(?:for|to|at|with)?\s*)?(.+?)\s+in\s+(?:a\s+new\s+)?({_BROWSER_NAMES_PAT})(?:\s+tab)?", cleaned_norm, re.I)
-        or re.fullmatch(rf"open\s+(?:a\s+)?(?:new\s+)?({_BROWSER_NAMES_PAT})\s+tab\s+(?:for|to|at|with\s+)?(.+)", cleaned_norm, re.I)
+        re.fullmatch(rf"(?:open|visit|launch|load|go\s+to)\s+(?:a\s+new\s+{_BROWSER_NAMES_PAT}\s+tab\s+(?:for|to|at|with)?\s*)?(.+?)\s+in\s+(?:a\s+new\s+)?({_BROWSER_NAMES_PAT})(?:\s+tab)?", target_cleaned, re.I)
+        or re.fullmatch(rf"open\s+(?:a\s+)?(?:new\s+)?({_BROWSER_NAMES_PAT})\s+tab\s+(?:for|to|at|with\s+)?(.+)", target_cleaned, re.I)
     )
     if m_open:
         g1, g2 = m_open.group(1).strip(), m_open.group(2).strip()
@@ -795,7 +796,7 @@ def parse_file_category_query(prompt: str) -> Optional[dict]:
     if _is_existing_result_filter_followup(raw):
         return None
     low = raw.lower()
-    low_clean = re.sub(r"[^\w\s]", "", low).strip()
+    low_clean = re.sub(r"\blappy?\b", "laptop", re.sub(r"[^\w\s]", "", low)).strip()
     if _is_conceptual_explanation_query(low_clean):
         return None
     if re.search(r"\b(?:delete|remove|erase|rename|move|copy|create|make)\b", low_clean):
@@ -2321,8 +2322,60 @@ class AIRouter:
         return None
 
     def _try_hardware_control_route(self, prompt: str, p: str, p_clean: str):
-        """Route explicit brightness, volume/mute, Bluetooth, and Wi-Fi control commands to tools."""
+        """Route explicit or natural casual brightness, volume/mute, Bluetooth, and Wi-Fi control commands."""
         norm = " ".join(p_clean.split())
+        norm_casual = re.sub(r"^(?:alr|alright|oki|ok|okay|yo|hey|bro)\s+", "", norm).strip()
+
+        # Casual human-sense brightness phrases ("too bright bro", "my eyes hurt", "dim it a bit", "too dark")
+        casual_dim = bool(
+            re.fullmatch(
+                r"(?:way\s+)?(?:too\s+bright(?:\s+bro)?|screen(?:'s|\s+is)?\s+(?:way\s+)?(?:too\s+bright|blinding)|"
+                r"my\s+eyes\s+hurt(?:\s+too\s+bright)?|dim\s+it(?:\s+a\s+bit)?|lower\s+(?:the\s+)?brightness(?:\s+a\s+bit)?)",
+                norm_casual,
+            )
+        )
+        casual_brighten = bool(
+            re.fullmatch(
+                r"(?:way\s+)?(?:too\s+dark(?:\s+bro)?|screen(?:'s|\s+is)?\s+(?:way\s+)?too\s+dark|"
+                r"brighten\s+it(?:\s+up)?(?:\s+a\s+bit)?|make\s+it\s+brighter)",
+                norm_casual,
+            )
+        )
+        if casual_dim or casual_brighten:
+            delta = -15 if casual_dim else 15
+            cur_raw = self.tool_executor.execute("get_brightness_status", {})
+            try:
+                cur = int(json.loads(cur_raw).get("brightness_percent", 50))
+            except Exception:
+                cur = 50
+            target = max(0, min(100, cur + delta))
+            return self._run_windows_tool("set_brightness", {"level": target}), ["set_brightness"]
+
+        # Casual human-sense mute / volume phrases ("make it quiet", "shh", "shut the sound", "too loud")
+        if re.fullmatch(r"(?:make\s+it\s+quiet|shh+|shut\s+(?:the\s+)?(?:sound|volume|audio)(?:\s+up)?|mute\s+it|quiet\s+it)", norm_casual):
+            return self._run_windows_tool("set_mute", {"muted": True}), ["set_mute"]
+        casual_vol_down = bool(
+            re.fullmatch(
+                r"(?:way\s+)?(?:too\s+loud(?:\s+bro)?|lower\s+(?:the\s+)?(?:sound|volume|audio)(?:\s+a\s+bit)?|"
+                r"turn\s+it\s+down(?:\s+a\s+bit)?|make\s+it\s+(?:quieter|softer))",
+                norm_casual,
+            )
+        )
+        casual_vol_up = bool(
+            re.fullmatch(
+                r"(?:make\s+it\s+)?louder|turn\s+it\s+up(?:\s+a\s+bit)?|turn\s+up\s+(?:the\s+)?(?:sound|volume|audio)",
+                norm_casual,
+            )
+        )
+        if casual_vol_down or casual_vol_up:
+            delta = -15 if casual_vol_down else 15
+            cur_raw = self.tool_executor.execute("get_audio_status", {})
+            try:
+                cur = int(json.loads(cur_raw).get("volume_percent", 50))
+            except Exception:
+                cur = 50
+            target = max(0, min(100, cur + delta))
+            return self._run_windows_tool("set_volume", {"level": target}), ["set_volume"]
 
         # Brightness controls
         brightness_mention = bool(re.search(r"\b(?:brightness|brighness|briteness)\b", norm)) or bool(
@@ -2431,7 +2484,7 @@ class AIRouter:
 
     def _try_power_control_route(self, prompt: str, p: str, p_clean: str):
         """Route Windows PC power/session controls (distinct from Echo self-restart!)."""
-        norm = " ".join(p_clean.split())
+        norm = re.sub(r"\blappy?\b", "laptop", " ".join(p_clean.split()))
         if _is_self_restart_command(norm):
             return None
 
@@ -2753,6 +2806,103 @@ class AIRouter:
             ["scan_user_files_by_category"],
         )
 
+    @staticmethod
+    def _parse_reply_wingman_request(prompt: str) -> Optional[Dict[str, str]]:
+        """Detect requests asking Echo to draft a natural reply to clipboard/screen text."""
+        raw = " ".join(str(prompt or "").strip().split())
+        if not raw or "=== ATTACHMENTS ===" in raw:
+            return None
+        low = raw.lower().rstrip(".!?")
+        low = re.sub(r"^(?:(?:hey|hi|hello)\s+)?(?:echo\s+)?(?:please\s+|can\s+you\s+|could\s+you\s+)*", "", low).strip()
+        if re.match(
+            r"^(?:give\s+me\s+(?:a\s+)?(?:good\s+|chill\s+|short\s+)?reply(?:\s+(?:for|to)\s+this)?|"
+            r"how\s+should\s+i\s+reply(?:\s+to\s+this)?|"
+            r"what\s+should\s+i\s+reply(?:\s+(?:to\s+this|back))?|"
+            r"(?:draft|write|suggest|make)\s+(?:a\s+|me\s+a\s+)?(?:chill\s+|short\s+|good\s+)?reply(?:\s+(?:for|to)\s+this)?|"
+            r"help\s+me\s+reply(?:\s+to\s+this)?|"
+            r"reply\s+to\s+this(?:\s+for\s+me)?)$",
+            low,
+        ):
+            return {"raw": raw}
+        return None
+
+    def _gather_local_wingman_context(self) -> Tuple[str, str]:
+        """Gather local clipboard + non-Echo topmost OCR text strictly without uploading screenshots."""
+        clip_text = ""
+        try:
+            raw_clip = self.tool_executor.execute("read_clipboard_text", {})
+            parsed = json.loads(raw_clip) if isinstance(raw_clip, str) and raw_clip.strip().startswith("{") else None
+            if isinstance(parsed, dict) and parsed.get("success"):
+                candidate = str(parsed.get("text") or parsed.get("content") or parsed.get("summary") or "").strip()
+                candidate = re.sub(r"^Clipboard content[^:\n]*:\s*", "", candidate, flags=re.IGNORECASE).strip()
+                if candidate and "clipboard is empty" not in candidate.lower():
+                    clip_text = candidate[:900]
+            elif isinstance(raw_clip, str) and raw_clip.strip() and "clipboard_failed" not in raw_clip:
+                cand = re.sub(r"^Clipboard content[^:\n]*:\s*", "", raw_clip.strip(), flags=re.IGNORECASE).strip()
+                if cand and "clipboard is empty" not in cand.lower():
+                    clip_text = cand[:900]
+        except Exception:
+            clip_text = ""
+
+        ocr_text = ""
+        try:
+            from execution.screen_vision import _get_topmost_non_echo_window, capture_screen_local, extract_ocr_text_local
+            win = _get_topmost_non_echo_window() or {}
+            bbox = win.get("rect") if isinstance(win, dict) else None
+            try:
+                shot = capture_screen_local(hide_echo_window=True, bbox=bbox)
+            except TypeError:
+                shot = capture_screen_local(hide_echo_window=True)
+            if shot:
+                ocr_text = str(extract_ocr_text_local(shot, max_chars=900) or "").strip()
+        except Exception:
+            ocr_text = ""
+
+        return clip_text, ocr_text
+
+    def _try_reply_wingman_route(self, prompt: str, p: str, p_clean: str):
+        """Draft 2-3 natural, copy-ready reply options from local clipboard or screen OCR text."""
+        req = self._parse_reply_wingman_request(prompt)
+        if req is None:
+            return None
+
+        clip_text, ocr_text = self._gather_local_wingman_context()
+        if not clip_text and not ocr_text:
+            return (
+                "Nothing in your clipboard or active window to reply to — copy the message or bring it on screen and ask again.",
+                ["read_clipboard_text"],
+            )
+
+        from brain.ai.privacy_scrubber import scrub_text_for_cloud
+        safe_clip = scrub_text_for_cloud(clip_text) if clip_text else ""
+        safe_ocr = scrub_text_for_cloud(ocr_text) if ocr_text else ""
+
+        style_block = ""
+        try:
+            style_mem = getattr(self.memory, "style", None) if getattr(self, "memory", None) else None
+            if style_mem and callable(getattr(style_mem, "format_prompt_block", None)):
+                style_block = str(style_mem.format_prompt_block() or "").strip()
+        except Exception:
+            style_block = ""
+
+        ctx_parts = []
+        if safe_clip:
+            ctx_parts.append(f"Clipboard text:\n{safe_clip}")
+        if safe_ocr:
+            ctx_parts.append(f"Active screen OCR text:\n{safe_ocr}")
+
+        wingman_prompt = (
+            "You are Echo acting as the user's text-reply wingman.\n"
+            + (f"{style_block}\n\n" if style_block else "")
+            + "Draft 2 to 3 short, natural, ready-to-copy reply options matching the user's real texting voice "
+              "(casual, direct, or dry-witty — NEVER stiff corporate or customer-service prose).\n"
+              "Number them 1., 2., 3. with zero extra filler.\n\n"
+            + "\n\n".join(ctx_parts)
+            + f"\n\nUser request: {req['raw']}"
+        )
+        reply = self.generate("fast_response", wingman_prompt)
+        return reply, ["read_clipboard_text", "reply_wingman"]
+
     def _try_pilot_route(self, prompt: str, p: str, p_clean: str):
         """Route natural or explicit Safe Pilot GUI commands cleanly without hijacking boxes, tabs, or chat."""
         raw = " ".join(str(prompt or "").strip().split())
@@ -2909,9 +3059,9 @@ class AIRouter:
         ):
             return self._run_windows_tool("read_clipboard_text", {}), ["read_clipboard_text"]
 
-        # Safe local close_application ("close notepad", "close spotify"; never boxes/tabs/protected OS/Echo)
+        # Safe local close_application ("close notepad", "kill notepad", "shut down spotify"; never boxes/tabs/PC/protected OS)
         m_close_app = re.fullmatch(
-            r"(?:please\s+)?(?:close|quit|exit)\s+(?:the\s+)?(.+?)(?:\s+app(?:lication)?)?[.!?]*",
+            r"(?:please\s+)?(?:close|quit|exit|kill|shut\s+down)\s+(?:the\s+)?(.+?)(?:\s+app(?:lication)?)?[.!?]*",
             prompt.strip(),
             re.IGNORECASE,
         )
@@ -2921,9 +3071,13 @@ class AIRouter:
             if (
                 app_target
                 and app_low not in {"it", "that", "this", "window", "chrome tab", "memory viewer", "memory"}
-                and not re.search(r"\b(?:box|boxes|boox|chatbox|echochat|echochats|tab|tabs|window|windows)\b", app_low)
+                and not re.search(r"\b(?:laptop|lappy|pc|computer|system|windows|box|boxes|boox|chatbox|echochat|echochats|tab|tabs|window|windows)\b", app_low)
             ):
                 return self.tool_executor.execute("close_application", {"app_name": app_target}), ["close_application"]
+
+        wingman_result = self._try_reply_wingman_route(prompt, p, p_clean)
+        if wingman_result is not None:
+            return wingman_result
 
         # 100% local on-demand screen inspection ("what's on my screen?", "read my screen")
         if not _is_conceptual_explanation_query(p_clean) and re.search(

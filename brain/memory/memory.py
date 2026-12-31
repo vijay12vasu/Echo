@@ -4,6 +4,7 @@ from brain.memory.event_memory import EventMemory
 from brain.memory.project_memory import ProjectMemory
 from brain.memory.knowledge_base import KnowledgeBase
 from brain.memory.task_memory import TaskMemory
+from brain.memory.style_profile import StyleProfile
 
 
 class Memory:
@@ -15,6 +16,7 @@ class Memory:
         self.profile = ProfileMemory()
         self.events = EventMemory()
         self.projects = ProjectMemory()
+        self.style = StyleProfile()
         
         from brain.memory.failure_memory import FailureMemory
         self.failures = FailureMemory()
