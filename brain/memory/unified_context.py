@@ -513,13 +513,25 @@ class UnifiedMemoryContextBuilder:
         if guidance:
             if "NOT separate AIs" not in guidance:
                 guidance = f"{guidance}\n- {PersonalityEngine.MAIN_AI_IDENTITY_RULE}"
+            if "BANNED CLICHES" not in guidance:
+                guidance = f"{guidance}\n- {PersonalityEngine.BANNED_BOT_CLICHES_RULE}"
             head_parts.append(f"=== ECHO PERSONALITY ===\n{guidance}")
         else:
             head_parts.append(
                 "=== ECHO PERSONALITY ===\n"
-                f"- {PersonalityEngine.MAIN_AI_IDENTITY_RULE}\n"
-                f"- {PersonalityEngine.NATURAL_RECALL_RULE}"
+                f"{PersonalityEngine.core_voice_guidance()}"
             )
+
+        if not is_standalone_greeting:
+            style_mem = getattr(self.memory, "style", None) if self.memory else None
+            format_style = getattr(style_mem, "format_prompt_block", None)
+            if callable(format_style):
+                try:
+                    style_block = str(format_style() or "").strip()
+                    if style_block:
+                        head_parts.append(style_block)
+                except Exception:
+                    pass
 
         if personal_query:
             if not profile_sections["about_user"] and not profile_sections["preferences"] and not retrieved_history:

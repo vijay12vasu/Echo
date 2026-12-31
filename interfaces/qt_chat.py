@@ -29,7 +29,7 @@ def get_windows_boot_timestamp() -> int:
 from config.constants import DATABASE_DIR, UI_STATE_FILE
 from config.settings import CHAT_IDLE_CLEAR_MINUTES
 
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QLineEdit, QPushButton, QScrollArea, QFrame)
 from PySide6.QtCore import Qt, QPropertyAnimation, QRect, QEasingCurve, Signal, Slot, QTimer, QPoint
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QFont, QShortcut, QKeySequence
@@ -70,6 +70,9 @@ def format_bubble_text(text: str):
     return f"<div style='word-wrap: break-word; overflow-wrap: anywhere;'>{escaped}</div>", Qt.RichText
 
 class MessageBubble(QFrame):
+    copy_requested = Signal(str)
+    reply_requested = Signal(str, str)
+
     def __init__(self, text, is_user=False, is_system=False, is_proactive=False):
         super().__init__()
         self._text = str(text)
@@ -80,9 +83,14 @@ class MessageBubble(QFrame):
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(12, 8, 12, 8)
         
-        # Sender label
+        # Sender header + subtle hover actions (Copy + Reply)
         sender_text = "SYSTEM EVENT" if is_proactive else ("System" if is_system else ("You" if is_user else "Echo"))
+        self._sender_text = sender_text
         sender_color = '#ef4444' if is_system else ('#a78bfa' if is_user else '#7b5cff')
+
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(6)
 
         sender = QLabel(sender_text)
         sender.setStyleSheet(f"""
@@ -91,7 +99,45 @@ class MessageBubble(QFrame):
             font-weight: bold;
             background: transparent;
         """)
-        self._layout.addWidget(sender)
+        header_row.addWidget(sender)
+        header_row.addStretch()
+
+        self.actions_widget = QWidget(self)
+        self.actions_widget.setStyleSheet("background: transparent;")
+        actions_layout = QHBoxLayout(self.actions_widget)
+        actions_layout.setContentsMargins(0, 0, 0, 0)
+        actions_layout.setSpacing(4)
+
+        action_btn_css = """
+            QPushButton {
+                background-color: rgba(255, 255, 255, 0.08);
+                color: #a1a1aa;
+                border: none;
+                border-radius: 6px;
+                padding: 1px 6px;
+                font-size: 10px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background-color: rgba(255, 255, 255, 0.16);
+                color: #f4f4f5;
+            }
+        """
+        self.copy_btn = QPushButton("Copy", self.actions_widget)
+        self.copy_btn.setCursor(Qt.PointingHandCursor)
+        self.copy_btn.setStyleSheet(action_btn_css)
+        self.copy_btn.clicked.connect(self.copy_bubble_text)
+        actions_layout.addWidget(self.copy_btn)
+
+        self.reply_btn = QPushButton("Reply", self.actions_widget)
+        self.reply_btn.setCursor(Qt.PointingHandCursor)
+        self.reply_btn.setStyleSheet(action_btn_css)
+        self.reply_btn.clicked.connect(self._on_reply_clicked)
+        actions_layout.addWidget(self.reply_btn)
+        self.actions_widget.hide()
+        header_row.addWidget(self.actions_widget)
+
+        self._layout.addLayout(header_row)
         
         # Message text — use QLabel with word wrap.
         # QLabel respects stylesheet `color` property directly,
@@ -132,6 +178,26 @@ class MessageBubble(QFrame):
         formatted, fmt = format_bubble_text(self._text)
         self.text_label.setTextFormat(fmt)
         self.text_label.setText(formatted)
+
+    def copy_bubble_text(self):
+        app = QApplication.instance()
+        if app is not None and app.clipboard() is not None:
+            app.clipboard().setText(self._text)
+        self.copy_requested.emit(self._text)
+        self.copy_btn.setText("Copied")
+        QTimer.singleShot(1100, lambda: self.copy_btn.setText("Copy") if not self.isHidden() else None)
+
+    def _on_reply_clicked(self):
+        self.reply_requested.emit(self._sender_text, self._text)
+
+    def enterEvent(self, event):
+        if not self._is_system and not self._is_proactive:
+            self.actions_widget.show()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.actions_widget.hide()
+        super().leaveEvent(event)
 
 class ChatWindow(QWidget):
     message_sent = Signal(str)
@@ -451,16 +517,26 @@ class ChatWindow(QWidget):
         from interfaces.qt_composer import extract_attachment_context
 
         self._typing_timer.stop()
+        # Cleanly supersede any stale in-flight streaming generation so rapid typing never interleaves bubbles
+        self._cancel_stale_streams()
         self._conversation_gen += 1  # Invalidate any in-flight responses
         self._request_started_at[self._conversation_gen] = time.perf_counter()
         self._restart_notice = None
         self._pinned_to_bottom = True
 
+        quote = self.composer.consume_submitted_quote() if hasattr(self.composer, "consume_submitted_quote") else None
         context = extract_attachment_context(attachments)
-        if context:
-            full_message = f"{text}\n\n{context}".strip() if text else context
+        if quote and text:
+            q_sender, q_text = quote
+            q_snippet = q_text if len(q_text) <= 240 else q_text[:237].rstrip() + "..."
+            quoted_text = f'[Replying to {q_sender}: "{q_snippet}"]\n{text}'
         else:
-            full_message = text
+            quoted_text = text
+
+        if context:
+            full_message = f"{quoted_text}\n\n{context}".strip() if quoted_text else context
+        else:
+            full_message = quoted_text
 
         if attachments:
             att_names = ", ".join(a.name for a in attachments)
@@ -472,6 +548,26 @@ class ChatWindow(QWidget):
         self.record_interaction()
         self._emit_user_submission(full_message)
         self.user_typing.emit(False)
+
+    def _cancel_stale_streams(self):
+        """Drop any abandoned in-flight streaming widgets immediately on user interrupt."""
+        self._stream_reflow_timer.stop()
+        for old_gen, stale_bubble in list(self._streaming_bubbles.items()):
+            self._streaming_texts.pop(old_gen, None)
+            self._streaming_first_chunk_at.pop(old_gen, None)
+            if isinstance(stale_bubble, MessageBubble):
+                self.messages_layout.removeWidget(stale_bubble)
+                stale_bubble.hide()
+                stale_bubble.setParent(None)
+                stale_bubble.deleteLater()
+        self._streaming_bubbles.clear()
+        self._stream_max_height = 0
+        self._locked_x = None
+
+    def _on_bubble_reply_requested(self, sender_label: str, text: str):
+        if hasattr(self.composer, "set_reply_quote"):
+            self.composer.set_reply_quote(sender_label, text)
+        self.input_field.setFocus()
 
     def _emit_user_submission(self, full_message: str):
         self.message_sent.emit(full_message)
@@ -504,6 +600,7 @@ class ChatWindow(QWidget):
                 return
 
         bubble = MessageBubble(text, is_user, is_system, is_proactive)
+        bubble.reply_requested.connect(self._on_bubble_reply_requested)
         self.messages_layout.addWidget(bubble)
         # Force layout to calculate sizes for the new bubble
         self.messages_layout.activate()
@@ -676,6 +773,7 @@ class ChatWindow(QWidget):
             self._stream_max_height = max(MIN_CHAT_HEIGHT, self.height())
             self.status_label.hide()
             bubble = MessageBubble(chunk, is_user=False)
+            bubble.reply_requested.connect(self._on_bubble_reply_requested)
             self.messages_layout.addWidget(bubble)
             self.messages_layout.activate()
             self._streaming_bubbles[gen] = bubble

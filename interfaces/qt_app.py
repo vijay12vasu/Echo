@@ -1093,6 +1093,8 @@ class EchoUIController(QObject):
             try:
                 if is_popout:
                     spec = self._prepare_popout_spec(inner_query, message)
+                    if gen != self.chat._conversation_gen:
+                        return
                     self.bridge.popout_signal.emit(spec)
                     self.chat._response_emitted_at[gen] = time.perf_counter()
                     self.bridge.response_signal.emit(
@@ -1102,27 +1104,27 @@ class EchoUIController(QObject):
                     return
 
                 res = self.brain.think(message, on_chunk=on_chunk, on_reset=on_reset)
+                if gen != self.chat._conversation_gen:
+                    return
                 text = self._normalize_response_text(res)
                 self.chat._response_emitted_at[gen] = time.perf_counter()
                 if not text.startswith(("✅ Confirmation received.", "Task failed at Step ")):
                     self.bridge.response_signal.emit(text, gen)
             except Exception as e:
-                # Also protect error responses with the generation counter
-                self.chat._response_emitted_at[gen] = time.perf_counter()
-                self.bridge.response_signal.emit(f"Error: {str(e)}", gen)
+                if gen == self.chat._conversation_gen:
+                    self.chat._response_emitted_at[gen] = time.perf_counter()
+                    self.bridge.response_signal.emit(f"Error: {str(e)}", gen)
             finally:
-                # Return to active after response (unless presence overrides)
-                # Ensure we only clear the loading state if we are still the active generation
-                # This worker cannot call QWidget methods; BrainBridge queues
-                # the status update for the GUI thread.
+                # Return to active after response only if this generation is still current
                 _queue_chat_status_clear_if_current(self.bridge, self.chat, gen)
-                pending_action = getattr(self.brain, "_pending_action", None)
-                if pending_action:
-                    status_manager.set_confirmation_pending(
-                        gen, "Confirmation required"
-                    )
+                if gen == self.chat._conversation_gen:
+                    pending_action = getattr(self.brain, "_pending_action", None)
+                    if pending_action:
+                        status_manager.set_confirmation_pending(
+                            gen, "Confirmation required"
+                        )
+                    self.bridge.clear_request_generation()
                 status_manager.finish_request(gen)
-                self.bridge.clear_request_generation()
                 
         scheduler.submit(Priority.HIGH, task)
 

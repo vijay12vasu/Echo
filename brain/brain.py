@@ -347,6 +347,18 @@ class Brain:
 
         learned = self._learn_user_preference(user_message)
 
+        style_ack = None
+        if not ephemeral:
+            style_mem = getattr(getattr(self, "memory", None), "style", None)
+            observe_fn = getattr(style_mem, "observe_turn", None)
+            if callable(observe_fn):
+                try:
+                    style_ack = observe_fn(user_message)
+                except Exception:
+                    style_ack = None
+        if style_ack and self._pending_action is None and assessment.intent != Intent.CANCELLATION:
+            return style_ack
+
         if assessment.intent == Intent.CONFIRMATION_RESPONSE and self._pending_action:
             if getattr(self._pending_action, "get", lambda x: None)("type") == "resume_task":
                 result = self._resume_task()

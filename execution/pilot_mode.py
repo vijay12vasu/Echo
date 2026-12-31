@@ -923,7 +923,7 @@ class PilotController:
                     return {
                         "success": False,
                         "operation": "run_pilot_task",
-                        "summary": "Another Pilot task is already running. Say 'stop pilot' or press Esc to stop it.",
+                        "summary": "Pilot is already running something else — press Esc or click End first.",
                     }
                 # Stale / expired previous controller: clear cleanly so Echo never wedges
                 try:
@@ -1218,7 +1218,7 @@ class PilotController:
                     return {
                         "success": False,
                         "operation": "run_pilot_task",
-                        "summary": "I couldn't inspect any controls on the target window.",
+                        "summary": "Couldn't see any clickable controls on that window.",
                     }
 
                 if time.monotonic() >= self.deadline_at:
@@ -1261,9 +1261,9 @@ class PilotController:
                 if not plan or not isinstance(plan, dict):
                     did_timeout = bool(self._last_plan_timed_out or time.monotonic() >= self.deadline_at)
                     msg = (
-                        "Pilot timed out while planning the next step."
+                        "Timed out waiting to plan the next step — try phrasing it more directly."
                         if did_timeout
-                        else "Pilot could not determine the next safe GUI step."
+                        else "Couldn't tell what to click next — try pointing to the exact button or app."
                     )
                     return {
                         "success": False,
