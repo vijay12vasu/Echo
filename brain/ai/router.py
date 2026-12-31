@@ -575,6 +575,8 @@ def parse_chrome_intent(prompt: str) -> Optional[dict]:
         return None
     if parse_memory_viewer_command(raw_text) is not None:
         return None
+    if re.search(r"\band\s+(?:type|search|click)\b", raw_text, re.I):
+        return None
 
     cleaned = " ".join(raw_text.rstrip(".!?").split())
     low = cleaned.lower()
@@ -2752,20 +2754,25 @@ class AIRouter:
         )
 
     def _try_pilot_route(self, prompt: str, p: str, p_clean: str):
-        """Route natural or explicit Safe Pilot GUI commands cleanly without hijacking boxes, tabs, or hardware."""
+        """Route natural or explicit Safe Pilot GUI commands cleanly without hijacking boxes, tabs, or chat."""
         raw = " ".join(str(prompt or "").strip().split())
         norm = " ".join(str(p_clean or "").lower().split())
         if not raw or not norm:
             return None
 
-        # Never hijack conceptual explanations / coding questions.
-        if _is_conceptual_explanation_query(norm) or re.search(
-            r"\b(?:in\s+python|in\s+javascript|in\s+css|in\s+html|mean|means|definition|syntax)\b",
-            norm,
+        # Never hijack conceptual explanations, coding questions, emotional chat, or server/status questions.
+        if (
+            _is_conceptual_explanation_query(norm)
+            or re.match(r"^(?:why|how|what|who|where|when|is|are|was|were|do|does|did)\b", norm)
+            or re.search(
+                r"\b(?:in\s+python|in\s+javascript|in\s+css|in\s+html|feeling\s+down|mood\s+is\s+down|"
+                r"server\s+go\s+down|went\s+down|mean|means|definition|syntax)\b",
+                norm,
+            )
         ):
             return None
 
-        # Never hijack Echo secondary boxes, Chrome tabs, hardware, files, clipboard, or screen reads.
+        # Never hijack Echo secondary boxes, Chrome tab management, hardware, files, clipboard, or screen reads.
         if re.search(
             r"\b(?:box|boxes|boox|chatbox|echochat|echochats|chrome\s+tab|browser\s+tabs|all\s+tabs|memory\s+viewer|"
             r"brightness|volume|clipboard|on\s+my\s+screen|on\s+the\s+screen|movies?|pdfs?)\b",
@@ -2782,11 +2789,18 @@ class AIRouter:
 
         # Bare "pause" / "resume" / "stop" / "end" control Pilot ONLY while a Pilot task is actively running.
         try:
-            from execution.pilot_mode import get_active_pilot_controller, set_pilot_ai_router
+            from execution.pilot_mode import (
+                _parse_direct_browser_action,
+                _parse_simple_scroll_command,
+                get_active_pilot_controller,
+                set_pilot_ai_router,
+            )
             active_pilot = get_active_pilot_controller()
         except Exception:
             active_pilot = None
             set_pilot_ai_router = None
+            _parse_simple_scroll_command = None
+            _parse_direct_browser_action = None
 
         if active_pilot is not None:
             if norm in {"pause", "pause it", "hold on", "wait"}:
@@ -2814,19 +2828,18 @@ class AIRouter:
         if re.fullmatch(r"(?:please\s+)?click\s+(?:the\s+)?start\s+button[.!]?", p):
             return None
 
-        is_natural_scroll = bool(
-            re.fullmatch(
-                r"(?:please\s+)?scroll\s+(?:to\s+(?:the\s+)?(?:bottom|top)|"
-                r"(?:down|up)(?:\s+(?:a\s+little|a\s+bit|slightly|more|a\s+lot|farther|further))?)"
-                r"(?:\s+(?:a\s+little|a\s+bit|slightly|more|a\s+lot))?"
-                r"(?:\s+(?:in|on)\s+(?:the\s+)?.+)?",
-                norm,
-            )
-        )
-        is_gui_cmd = is_natural_scroll or bool(
-            re.match(r"^(?:please\s+)?(?:double\s+|right\s+)?click\b.+\band\s+type\b.+$", norm)
-            or re.match(r"^(?:please\s+)?(?:double\s+|right\s+)?click\s+(?:on\s+)?(?:the\s+)?.+\s+(?:in|on)\s+.+$", norm)
-            or re.match(r"^(?:please\s+)?type\s+.+\s+(?:in|into)\s+.+$", norm)
+        polite_norm = re.sub(
+            r"^(?:(?:hey|hi|hello)\s+)?(?:echo\s+)?(?:please\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+|just\s+)+",
+            "",
+            norm,
+        ).strip()
+
+        is_fast_scroll = callable(_parse_simple_scroll_command) and _parse_simple_scroll_command(raw) is not None
+        is_fast_browser = callable(_parse_direct_browser_action) and _parse_direct_browser_action(raw) is not None
+        is_gui_cmd = is_fast_scroll or is_fast_browser or bool(
+            re.match(r"^(?:double\s+|right\s+)?click\b.+\band\s+type\b.+$", polite_norm)
+            or re.match(r"^(?:double\s+|right\s+)?click\s+(?:on\s+)?(?:the\s+)?.+\s+(?:in|on)\s+.+$", polite_norm)
+            or re.match(r"^type\s+.+\s+(?:in|into)\s+.+$", polite_norm)
         )
         if is_gui_cmd:
             if callable(set_pilot_ai_router):

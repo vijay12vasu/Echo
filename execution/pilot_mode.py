@@ -45,26 +45,26 @@ _OUTBOUND_CONTEXT_RE = re.compile(
 )
 
 _PILOT_PLANNER_PROMPT = """You are Echo's Safe Windows GUI Pilot.
-Look at ONLY the text-only UIA/OCR elements of the user's open desktop window and choose the NEXT single step toward the goal.
+Choose the NEXT single safe step for the user's goal from the active window elements below.
 
 Reply with ONE compact JSON object ONLY (no markdown, no explanation outside JSON):
-Allowed actions:
 - {{"action": "focus_window", "title_query": "<app or title>"}}
 - {{"action": "click_element", "id": <int>, "button": "left", "clicks": 1}}
 - {{"action": "type_text", "id": <int or null>, "text": "<string>"}}
 - {{"action": "press_keys", "keys": "<e.g. enter | ctrl+t | ctrl+l | pagedown>"}}
-- {{"action": "scroll", "direction": "down|up", "amount": 3}}
+- {{"action": "scroll", "direction": "down|up", "bursts": 4}}
 - {{"action": "done", "summary": "<concise summary of completed result>"}}
 
 Rules:
-- Reuse already-open windows first before looking elsewhere.
-- Only use element ids that appear in ELEMENTS below.
+- Never repeat an action that already succeeded.
+- If the user's goal is satisfied, immediately return {{"action": "done", "summary": "..."}}.
+- Reuse already-open windows first and only use element ids listed below.
 - Never enter passwords, PINs, OTPs, or payment details.
-- Stop cleanly with action="done" as soon as the goal is achieved on screen.
 
 USER GOAL: {instruction}
 STEP: {step}/{max_steps}
-RECENT ACTIONS: {history}
+COMPLETED STEPS SO FAR:
+{history}
 ACTIVE WINDOW: {window_title} ({app})
 URL: {url}
 ELEMENTS:
@@ -359,43 +359,92 @@ def _default_focus_window(title_query: str) -> bool:
         return False
 
 
+_SCROLL_PLACE_STOPWORDS = frozenset({
+    "page", "this page", "the page", "screen", "this screen", "the screen",
+    "window", "this window", "the window", "here", "current page", "current window",
+})
+
+_BROWSER_SHORTCUT_NAMES = "chrome|google chrome|edge|microsoft edge|msedge|brave|firefox|opera|vivaldi|browser"
+_NON_BROWSER_APP_RE = re.compile(
+    r"\b(?:notepad|wordpad|word|excel|powerpoint|vs\s*code|vscode|code|terminal|powershell|cmd|"
+    r"explorer|file\s+explorer|calculator|calc|settings|spotify|slack|discord|teams|outlook|paint)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_polite_prefix(text: str) -> str:
+    return re.sub(
+        r"^(?:(?:hey|hi|hello)\s+)?(?:echo\s+)?(?:please\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+|just\s+)+",
+        "",
+        str(text or "").strip(),
+        flags=re.IGNORECASE,
+    ).strip()
+
+
 def _parse_simple_scroll_command(instruction: str) -> Optional[Dict[str, Any]]:
-    """Detect unambiguous single-step scroll commands with meaningful multi-burst wheel units."""
+    """Detect natural single-step scroll commands (including casual human phrasing) without hijacking chat."""
     raw = " ".join(str(instruction or "").strip().split())
     if not raw:
         return None
-    low = raw.lower().rstrip(".!?")
-    # Multi-clause commands go through normal planner loop
-    if re.search(r"\b(?:then|and|click|type|open|close|search)\b", low):
+    low = _strip_polite_prefix(raw.lower().rstrip(".!?"))
+    if not low:
         return None
-
-    m = re.fullmatch(
-        r"(?:please\s+)?scroll\s+(?:(to\s+(?:the\s+)?bottom|to\s+(?:the\s+)?top)|"
-        r"(down|up)(?:\s+(a\s+little|a\s+bit|slightly|more|a\s+lot|farther|further))?)"
-        r"(?:\s+(?:a\s+little|a\s+bit|slightly|more|a\s+lot))?"
-        r"(?:\s+(?:in|on)\s+(?:the\s+)?(.+?))?",
+    # Guard against questions, coding queries, emotional/status statements, and multi-clause commands.
+    if re.search(
+        r"\b(?:then|and|click|type|open|close|search|why|how|what|who|when|where|feeling|mood|server|prices?|python|css|html|javascript)\b",
         low,
-    )
-    if not m:
+    ):
         return None
 
-    edge_raw = m.group(1)
+    # Optional trailing "in <app>" / "on <app>" / "on this page" / "here"
+    target_app: Optional[str] = None
+    core = low
+    m_loc = re.match(r"^(.*?)(?:\s+(?:in|on)\s+(?:the\s+)?(.+?)|\s+(here))$", low)
+    if m_loc:
+        candidate_core = m_loc.group(1).strip()
+        loc = (m_loc.group(2) or m_loc.group(3) or "").strip()
+        if candidate_core and re.search(r"\b(?:scroll|go|move|page|down|up|top|bottom|lower|higher)\b", candidate_core):
+            core = candidate_core
+            if loc and loc not in _SCROLL_PLACE_STOPWORDS:
+                target_app = loc
+
     edge: Optional[str] = None
-    if edge_raw:
-        edge = "bottom" if "bottom" in edge_raw else "top"
-        direction = "down" if edge == "bottom" else "up"
+    direction: Optional[str] = None
+    if re.fullmatch(r"(?:scroll|go|jump|move)\s+(?:back\s+)?to\s+(?:the\s+)?(?:bottom|end)", core):
+        edge = "bottom"
+        direction = "down"
         bursts, burst_units = 6, 500
-    else:
-        direction = str(m.group(2) or "down").lower()
-        mod_text = str(m.group(3) or "")
-        if re.search(r"\b(?:a\s+little|a\s+bit|slightly)\b", low) or re.search(r"\b(?:a\s+little|a\s+bit|slightly)\b", mod_text):
+    elif re.fullmatch(r"(?:scroll|go|jump|move)\s+(?:back\s+)?to\s+(?:the\s+)?top", core):
+        edge = "top"
+        direction = "up"
+        bursts, burst_units = 6, 500
+    elif re.fullmatch(r"page\s+(down|up)", core):
+        direction = "down" if "down" in core else "up"
+        bursts, burst_units = 4, 400
+    elif re.fullmatch(
+        r"(?:"
+        r"scroll(?:\s+(?:down|up|lower|higher|a\s+little|a\s+bit|slightly|more|a\s+lot|farther|further)){0,3}"
+        r"|(?:go|move)\s+(?:(?:a\s+little|a\s+bit|slightly)\s+)?(?:down|up|lower|higher)(?:\s+(?:a\s+little|a\s+bit|slightly|more|a\s+lot|farther|further))?"
+        r"|(?:down|up)\s+(?:a\s+little|a\s+bit|slightly|more|a\s+lot|further)"
+        r")",
+        core,
+    ):
+        # Must carry an explicit scroll verb OR direction + intensity ("down a bit", "scroll a little")
+        if core == "scroll":
+            return None
+        if re.search(r"\b(?:up|higher)\b", core):
+            direction = "up"
+        else:
+            direction = "down"
+        if re.search(r"\b(?:a\s+little|a\s+bit|slightly)\b", core):
             bursts, burst_units = 2, 240
-        elif re.search(r"\b(?:more|a\s+lot|farther|further)\b", low) or re.search(r"\b(?:more|a\s+lot|farther|further)\b", mod_text):
+        elif re.search(r"\b(?:more|a\s+lot|farther|further)\b", core):
             bursts, burst_units = 6, 500
         else:
             bursts, burst_units = 4, 400
+    else:
+        return None
 
-    target_app = (m.group(4) or "").strip() or None
     return {
         "direction": direction,
         "bursts": bursts,
@@ -404,6 +453,104 @@ def _parse_simple_scroll_command(instruction: str) -> Optional[Dict[str, Any]]:
         "edge": edge,
         "target_app": target_app,
     }
+
+
+def _clean_typed_payload(raw_val: str) -> str:
+    txt = str(raw_val or "").strip()
+    if len(txt) >= 2 and ((txt[0] == '"' and txt[-1] == '"') or (txt[0] == "'" and txt[-1] == "'")):
+        txt = txt[1:-1].strip()
+    return txt
+
+
+def _parse_direct_browser_action(instruction: str) -> Optional[Dict[str, Any]]:
+    """Fast native browser shortcut parser (Ctrl+T, Ctrl+L, Alt+Left/Right, Ctrl+R) avoiding LLM timeout."""
+    raw = " ".join(str(instruction or "").strip().split())
+    if not raw:
+        return None
+    cleaned = _strip_polite_prefix(raw.rstrip(".!?"))
+    low = cleaned.lower()
+    if not low:
+        return None
+
+    # Never steal Echo secondary boxes or non-browser desktop app commands.
+    if re.search(r"\b(?:box|boxes|boox|chatbox|echochat|echochats)\b", low):
+        return None
+    if _NON_BROWSER_APP_RE.search(low):
+        return None
+
+    def _extract_browser_app(text_low: str) -> Optional[str]:
+        m_b = re.search(rf"\b({_BROWSER_SHORTCUT_NAMES})\b", text_low)
+        if not m_b:
+            return None
+        b = m_b.group(1).lower()
+        if "chrome" in b:
+            return "chrome"
+        if "edge" in b or "msedge" in b:
+            return "edge"
+        if b == "browser":
+            return "browser"
+        return b
+
+    browser_app = _extract_browser_app(low)
+
+    # 1. Navigation shortcuts
+    if re.fullmatch(rf"(?:go\s+)?back(?:\s+in\s+(?:the\s+)?(?:{_BROWSER_SHORTCUT_NAMES}))?", low):
+        return {"kind": "shortcut", "keys": "alt+left", "label": "went back", "browser_app": browser_app}
+    if re.fullmatch(rf"(?:go\s+)?forward(?:\s+in\s+(?:the\s+)?(?:{_BROWSER_SHORTCUT_NAMES}))?", low):
+        return {"kind": "shortcut", "keys": "alt+right", "label": "went forward", "browser_app": browser_app}
+    if re.fullmatch(rf"(?:refresh|reload)(?:\s+(?:the|this))?(?:\s+(?:page|tab|{_BROWSER_SHORTCUT_NAMES}))?(?:\s+in\s+(?:the\s+)?(?:{_BROWSER_SHORTCUT_NAMES}))?", low):
+        return {"kind": "shortcut", "keys": "ctrl+r", "label": "refreshed the page", "browser_app": browser_app}
+    if re.fullmatch(rf"(?:open\s+(?:a\s+)?)?new\s+(?:(?:{_BROWSER_SHORTCUT_NAMES})\s+)?tab(?:\s+in\s+(?:the\s+)?(?:{_BROWSER_SHORTCUT_NAMES}))?", low):
+        return {"kind": "new_tab", "keys": "ctrl+t", "text": "", "submit": False, "browser_app": browser_app}
+
+    # 2. New Tab + Type / Search (supports word order variants cleanly)
+    new_tab_patterns = [
+        # "click search bar and type echo in new tab" / "click address bar in a new tab and type echo"
+        r"^(?:click\s+(?:on\s+)?(?:the\s+)?(?:search|address|url)\s*bar\s+(?:and\s+)?)(type|search(?:\s+for)?|look\s+up|go\s+to|open)\s+(.+?)\s+(?:in|into|on)\s+(?:a\s+)?new\s+(?:(?:" + _BROWSER_SHORTCUT_NAMES + r")\s+)?tab(?:\s+(?:in|on)\s+(?:the\s+)?(?:" + _BROWSER_SHORTCUT_NAMES + r"))?$",
+        # "open a new tab and type echo" / "open new chrome tab and search for python"
+        r"^(?:open\s+(?:a\s+)?)?new\s+(?:(?:" + _BROWSER_SHORTCUT_NAMES + r")\s+)?tab(?:\s+in\s+(?:the\s+)?(?:" + _BROWSER_SHORTCUT_NAMES + r"))?(?:\s*,\s*|\s+and\s+|\s+)(?:(?:click\s+(?:on\s+)?(?:the\s+)?(?:search|address|url)\s*bar\s+and\s+)?)(type|search(?:\s+for)?|look\s+up|go\s+to|open)\s+(.+?)$",
+        # "search echo in a new tab" / "type github.com in new tab"
+        r"^(type|search(?:\s+for)?|look\s+up|go\s+to|open)\s+(.+?)\s+(?:in|into|on)\s+(?:a\s+)?new\s+(?:(?:" + _BROWSER_SHORTCUT_NAMES + r")\s+)?tab(?:\s+(?:in|on)\s+(?:the\s+)?(?:" + _BROWSER_SHORTCUT_NAMES + r"))?$",
+    ]
+    for pat in new_tab_patterns:
+        m = re.match(pat, cleaned, flags=re.IGNORECASE)
+        if m:
+            verb = m.group(1).lower()
+            payload = _clean_typed_payload(m.group(2))
+            if payload:
+                submit = not verb.startswith("type")
+                return {
+                    "kind": "new_tab_input",
+                    "text": payload,
+                    "submit": submit,
+                    "browser_app": browser_app,
+                }
+
+    # 3. Current Tab Address / Search Bar (Ctrl+L)
+    addr_patterns = [
+        # "click the search bar and type echo" / "click address bar in chrome and search python"
+        (r"^(?:click\s+(?:on\s+)?(?:the\s+)?(?:search|address|url)\s*bar(?:\s+in\s+(?:the\s+)?(?:" + _BROWSER_SHORTCUT_NAMES + r"))?\s+(?:and\s+)?)(type|search(?:\s+for)?|look\s+up|go\s+to)\s+(.+?)$", False),
+        # "type github.com in address bar" / "type echo into search bar"
+        (r"^(type|search(?:\s+for)?|look\s+up)\s+(.+?)\s+(?:in|into|on)\s+(?:the\s+)?(?:search|address|url)\s*bar(?:\s+in\s+(?:the\s+)?(?:" + _BROWSER_SHORTCUT_NAMES + r"))?$", False),
+        # "search python in chrome" / "search echo on edge" (explicit browser target)
+        (r"^(search(?:\s+for)?|look\s+up)\s+(.+?)\s+(?:in|on)\s+(?:the\s+)?(" + _BROWSER_SHORTCUT_NAMES + r")$", True),
+    ]
+    for pat, explicit_browser in addr_patterns:
+        m = re.match(pat, cleaned, flags=re.IGNORECASE)
+        if m:
+            verb = m.group(1).lower()
+            payload = _clean_typed_payload(m.group(2))
+            if payload:
+                submit = not verb.startswith("type")
+                return {
+                    "kind": "address_bar_input",
+                    "text": payload,
+                    "submit": submit,
+                    "browser_app": browser_app,
+                    "explicit_browser": bool(explicit_browser or browser_app),
+                }
+
+    return None
 
 
 def _default_key_press(keys_str: str) -> str:
@@ -423,13 +570,13 @@ class PilotController:
         self,
         *,
         max_steps: int = 8,
-        step_timeout: float = 8.0,
-        total_timeout_s: float = 25.0,
+        step_timeout: float = 12.0,
+        total_timeout_s: float = 30.0,
         monitor: Optional[PilotSafetyMonitor] = None,
     ):
         self.max_steps = max(1, min(int(max_steps or 8), 8))
-        self.step_timeout = max(0.5, min(float(step_timeout or 8.0), 15.0))
-        self.total_timeout_s = max(1.0, min(float(total_timeout_s or 25.0), 60.0))
+        self.step_timeout = max(0.5, min(float(step_timeout or 12.0), 20.0))
+        self.total_timeout_s = max(1.0, min(float(total_timeout_s or 30.0), 60.0))
         self.monitor = monitor or PilotSafetyMonitor()
         self._preferred_target_title: Optional[str] = None
         self._last_plan_timed_out = False
@@ -552,17 +699,24 @@ class PilotController:
 
     @staticmethod
     def _format_elements_for_planner(elements: List[Dict[str, Any]]) -> str:
+        interactive_priority = {
+            "Edit", "Search", "Button", "Link", "Hyperlink",
+            "MenuItem", "TabItem", "ComboBox", "CheckBox", "RadioButton",
+        }
+        valid = [el for el in elements if isinstance(el, dict)]
+        # Keep top interactive elements first, preserving order, capped at 40 for fast 1-2s planning.
+        prioritized = [el for el in valid if str(el.get("control_type") or "") in interactive_priority]
+        others = [el for el in valid if str(el.get("control_type") or "") not in interactive_priority]
+        chosen = (prioritized + others)[:40]
+
         lines = []
-        for el in elements[:60]:
-            if not isinstance(el, dict):
-                continue
+        for el in chosen:
             eid = el.get("id")
-            name = str(el.get("name") or "").replace("\n", " ").strip()[:80]
+            name = str(el.get("name") or "").replace("\n", " ").strip()[:60]
             ctype = str(el.get("control_type") or "Control")
             bbox = el.get("bbox") or []
-            src = el.get("source") or "uia"
             pwd_tag = " [PASSWORD]" if el.get("is_password") else ""
-            lines.append(f"#{eid} {ctype}: \"{name}\" rect={bbox} ({src}){pwd_tag}")
+            lines.append(f'#{eid} {ctype}: "{name}" {bbox}{pwd_tag}')
         return "\n".join(lines) if lines else "(no controls found)"
 
     def _plan_next_step(
@@ -595,7 +749,7 @@ class PilotController:
             instruction=instruction,
             step=step,
             max_steps=self.max_steps,
-            history=", ".join(history[-4:]) if history else "none",
+            history="\n".join(f"{idx}. {item}" for idx, item in enumerate(history[-6:], 1)) if history else "(none yet)",
             window_title=str(screen.get("window_title") or ""),
             app=str(screen.get("app") or ""),
             url=str(screen.get("url") or ""),
@@ -614,9 +768,21 @@ class PilotController:
         wait_budget = self.step_timeout
         if self.deadline_at > 0:
             wait_budget = min(wait_budget, max(0.2, self.deadline_at - time.monotonic()))
+        wait_until = time.monotonic() + wait_budget
         worker = threading.Thread(target=_call_router, name="EchoPilotPlanner", daemon=True)
         worker.start()
-        worker.join(timeout=wait_budget)
+        while worker.is_alive():
+            if self.monitor.abort_event.is_set():
+                return None
+            if self.is_paused:
+                time.sleep(0.05)
+                wait_until += 0.05
+                continue
+            if time.monotonic() >= wait_until:
+                break
+            worker.join(timeout=min(0.05, max(0.005, wait_until - time.monotonic())))
+        if self.monitor.abort_event.is_set():
+            return None
         if worker.is_alive():
             self._last_plan_timed_out = True
             return None
@@ -775,11 +941,156 @@ class PilotController:
             _ACTIVE_PILOT_CONTROLLER = self
 
         history: List[str] = []
+        executed_signatures: set = set()
+        last_succeeded_sig: Optional[Tuple[Any, ...]] = None
+        last_typed_norm: Optional[str] = None
         if start_monitor:
             self.monitor.start()
 
+        def _sleep_interruptible(seconds: float) -> bool:
+            end_at = time.monotonic() + max(0.0, float(seconds))
+            while time.monotonic() < end_at:
+                if self.monitor.abort_event.is_set() or not self._wait_if_paused():
+                    return False
+                time.sleep(min(0.03, max(0.005, end_at - time.monotonic())))
+            return not self.monitor.abort_event.is_set()
+
         try:
-            # Fast 1-step direct path for unambiguous scroll requests ("scroll down in chrome", "scroll up")
+            # Fast native browser shortcut path (Ctrl+T, Ctrl+L, Alt+Left/Right, Ctrl+R) — instant <1s, zero UIA bloat
+            from execution.pilot_screen import is_browser_app_name
+
+            browser_shortcut = _parse_direct_browser_action(instruction) if planner_fn is None else None
+            if browser_shortcut is not None:
+                kind = browser_shortcut["kind"]
+                browser_app = browser_shortcut.get("browser_app")
+                lookup_target = browser_app or ("browser" if kind in ("new_tab", "new_tab_input") else None)
+                if lookup_target:
+                    _emit_status(f"Pilot • Focusing {lookup_target}...")
+                    do_focus(lookup_target)
+
+                screen_meta: Dict[str, Any] = {}
+                if inspector_fn is not None:
+                    screen_meta = inspect(exclude_pids={os.getpid()}, target_title=lookup_target) or {}
+                else:
+                    screen_meta = focus_target_window(app_query=lookup_target, exclude_pids={os.getpid()}) or {}
+                    if screen_meta:
+                        screen_meta = {
+                            "success": True,
+                            "window_title": screen_meta.get("title", ""),
+                            "app": screen_meta.get("app", ""),
+                            "hwnd": screen_meta.get("hwnd", 0),
+                            "pid": screen_meta.get("pid", 0),
+                            "rect": screen_meta.get("rect"),
+                            "url": "",
+                            "elements": [],
+                        }
+
+                if self.monitor.abort_event.is_set():
+                    reason = self.monitor.abort_reason or "Stopped by user."
+                    return {"success": False, "aborted": True, "operation": "run_pilot_task", "summary": f"Pilot aborted: {reason}"}
+
+                win_title = str(screen_meta.get("window_title") or lookup_target or "browser")
+                app_raw = str(screen_meta.get("app") or browser_app or win_title)
+                url = str(screen_meta.get("url") or "")
+                elements = list(screen_meta.get("elements") or [])
+                blocked, block_reason = detect_sensitive_context(win_title, url, elements)
+                if blocked:
+                    return {"success": False, "blocked": True, "operation": "run_pilot_task", "summary": f"Pilot blocked for your security: {block_reason}"}
+
+                is_browser_win = is_browser_app_name(app_raw) or any(
+                    b in win_title.lower() for b in ("chrome", "edge", "brave", "firefox", "opera", "vivaldi")
+                )
+                run_shortcut = True
+                if kind == "address_bar_input" and not browser_shortcut.get("explicit_browser") and not is_browser_win:
+                    # Not a browser window and no browser was named — fall through cleanly to general UIA planner
+                    run_shortcut = False
+
+                if run_shortcut:
+                    app_label = str(screen_meta.get("app") or browser_app or "browser")
+                    if kind == "shortcut":
+                        keys = browser_shortcut["keys"]
+                        _emit_status(f"Pilot • Pressing {keys}")
+                        do_keys(keys)
+                        summary = f"{browser_shortcut['label'].capitalize()} in {app_label}."
+                        history.append(f'Pressed "{keys}" (succeeded)')
+                        if callable(ui_finished):
+                            try:
+                                ui_finished(summary)
+                            except Exception:
+                                pass
+                        return {"success": True, "operation": "run_pilot_task", "steps_executed": 1, "history": history, "summary": summary}
+
+                    if kind == "new_tab":
+                        _emit_status(f"Pilot • Opening new tab in {app_label}")
+                        do_keys("ctrl+t")
+                        history.append('Pressed "ctrl+t" (succeeded)')
+                        summary = f"Opened a new tab in {app_label}."
+                        if callable(ui_finished):
+                            try:
+                                ui_finished(summary)
+                            except Exception:
+                                pass
+                        return {"success": True, "operation": "run_pilot_task", "steps_executed": 1, "history": history, "summary": summary}
+
+                    text_val = str(browser_shortcut.get("text") or "")
+                    should_submit = bool(browser_shortcut.get("submit"))
+                    steps_done = 0
+
+                    if kind == "new_tab_input":
+                        _emit_status(f"Pilot • Opening new tab in {app_label}")
+                        do_keys("ctrl+t")
+                        history.append('Pressed "ctrl+t" (succeeded)')
+                        steps_done += 1
+                        if not _sleep_interruptible(0.18):
+                            reason = self.monitor.abort_reason or "Stopped by user."
+                            return {"success": False, "aborted": True, "operation": "run_pilot_task", "summary": f"Pilot aborted: {reason}"}
+                    else:
+                        _emit_status(f"Pilot • Focusing address bar in {app_label}")
+                        do_keys("ctrl+l")
+                        history.append('Pressed "ctrl+l" (succeeded)')
+                        steps_done += 1
+                        if not _sleep_interruptible(0.10):
+                            reason = self.monitor.abort_reason or "Stopped by user."
+                            return {"success": False, "aborted": True, "operation": "run_pilot_task", "summary": f"Pilot aborted: {reason}"}
+
+                    if text_val:
+                        _emit_status(f'Pilot • Typing "{text_val[:24]}"')
+                        do_type(text_val)
+                        history.append(f'Typed "{text_val}" into address bar (succeeded)')
+                        steps_done += 1
+
+                    if should_submit and not self.monitor.abort_event.is_set():
+                        _emit_status("Pilot • Pressing enter")
+                        do_keys("enter")
+                        history.append('Pressed "enter" (succeeded)')
+                        steps_done += 1
+
+                    if kind == "new_tab_input":
+                        summary = (
+                            f'Opened a new tab in {app_label} and searched for "{text_val}".'
+                            if should_submit
+                            else f'Opened a new tab in {app_label} and typed "{text_val}".'
+                        )
+                    else:
+                        summary = (
+                            f'Searched for "{text_val}" in {app_label}.'
+                            if should_submit
+                            else f'Typed "{text_val}" into {app_label}.'
+                        )
+                    if callable(ui_finished):
+                        try:
+                            ui_finished(summary)
+                        except Exception:
+                            pass
+                    return {
+                        "success": True,
+                        "operation": "run_pilot_task",
+                        "steps_executed": steps_done,
+                        "history": history,
+                        "summary": summary,
+                    }
+
+            # Fast 1-step direct path for unambiguous scroll requests ("scroll down in chrome", "go down a bit")
             simple_scroll = _parse_simple_scroll_command(instruction) if planner_fn is None else None
             if simple_scroll is not None:
                 direction = simple_scroll["direction"]
@@ -939,6 +1250,14 @@ class PilotController:
                     ai_router=ai_router,
                     planner_fn=planner_fn,
                 )
+                if self.monitor.abort_event.is_set():
+                    reason = self.monitor.abort_reason or "Stopped by user."
+                    return {
+                        "success": False,
+                        "aborted": True,
+                        "operation": "run_pilot_task",
+                        "summary": f"Pilot aborted: {reason}",
+                    }
                 if not plan or not isinstance(plan, dict):
                     did_timeout = bool(self._last_plan_timed_out or time.monotonic() >= self.deadline_at)
                     msg = (
@@ -1008,15 +1327,69 @@ class PilotController:
                         "summary": f"{risk_reason} Reply 'yes' to confirm or 'no' to cancel.",
                     }
 
+                # Hard code-level anti-repeat guard: never type/click the exact same succeeded step in a loop.
+                if action == "type_text":
+                    txt_candidate = str(plan.get("text") or "")
+                    norm_txt = " ".join(txt_candidate.lower().split())
+                    target_key = str(eid) if eid is not None else str((elem or {}).get("name") or "active").lower().strip()
+                    sig = ("type_text", target_key, norm_txt)
+                    if txt_candidate and (sig in executed_signatures or (last_typed_norm is not None and last_typed_norm == norm_txt)):
+                        field_label = str((elem or {}).get("name") or "the search bar").strip()
+                        done_summary = f'Typed "{txt_candidate}" into {field_label}.'
+                        if callable(ui_finished):
+                            try:
+                                ui_finished(done_summary)
+                            except Exception:
+                                pass
+                        return {
+                            "success": True,
+                            "operation": "run_pilot_task",
+                            "steps_executed": step - 1,
+                            "history": history,
+                            "summary": done_summary,
+                        }
+                elif action in {"click_element", "press_keys", "focus_window"}:
+                    if action == "click_element":
+                        sig = (
+                            "click_element",
+                            str(eid) if eid is not None else str((elem or {}).get("name") or "").lower().strip(),
+                            str(plan.get("button") or "left").lower(),
+                            str(plan.get("clicks") or 1),
+                        )
+                    elif action == "press_keys":
+                        sig = (
+                            "press_keys",
+                            "+".join(p.strip().lower() for p in str(plan.get("keys") or "").split("+") if p.strip()),
+                        )
+                    else:
+                        sig = ("focus_window", str(plan.get("title_query") or plan.get("text") or "").strip().lower())
+                    if sig == last_succeeded_sig:
+                        done_summary = history[-1] if history else "Completed GUI task."
+                        if callable(ui_finished):
+                            try:
+                                ui_finished(done_summary)
+                            except Exception:
+                                pass
+                        return {
+                            "success": True,
+                            "operation": "run_pilot_task",
+                            "steps_executed": step - 1,
+                            "history": history,
+                            "summary": done_summary,
+                        }
+
                 # Execute atomic action
                 if action == "focus_window":
                     tq = str(plan.get("title_query") or plan.get("text") or "").strip()
-                    _emit_status(f"Pilot • Focusing \"{tq}\"")
+                    _emit_status(f'Pilot • Focusing "{tq}"')
                     if do_focus(tq):
                         self._preferred_target_title = tq
-                        history.append(f"focused {tq}")
+                        history.append(f'Focused "{tq}" (succeeded)')
+                        sig = ("focus_window", tq.lower())
+                        executed_signatures.add(sig)
+                        last_succeeded_sig = sig
                     else:
-                        history.append(f"focus failed for {tq}")
+                        history.append(f'Focus failed for "{tq}"')
                 elif action == "click_element":
                     center = self._element_center(elem)
                     if not center:
@@ -1034,12 +1407,20 @@ class PilotController:
                             "summary": f"Pilot aborted: {self.monitor.abort_reason or 'Stopped by user.'}",
                         }
                     label = str((elem or {}).get("name") or f"#{eid}")[:36]
-                    _emit_status(f"Pilot • Clicking \"{label}\"")
+                    _emit_status(f'Pilot • Clicking "{label}"')
                     btn = str(plan.get("button") or "left").lower()
                     clicks = max(1, min(2, int(plan.get("clicks") or 1)))
                     do_click(cx, cy, button=btn, clicks=clicks)
                     self.monitor.record_pilot_cursor(cx, cy)
-                    history.append(f"clicked {label}")
+                    history.append(f'Clicked "{label}" (succeeded)')
+                    sig = (
+                        "click_element",
+                        str(eid) if eid is not None else str((elem or {}).get("name") or "").lower().strip(),
+                        btn,
+                        str(clicks),
+                    )
+                    executed_signatures.add(sig)
+                    last_succeeded_sig = sig
                 elif action == "type_text":
                     txt = str(plan.get("text") or "")
                     if not txt:
@@ -1059,14 +1440,27 @@ class PilotController:
                             self.monitor.record_pilot_cursor(cx, cy)
                     _emit_status("Pilot • Typing text")
                     do_type(txt)
-                    history.append(f"typed into #{eid or 'active'}")
+                    field_desc = f'"{elem.get("name")}"' if (elem and elem.get("name")) else f"#{eid}" if eid else "active field"
+                    history.append(f'Typed "{txt}" into {field_desc} (succeeded)')
+                    norm_txt = " ".join(txt.lower().split())
+                    target_key = str(eid) if eid is not None else str((elem or {}).get("name") or "active").lower().strip()
+                    sig = ("type_text", target_key, norm_txt)
+                    executed_signatures.add(sig)
+                    last_succeeded_sig = sig
+                    last_typed_norm = norm_txt
                 elif action == "press_keys":
                     keys = str(plan.get("keys") or "")
                     if not keys:
                         continue
                     _emit_status(f"Pilot • Pressing {keys}")
                     do_keys(keys)
-                    history.append(f"pressed {keys}")
+                    history.append(f'Pressed "{keys}" (succeeded)')
+                    sig = (
+                        "press_keys",
+                        "+".join(p.strip().lower() for p in keys.split("+") if p.strip()),
+                    )
+                    executed_signatures.add(sig)
+                    last_succeeded_sig = sig
                 elif action == "scroll":
                     direction = str(plan.get("direction") or "down").lower()
                     bursts = max(2, min(6, int(plan.get("bursts") or 4)))
@@ -1091,7 +1485,8 @@ class PilotController:
                         cy=cy,
                         do_scroll=do_scroll,
                     )
-                    history.append(f"scrolled {direction}")
+                    history.append(f"Scrolled {direction} (succeeded)")
+                    last_succeeded_sig = ("scroll", direction)
                 else:
                     return {
                         "success": False,

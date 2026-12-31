@@ -77,6 +77,18 @@ def _window_rect(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
     return None
 
 
+_KNOWN_BROWSER_STEMS = frozenset({
+    "chrome", "msedge", "edge", "brave", "firefox", "opera", "vivaldi",
+})
+
+
+def is_browser_app_name(app_name: Optional[str]) -> bool:
+    low = str(app_name or "").strip().lower()
+    if low.endswith(".exe"):
+        low = low[:-4]
+    return low in _KNOWN_BROWSER_STEMS
+
+
 def _find_window_by_title_or_topmost(
     target_title: Optional[str] = None,
     exclude_pids: Optional[set] = None,
@@ -88,6 +100,12 @@ def _find_window_by_title_or_topmost(
     query = str(target_title).strip().lower()
     if not query:
         return _get_topmost_non_echo_window(exclude_pids=exclude_pids)
+
+    # If caller asked generically for "browser", prefer topmost window if it's already a browser.
+    if query == "browser":
+        top = _get_topmost_non_echo_window(exclude_pids=exclude_pids)
+        if top and is_browser_app_name(top.get("app")):
+            return top
 
     try:
         import psutil
@@ -122,7 +140,13 @@ def _find_window_by_title_or_topmost(
             except Exception:
                 proc_name = ""
             app_stem = proc_name[:-4] if proc_name.lower().endswith(".exe") else proc_name
-            if query in title.lower() or query in app_stem.lower():
+            stem_low = app_stem.lower()
+            is_match = (
+                (query == "browser" and is_browser_app_name(stem_low))
+                or (query == "edge" and stem_low in {"msedge", "edge"})
+                or (query in title.lower() or query in stem_low)
+            )
+            if is_match:
                 rect = _window_rect(hwnd)
                 if rect:
                     matched.update({

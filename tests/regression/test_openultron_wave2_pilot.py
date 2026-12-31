@@ -810,3 +810,193 @@ def test_pilot_pause_resume_and_end_pill_controls():
     assert res2_box.get("aborted") is True
     assert "end_hide" in hidden
     assert pilot_mod.get_active_pilot_controller() is None
+
+
+def test_pilot_zero_repeat_typing_echoechoecho_guard():
+    typed_calls = []
+    prompts_seen = []
+
+    def _buggy_repeating_planner(*, instruction, step, max_steps, screen, history):
+        # Simulate a planner that keeps trying to type "echo" repeatedly on every step
+        return {"action": "type_text", "id": 1, "text": "echo"}
+
+    ctrl = pilot_mod.PilotController(max_steps=6)
+    res = ctrl.run(
+        "click the search bar and type echo",
+        inspector_fn=lambda **_kw: {
+            "success": True,
+            "window_title": "Chrome",
+            "app": "chrome",
+            "url": "https://example.com",
+            "rect": (0, 0, 1200, 900),
+            "elements": [
+                {"id": 1, "name": "Address and search bar", "control_type": "Edit", "bbox": [120, 45, 700, 80], "is_password": False}
+            ],
+        },
+        planner_fn=_buggy_repeating_planner,
+        click_fn=lambda *a, **kw: "Clicked",
+        move_fn=lambda *a, **kw: None,
+        type_fn=lambda txt: typed_calls.append(txt) or "Typed",
+        start_monitor=False,
+    )
+    assert res["success"] is True
+    assert typed_calls == ["echo"]
+    assert res["steps_executed"] == 1
+    assert 'Typed "echo"' in res["summary"]
+
+    # Also verify router-backed _plan_next_step formats numbered COMPLETED STEPS SO FAR + compacts to <= 40 elements
+    fake_router = MagicMock()
+    fake_router.generate.side_effect = lambda _mode, prompt: prompts_seen.append(prompt) or '{"action": "done", "summary": "Finished."}'
+    big_elements = [
+        {"id": i, "name": f"Control item number {i} " + ("x" * 90), "control_type": "Text" if i < 20 else "Button", "bbox": [10, 10, 80, 40]}
+        for i in range(1, 75)
+    ]
+    ctrl_prompt = pilot_mod.PilotController()
+    ctrl_prompt._plan_next_step(
+        instruction="click button",
+        step=2,
+        screen={"window_title": "App", "app": "chrome", "url": "https://example.com", "elements": big_elements},
+        history=['Typed "echo" into "Search" (succeeded)'],
+        ai_router=fake_router,
+    )
+    assert len(prompts_seen) == 1
+    assert '1. Typed "echo" into "Search" (succeeded)' in prompts_seen[0]
+    assert "Never repeat an action that already succeeded." in prompts_seen[0]
+    element_lines = [ln for ln in prompts_seen[0].splitlines() if ln.startswith("#")]
+    assert len(element_lines) <= 40
+
+
+def test_pilot_fast_browser_shortcuts_new_tab_and_search_without_llm_planner():
+    # Must complete natively via Ctrl+T / Ctrl+L without invoking LLM planner or timing out!
+    focus_calls = []
+    keys_calls = []
+    typed_calls = []
+
+    fake_router = MagicMock()
+    fake_router.generate.side_effect = AssertionError("Fast browser shortcut must NOT hit LLM planner!")
+
+    res_new_tab = pilot_mod.PilotController().run(
+        "click search bar and type echo in new tab",
+        ai_router=fake_router,
+        focus_fn=lambda app: focus_calls.append(app) or True,
+        inspector_fn=lambda **_kw: {"success": True, "window_title": "New Tab - Google Chrome", "app": "chrome", "url": "", "rect": (0, 0, 1200, 900), "elements": []},
+        key_fn=lambda k: keys_calls.append(k) or "OK",
+        type_fn=lambda t: typed_calls.append(t) or "OK",
+        start_monitor=False,
+    )
+    assert res_new_tab["success"] is True
+    assert keys_calls == ["ctrl+t"]
+    assert typed_calls == ["echo"]
+    assert "echo" in res_new_tab["summary"].lower()
+
+    # Open a new tab and search python -> sends ctrl+t, types "python" once, AND presses enter
+    keys_calls.clear()
+    typed_calls.clear()
+    res_search = pilot_mod.PilotController().run(
+        "open a new tab and search python",
+        ai_router=fake_router,
+        focus_fn=lambda app: focus_calls.append(app) or True,
+        inspector_fn=lambda **_kw: {"success": True, "window_title": "New Tab - Google Chrome", "app": "chrome", "url": "", "rect": (0, 0, 1200, 900), "elements": []},
+        key_fn=lambda k: keys_calls.append(k) or "OK",
+        type_fn=lambda t: typed_calls.append(t) or "OK",
+        start_monitor=False,
+    )
+    assert res_search["success"] is True
+    assert keys_calls == ["ctrl+t", "enter"]
+    assert typed_calls == ["python"]
+
+    # Current tab search in chrome -> uses ctrl+l + type + enter cleanly
+    keys_calls.clear()
+    typed_calls.clear()
+    res_addr = pilot_mod.PilotController().run(
+        "search fastapi in chrome",
+        ai_router=fake_router,
+        focus_fn=lambda app: focus_calls.append(app) or True,
+        inspector_fn=lambda **_kw: {"success": True, "window_title": "Docs - Google Chrome", "app": "chrome", "url": "https://example.com", "rect": (0, 0, 1200, 900), "elements": []},
+        key_fn=lambda k: keys_calls.append(k) or "OK",
+        type_fn=lambda t: typed_calls.append(t) or "OK",
+        start_monitor=False,
+    )
+    assert res_addr["success"] is True
+    assert keys_calls == ["ctrl+l", "enter"]
+    assert typed_calls == ["fastapi"]
+
+
+def test_pilot_casual_scroll_phrasing_and_chat_safety(monkeypatch):
+    b = _make_brain()
+    tools_mod = __import__("brain.ai.tools", fromlist=["TOOL_FUNCTIONS"])
+    pilot_calls = []
+    monkeypatch.setitem(
+        tools_mod.TOOL_FUNCTIONS,
+        "run_pilot_task",
+        lambda instruction, max_steps=8: pilot_calls.append(instruction) or json.dumps({"success": True, "summary": f"Pilot ran: {instruction}"}),
+    )
+    b.tool_executor = ToolExecutor()
+    b.ai.tool_executor = b.tool_executor
+
+    casual_scrolls = [
+        "go down a bit",
+        "move down",
+        "scroll a little lower",
+        "go to bottom",
+        "page down",
+        "go up",
+        "move down on this page",
+    ]
+    for phrase in casual_scrolls:
+        pilot_calls.clear()
+        res = b.ai._deterministic_route(phrase)
+        assert res is not None, f"Expected Pilot scroll route for {phrase!r}"
+        assert pilot_calls == [phrase], (phrase, pilot_calls)
+
+    # Topmost non-Echo window scroll check when no app is explicitly named
+    moved = []
+    scrolled = []
+    res_topmost = pilot_mod.PilotController().run(
+        "go down a bit",
+        focus_fn=lambda _a: True,
+        inspector_fn=lambda **_kw: {"success": True, "window_title": "Article — Edge", "app": "msedge", "url": "", "rect": (0, 0, 1000, 800), "elements": []},
+        echo_rects_fn=lambda: [],
+        move_fn=lambda x, y: moved.append((x, y)),
+        scroll_fn=lambda d, u, x=None, y=None: scrolled.append((d, u)),
+        start_monitor=False,
+    )
+    assert res_topmost["success"] is True
+    assert len(scrolled) == 2 and all(d == "down" for d, _ in scrolled)
+
+    # Emotional chat / status questions / CSS questions MUST stay normal chat (never trigger Pilot)
+    safe_chat = [
+        "i'm feeling down",
+        "why did the server go down?",
+        "my mood is down today",
+        "how do i scroll in css?",
+        "what happened earlier?",
+    ]
+    for q in safe_chat:
+        pilot_calls.clear()
+        assert b.ai._deterministic_route(q) is None, f"Chat phrase {q!r} must NOT hit deterministic Pilot route"
+        assert pilot_calls == []
+
+
+def test_unified_llm_tool_selection_exposes_pilot_only_for_casual_ui_requests():
+    b = _make_brain()
+    from brain.cognition.intent_classifier import Intent, IntentAssessment
+
+    casual_ui_assess = IntentAssessment(Intent.CASUAL_CONVERSATION, 0.9)
+    question_assess = IntentAssessment(Intent.GENERAL_QUESTION, 0.9)
+
+    ui_tools = b._select_unified_tools("can you hit that next button on the webpage for me", casual_ui_assess)
+    ui_names = {fn.__name__ for fn in ui_tools}
+    assert "run_pilot_task" in ui_names
+
+    qa_tools = b._select_unified_tools("what is Docker and how does it work?", question_assess)
+    assert "run_pilot_task" not in {fn.__name__ for fn in qa_tools}
+
+    movie_followup_tools = b._select_unified_tools("which of those movies are from 2024?", casual_ui_assess)
+    assert "run_pilot_task" not in {fn.__name__ for fn in movie_followup_tools}
+
+    box_tools = b._select_unified_tools("create 2 box", casual_ui_assess)
+    assert "run_pilot_task" not in {fn.__name__ for fn in box_tools}
+
+    chat_tools = b._select_unified_tools("i'm feeling down today", casual_ui_assess)
+    assert "run_pilot_task" not in {fn.__name__ for fn in chat_tools}
