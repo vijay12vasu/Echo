@@ -1990,7 +1990,7 @@ class AIRouter:
         if not isinstance(data, dict):
             return raw
         if not data.get("success", False):
-            return data.get("message") or raw
+            return data.get("summary") or data.get("error") or data.get("message") or raw
         if data.get("radio_enabled") is False:
             return "Wi-Fi is OFF."
         ssid = data.get("ssid")
@@ -2023,7 +2023,7 @@ class AIRouter:
                 output += "\nOutput was truncated."
             return output
         if not data.get("success", False):
-            return data.get("message") or raw
+            return data.get("summary") or data.get("error") or data.get("message") or raw
 
         def size(value):
             value = float(value or 0)
