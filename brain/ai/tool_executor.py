@@ -352,6 +352,27 @@ class ToolExecutor:
                 )
             else:
                 result = function(**invoke_arguments)
+            if name == "run_pilot_task" and isinstance(result, str):
+                try:
+                    p_data = json.loads(result)
+                    if isinstance(p_data, dict) and p_data.get("requires_confirmation") and p_data.get("pending_pilot_step"):
+                        self.pending_action = {
+                            "name": "pilot_confirm",
+                            "arguments": dict(p_data["pending_pilot_step"]),
+                        }
+                        summary_txt = str(p_data.get("summary") or "Confirmation required before executing Pilot step.")
+                        self._record_tool_result(name, safe_arguments, summary_txt, False)
+                        return ActionResult(
+                            success=False,
+                            action=name,
+                            requires_confirmation=True,
+                            error=summary_txt,
+                            error_type="confirmation_required",
+                            result=summary_txt,
+                            duration=time.perf_counter() - start_time,
+                        )
+                except (TypeError, ValueError):
+                    pass
             success, result_error_type, result_error = self._reported_result_status(result)
             self._record_tool_result(name, safe_arguments, result, success)
             return ActionResult(
@@ -410,6 +431,26 @@ class ToolExecutor:
         """Actually performs a previously-held action, once the user
         has confirmed it. Returns an ActionResult."""
         start_time = time.perf_counter()
+        if action.get("name") == "pilot_confirm":
+            try:
+                from execution.pilot_mode import execute_confirmed_pilot_step
+                result = execute_confirmed_pilot_step(dict(action.get("arguments") or {}))
+                self._record_tool_result("pilot_confirm", {}, result, True)
+                return ActionResult(
+                    success=True,
+                    action="pilot_confirm",
+                    result=result,
+                    duration=time.perf_counter() - start_time,
+                )
+            except Exception as e:
+                return ActionResult(
+                    success=False,
+                    action="pilot_confirm",
+                    error=str(e),
+                    error_type="execution_error",
+                    result=f"Failed to execute confirmed Pilot step: {e}",
+                    duration=time.perf_counter() - start_time,
+                )
         function = TOOL_FUNCTIONS.get(action["name"])
 
         if function is None:

@@ -88,6 +88,10 @@ class BrainBridge(QObject):
     temp_reset_stream_signal = Signal(str, int)
     temp_response_signal = Signal(str, str, int)
     temp_status_signal = Signal(str, str, int)
+    pilot_status_signal = Signal(str)
+    pilot_cursor_signal = Signal(int, int)
+    pilot_hide_signal = Signal()
+    pilot_finished_signal = Signal(str)
 
     def __init__(self, chat):
         super().__init__()
@@ -110,6 +114,10 @@ class BrainBridge(QObject):
         self.temp_reset_stream_signal.connect(self._on_temp_reset_stream, Qt.QueuedConnection)
         self.temp_response_signal.connect(self._on_temp_response, Qt.QueuedConnection)
         self.temp_status_signal.connect(self._on_temp_status, Qt.QueuedConnection)
+        self.pilot_status_signal.connect(self._on_pilot_status, Qt.QueuedConnection)
+        self.pilot_cursor_signal.connect(self._on_pilot_cursor, Qt.QueuedConnection)
+        self.pilot_hide_signal.connect(self._on_pilot_hide, Qt.QueuedConnection)
+        self.pilot_finished_signal.connect(self._on_pilot_finished, Qt.QueuedConnection)
         # Explicit QueuedConnection: emitters are background threads
         self.response_signal.connect(self.chat.receive_response, Qt.QueuedConnection)
         if callable(getattr(self.chat, "receive_chunk", None)):
@@ -337,6 +345,30 @@ class BrainBridge(QObject):
         if handler:
             handler(window_id, text, generation)
 
+    @Slot(str)
+    def _on_pilot_status(self, text):
+        handler = getattr(self, "pilot_status_handler", None)
+        if handler:
+            handler(text)
+
+    @Slot(int, int)
+    def _on_pilot_cursor(self, x, y):
+        handler = getattr(self, "pilot_cursor_handler", None)
+        if handler:
+            handler(x, y)
+
+    @Slot()
+    def _on_pilot_hide(self):
+        handler = getattr(self, "pilot_hide_handler", None)
+        if handler:
+            handler()
+
+    @Slot(str)
+    def _on_pilot_finished(self, summary):
+        handler = getattr(self, "pilot_finished_handler", None)
+        if handler:
+            handler(summary)
+
 
 def _queue_chat_status_clear_if_current(bridge, chat, generation: int):
     """Clear the current request status through Qt instead of calling a QWidget from a worker."""
@@ -485,6 +517,23 @@ class EchoUIController(QObject):
         self.bridge.temp_reset_stream_handler = self._deliver_temp_reset_stream
         self.bridge.temp_response_handler = self._deliver_temp_response
         self.bridge.temp_status_handler = self._deliver_temp_status
+        self.pilot_pill = None
+        self.pilot_cursor_marker = None
+        self.bridge.pilot_status_handler = self._show_pilot_status_overlay
+        self.bridge.pilot_cursor_handler = self._show_pilot_cursor_overlay
+        self.bridge.pilot_hide_handler = self._hide_pilot_overlays
+        self.bridge.pilot_finished_handler = self._on_pilot_finished_notice
+        try:
+            from execution.pilot_mode import set_pilot_ai_router, set_pilot_ui_callbacks
+            set_pilot_ai_router(self.brain.ai)
+            set_pilot_ui_callbacks(
+                on_status=self.bridge.pilot_status_signal.emit,
+                on_cursor=self.bridge.pilot_cursor_signal.emit,
+                on_hide=self.bridge.pilot_hide_signal.emit,
+                on_finished=self.bridge.pilot_finished_signal.emit,
+            )
+        except Exception as exc:
+            print(f"[EchoUI] Pilot overlay integration unavailable: {type(exc).__name__}")
         
         # Connect Brain callbacks to Qt Signals
         self.brain.ai.on_status = self.bridge.publish_status
@@ -651,6 +700,40 @@ class EchoUIController(QObject):
             task_id=data.get("task_id") or data.get("run_id"),
             notification_type=self._notification_event_type(event),
         )
+
+    def _ensure_pilot_overlays(self):
+        if self.pilot_pill is None or self.pilot_cursor_marker is None:
+            from interfaces.qt_pilot_overlay import PilotCursorMarker, PilotStatusPill
+            from execution.pilot_mode import stop_active_pilot
+            if self.pilot_pill is None:
+                self.pilot_pill = PilotStatusPill(stop_callback=lambda: stop_active_pilot("Stopped via Pilot STOP pill."))
+            if self.pilot_cursor_marker is None:
+                self.pilot_cursor_marker = PilotCursorMarker()
+
+    def _show_pilot_status_overlay(self, text: str):
+        if not text:
+            self._hide_pilot_overlays()
+            return
+        self._ensure_pilot_overlays()
+        self.pilot_pill.show_status(text)
+
+    def _show_pilot_cursor_overlay(self, x: int, y: int):
+        self._ensure_pilot_overlays()
+        self.pilot_cursor_marker.show_at(x, y)
+
+    def _hide_pilot_overlays(self):
+        if self.pilot_pill is not None:
+            self.pilot_pill.hide()
+        if self.pilot_cursor_marker is not None:
+            self.pilot_cursor_marker.hide()
+
+    def _on_pilot_finished_notice(self, summary: str):
+        clean_msg = str(summary or "").strip()
+        if not clean_msg:
+            return
+        chat = getattr(self, "chat", None)
+        if chat is None or not chat.isVisible():
+            self.notify_proactive("Echo", clean_msg, notification_type="pilot_completed")
 
     def _on_toast_activation(self, payload):
         """Restore this chat and display its stored task/event result."""

@@ -162,8 +162,9 @@ class CapabilityRegistry:
             id="gui_automation",
             name="GUI Automation",
             category=CapabilityCategory.GUI_AUTOMATION,
-            description="Direct mouse and keyboard control, UI inspection.",
+            description="Safe UIA+OCR desktop Pilot automation, mouse and keyboard control, UI inspection.",
             tools=[
+                "run_pilot_task", "stop_pilot_task",
                 "click_at", "drag_to", "type_text", "press_key", "hotkey",
                 "inspect_active_window_ui", "click_ui_element", "type_into_ui_element"
             ],
@@ -171,7 +172,7 @@ class CapabilityRegistry:
             offline_capable=True,
             requires_gui=True,
             resource_cost="medium",
-            tags=["click", "type", "mouse", "keyboard", "ui", "inspect window", "button", "automation"]
+            tags=["pilot", "click", "type", "mouse", "keyboard", "ui", "inspect window", "button", "automation"]
         ))
         
         # 7. Vision
