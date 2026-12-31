@@ -2043,6 +2043,7 @@ class AIRouter:
             "get_power_and_battery_settings", "get_display_settings", "get_startup_apps",
             "get_connected_bluetooth_devices", "set_power_mode", "set_battery_saver",
             "set_night_light", "set_taskbar_autohide", "set_screen_timeout",
+            "read_clipboard_text", "describe_screen_locally", "run_pilot_task", "stop_pilot_task",
         }:
             return data.get("summary") or data.get("message") or raw
         if name == "open_in_explorer":
@@ -2211,7 +2212,7 @@ class AIRouter:
                 f"{data.get('saved_conversations', 0)} saved exchanges"
             )
             return "\n".join(lines)
-        return raw
+        return data.get("summary") or data.get("message") or raw
 
     @staticmethod
     def _format_focused_system_result(prompt: str, raw: str, tool_name: str) -> str:
@@ -2750,6 +2751,57 @@ class AIRouter:
             ["scan_user_files_by_category"],
         )
 
+    def _try_pilot_route(self, prompt: str, p: str, p_clean: str):
+        """Route explicit Safe Pilot GUI automation commands cleanly without hijacking boxes, tabs, or hardware."""
+        raw = " ".join(str(prompt or "").strip().split())
+        norm = " ".join(str(p_clean or "").lower().split())
+        if not raw or not norm:
+            return None
+
+        # Never hijack Echo secondary boxes, Chrome tabs, hardware, files, clipboard, or screen reads.
+        if re.search(
+            r"\b(?:box|boxes|boox|chatbox|echochat|echochats|chrome\s+tab|browser\s+tabs|all\s+tabs|memory\s+viewer|"
+            r"brightness|volume|clipboard|on\s+my\s+screen|on\s+the\s+screen|movies?|pdfs?)\b",
+            norm,
+        ):
+            return None
+
+        if re.fullmatch(r"(?:please\s+)?(?:stop|abort|halt|cancel|end|exit)\s+(?:the\s+)?pilot(?:\s+mode|\s+task)?", norm):
+            return self._run_windows_tool("stop_pilot_task", {}), ["stop_pilot_task"]
+
+        m_explicit = re.match(
+            r"^(?:pilot\s*[:,-]\s*|use\s+pilot(?:\s+mode)?\s+to\s+|in\s+pilot(?:\s+mode)?\s*[,:]?\s*)(.+)$",
+            raw,
+            re.IGNORECASE,
+        )
+        if m_explicit:
+            goal = m_explicit.group(1).strip()
+            if goal:
+                try:
+                    from execution.pilot_mode import set_pilot_ai_router
+                    set_pilot_ai_router(self)
+                except Exception:
+                    pass
+                return self._run_windows_tool("run_pilot_task", {"instruction": goal}), ["run_pilot_task"]
+
+        if re.fullmatch(r"(?:please\s+)?click\s+(?:the\s+)?start\s+button[.!]?", p):
+            return None
+
+        is_gui_cmd = bool(
+            re.match(r"^(?:please\s+)?(?:double\s+|right\s+)?click\s+(?:on\s+)?(?:the\s+)?.+\s+(?:in|on)\s+.+$", norm)
+            or re.match(r"^(?:please\s+)?scroll\s+(?:down|up)\s+in\s+.+$", norm)
+            or re.match(r"^(?:please\s+)?type\s+.+\s+into\s+.+$", norm)
+        )
+        if is_gui_cmd:
+            try:
+                from execution.pilot_mode import set_pilot_ai_router
+                set_pilot_ai_router(self)
+            except Exception:
+                pass
+            return self._run_windows_tool("run_pilot_task", {"instruction": raw}), ["run_pilot_task"]
+
+        return None
+
     def _deterministic_route(self, prompt: str):
         """Pre-router for instant local-first execution of predictable intents."""
         import re
@@ -3000,6 +3052,9 @@ class AIRouter:
         if re.fullmatch(r"(?:please )?click (?:the )?start button[.!]?", p):
             element = json.dumps({"type": "Button", "name": "Start"})
             return self.tool_executor.execute("click_ui_element", {"element_description": element}), ["click_ui_element"]
+        pilot_result = self._try_pilot_route(prompt, p, p_clean) if not is_conceptual else None
+        if pilot_result is not None:
+            return pilot_result
         app_match = re.fullmatch(r"\s*open\s+(notepad|calculator|chrome|vs code|vscode|command prompt|cmd|powershell|task manager)[.!]?\s*", p)
         if app_match:
             app_name = app_match.group(1)

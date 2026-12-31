@@ -52,7 +52,7 @@ from execution.windows_master import (
     open_windows_settings,
     get_power_and_battery_settings, get_display_settings, get_startup_apps, get_connected_bluetooth_devices,
     set_power_mode, set_battery_saver, set_night_light, set_taskbar_autohide, set_screen_timeout,
-    read_clipboard_text, describe_screen_locally,
+    read_clipboard_text, describe_screen_locally, run_pilot_task, stop_pilot_task,
 )
 from execution.open_items import open_file, open_folder, open_path_in_explorer, open_in_explorer
 from execution.applications import open_folder_in_app
@@ -194,6 +194,8 @@ AVAILABLE_TOOLS = [
     set_screen_timeout,
     read_clipboard_text,
     describe_screen_locally,
+    run_pilot_task,
+    stop_pilot_task,
 ]
 
 TOOL_FUNCTIONS = {tool.__name__: tool for tool in AVAILABLE_TOOLS}
@@ -1779,5 +1781,7 @@ CANONICAL_TOOL_SCHEMAS = [
     {"type": "function", "function": {"name": "set_taskbar_autohide", "description": "Enables or disables automatic hiding of the Windows 11 taskbar.", "parameters": {"type": "object", "properties": {"enabled": {"type": "boolean"}}, "required": ["enabled"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "set_screen_timeout", "description": "Sets AC and DC Windows display screen timeout in minutes (0 = Never).", "parameters": {"type": "object", "properties": {"minutes": {"type": "integer", "minimum": 0, "maximum": 480}}, "required": ["minutes"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "read_clipboard_text", "description": "Reads local Windows clipboard text safely without contacting any cloud service.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
-    {"type": "function", "function": {"name": "describe_screen_locally", "description": "Captures the local desktop screen and analyzes it using local Ollama vision or local OCR fallback.", "parameters": {"type": "object", "properties": {"question": {"type": "string", "description": "Question about what is currently visible on the screen."}}, "required": [], "additionalProperties": False}}}
+    {"type": "function", "function": {"name": "describe_screen_locally", "description": "Captures the local desktop screen and analyzes it using local Ollama vision or local OCR fallback.", "parameters": {"type": "object", "properties": {"question": {"type": "string", "description": "Question about what is currently visible on the screen."}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "run_pilot_task", "description": "Runs Safe Windows Pilot GUI automation step-by-step using local UIA + WinRT OCR with password/banking blocks, risky click confirmation gates, and Escx2 kill switch.", "parameters": {"type": "object", "properties": {"instruction": {"type": "string"}, "max_steps": {"type": "integer", "minimum": 1, "maximum": 8}}, "required": ["instruction"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "stop_pilot_task", "description": "Immediately aborts any active Windows Pilot GUI task.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}}
 ]

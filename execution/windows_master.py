@@ -2060,3 +2060,23 @@ def describe_screen_locally(question: str = "Describe what is on this screen con
         return _run_describe(question=question)
     except Exception as exc:
         return _error("describe_screen_locally", "vision_failed", exc)
+
+
+def run_pilot_task(instruction: str, max_steps: int = 8) -> str:
+    """Execute a bounded UIA+OCR Safe Pilot GUI task locally with kill-switch & safety gates."""
+    try:
+        from execution.pilot_mode import run_pilot_task as _run_pilot
+        return _run_pilot(instruction=instruction, max_steps=max_steps)
+    except Exception as exc:
+        return _error("run_pilot_task", "pilot_failed", exc)
+
+
+def stop_pilot_task() -> str:
+    """Immediately stop any running Safe Pilot GUI automation task."""
+    try:
+        from execution.pilot_mode import stop_active_pilot
+        stopped = stop_active_pilot("Stopped by user command.")
+        msg = "Stopped active Pilot task." if stopped else "No Pilot task is currently running."
+        return _result("stop_pilot_task", stopped=stopped, summary=msg)
+    except Exception as exc:
+        return _error("stop_pilot_task", "pilot_failed", exc)

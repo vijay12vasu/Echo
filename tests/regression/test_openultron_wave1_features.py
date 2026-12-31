@@ -180,14 +180,19 @@ def test_local_screen_and_attachment_vision_with_honest_ocr_fallback(tmp_path, m
     assert len(ollama_calls) == 2
     cloud_spy.assert_not_called()
 
-    # Case C: No local vision model installed -> honest OCR/context fallback + pull hint, 0 cloud calls
+    # Case C: No local vision model installed -> clean OCR + window summary without nag, plus optional hint when OCR empty
     monkeypatch.setattr(vision_mod, "detect_ollama_vision_model", lambda host=vision_mod.OLLAMA_HOST: None)
     monkeypatch.setattr(vision_mod, "extract_ocr_text_local", lambda image_path, max_chars=1500: "TypeError: cannot unpack None")
-    monkeypatch.setattr(vision_mod, "_local_active_window_summary", lambda: "Active window: pytest — PowerShell")
+    monkeypatch.setattr(vision_mod, "_local_active_window_summary", lambda *args, **kwargs: "PowerShell — pytest")
 
     fallback_ans = b.think("read my screen")
-    assert "ollama pull qwen3.5:2b" in fallback_ans
     assert "TypeError: cannot unpack None" in fallback_ans
+    assert "ollama pull" not in fallback_ans
+    assert not fallback_ans.strip().startswith("{")
+
+    monkeypatch.setattr(vision_mod, "extract_ocr_text_local", lambda image_path, max_chars=1500: "")
+    empty_ocr_ans = b.think("read my screen")
+    assert "ollama pull qwen3.5:2b" in empty_ocr_ans
     cloud_spy.assert_not_called()
 
 

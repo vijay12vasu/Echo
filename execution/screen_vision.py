@@ -1,14 +1,16 @@
 """
 execution/screen_vision.py
 
-100% local screen capture, image inspection, local Ollama multimodal vision,
-and local OCR/context fallback (zero silent cloud uploads).
-Adapted cleanly from OpenUltron's local screen/Ollama patterns (Apache License 2.0).
+100% local screen capture, Z-order non-Echo active window detection,
+zero-download Windows 11 WinRT OCR, local Ollama multimodal vision,
+and honest fallback (zero silent cloud uploads).
+Adapted cleanly from OpenUltron's local screen/OCR/Ollama patterns (Apache License 2.0).
 """
 
 from __future__ import annotations
 
 import base64
+import ctypes
 import io
 import json
 import os
@@ -18,12 +20,13 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import config.constants as constants
 
 
 OLLAMA_HOST = "http://127.0.0.1:11434"
+_OCR_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr.ps1")
 _VISION_HINT_MODEL = "qwen3.5:2b"
 _VISION_MODEL_PREFERENCE = (
     "qwen3.5:2b",
@@ -39,6 +42,15 @@ _VISION_MODEL_PREFERENCE = (
     "bakllava",
     "internvl",
 )
+
+_IGNORED_SHELL_TITLES = frozenset({
+    "program manager",
+    "windows input experience",
+    "microsoft text input application",
+    "task switching",
+    "search",
+    "start",
+})
 
 
 def _screenshots_dir() -> str:
@@ -67,17 +79,119 @@ def _prune_old_screenshots(directory: str, keep: int = 20) -> None:
         pass
 
 
-def capture_screen_local(hide_echo_window: bool = True) -> str:
-    """Capture the primary desktop screen to data/screenshots/ locally and return its path."""
-    del hide_echo_window  # Screen grab never touches QWidget from background worker threads safely.
+def _is_dwm_cloaked(hwnd: int) -> bool:
+    """Return True if DWM considers this window cloaked (hidden virtual-desktop/UWP frame)."""
+    if os.name != "nt":
+        return False
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        cloaked = ctypes.c_int(0)
+        res = dwmapi.DwmGetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            14,  # DWMWA_CLOAKED
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+        return res == 0 and cloaked.value != 0
+    except Exception:
+        return False
+
+
+def _get_topmost_non_echo_window(exclude_pids: Optional[set] = None) -> Dict[str, Any]:
+    """Walk Windows Z-order top-down skipping Echo's own PID/Qt windows and return the real target window."""
+    if os.name != "nt":
+        return {}
+    try:
+        import psutil
+        import win32gui
+        import win32process
+    except Exception:
+        return {}
+
+    blocked_pids = {os.getpid()}
+    if exclude_pids:
+        blocked_pids.update(int(p) for p in exclude_pids if p)
+
+    pid_name_cache: Dict[int, str] = {}
+    chosen: Dict[str, Any] = {}
+
+    def _proc_name(pid: int) -> str:
+        if pid in pid_name_cache:
+            return pid_name_cache[pid]
+        try:
+            name = psutil.Process(pid).name()
+        except Exception:
+            name = ""
+        pid_name_cache[pid] = name
+        return name
+
+    def _callback(hwnd, _extra):
+        if chosen:
+            return False
+        try:
+            if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+                return True
+            cls_name = (win32gui.GetClassName(hwnd) or "").strip()
+            if cls_name.lower().startswith("qt") or cls_name in {"Shell_TrayWnd", "Progman", "WorkerW"}:
+                return True
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+            if not title or title.lower() in _IGNORED_SHELL_TITLES:
+                return True
+            if _is_dwm_cloaked(hwnd):
+                return True
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if not pid or int(pid) in blocked_pids:
+                return True
+            rect = win32gui.GetWindowRect(hwnd)
+            left, top, right, bottom = int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])
+            if (right - left) < 120 or (bottom - top) < 80:
+                return True
+            app_exe = _proc_name(int(pid))
+            app_stem = app_exe[:-4] if app_exe.lower().endswith(".exe") else app_exe
+            if app_stem.lower() in {"python", "pythonw"} and "echo" in title.lower():
+                return True
+            chosen.update({
+                "hwnd": int(hwnd),
+                "pid": int(pid),
+                "title": title,
+                "app": app_stem or app_exe or "Window",
+                "exe": app_exe,
+                "rect": (left, top, right, bottom),
+            })
+            return False
+        except Exception:
+            return True
+
+    try:
+        win32gui.EnumWindows(_callback, None)
+    except Exception:
+        pass
+    return chosen
+
+
+def capture_screen_local(
+    hide_echo_window: bool = True,
+    bbox: Optional[Tuple[int, int, int, int]] = None,
+) -> str:
+    """Capture the target window or primary desktop screen to data/screenshots/ locally and return its path."""
+    del hide_echo_window  # Never mutate Qt widget visibility from worker threads.
     out_dir = _screenshots_dir()
     _prune_old_screenshots(out_dir, keep=20)
     filename = f"echo_screen_{int(time.time() * 1000)}.png"
     out_path = os.path.join(out_dir, filename)
 
+    grab_box = None
+    if bbox and len(bbox) == 4:
+        l, t, r, b = [int(v) for v in bbox]
+        if (r - l) >= 120 and (b - t) >= 80:
+            grab_box = (l, t, r, b)
+
     try:
         from PIL import ImageGrab
-        img = ImageGrab.grab(all_screens=False)
+        if grab_box is not None:
+            img = ImageGrab.grab(bbox=grab_box, all_screens=True)
+        else:
+            img = ImageGrab.grab(all_screens=False)
         img.save(out_path, format="PNG")
         if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
             return out_path
@@ -179,10 +293,104 @@ def _encode_image_b64(image_path: str, max_width: int = 1280) -> str:
             return base64.b64encode(f.read()).decode("ascii")
 
 
+def extract_winrt_ocr_lines(image_path: str, timeout: float = 3.0) -> List[Dict[str, Any]]:
+    """Run Windows 11 built-in WinRT OCR (execution/ocr.ps1) locally and return lines with boxes."""
+    if os.name != "nt" or not image_path or not os.path.isfile(image_path) or not os.path.isfile(_OCR_SCRIPT):
+        return []
+
+    abs_img = os.path.abspath(image_path)
+    cleanup_tmp = None
+    scale = 1
+    try:
+        from PIL import Image
+        with Image.open(abs_img) as img:
+            w, h = img.size
+            max_side = max(w, h)
+            # Upscale smaller UI captures up to 2x (clamped <= 5000px) for crisp WinRT text detection
+            if max_side > 0 and max_side <= 2400:
+                scale = 2
+                fd, scaled_path = tempfile.mkstemp(prefix="echo_ocr_", suffix=".png")
+                os.close(fd)
+                cleanup_tmp = scaled_path
+                img.resize((w * scale, h * scale)).save(scaled_path, format="PNG")
+                abs_img = scaled_path
+    except Exception:
+        scale = 1
+
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", _OCR_SCRIPT, abs_img],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(0.5, float(timeout)),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        proc = None
+    finally:
+        if cleanup_tmp and os.path.isfile(cleanup_tmp):
+            try:
+                os.remove(cleanup_tmp)
+            except OSError:
+                pass
+
+    if proc is None or proc.returncode != 0:
+        return []
+
+    parsed_lines: List[Dict[str, Any]] = []
+    for raw_line in (proc.stdout or "").splitlines():
+        raw_line = raw_line.strip()
+        if not raw_line.startswith("["):
+            continue
+        try:
+            words = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(words, list) or not words:
+            continue
+        if isinstance(words[0], str):
+            words = [words]
+        clean_words = []
+        lefts, tops, rights, bottoms = [], [], [], []
+        for item in words:
+            if not isinstance(item, (list, tuple)) or len(item) < 5:
+                continue
+            word_txt = str(item[0] or "").strip()
+            if not word_txt:
+                continue
+            try:
+                wx = float(item[1]) / scale
+                wy = float(item[2]) / scale
+                ww = float(item[3]) / scale
+                wh = float(item[4]) / scale
+            except (TypeError, ValueError):
+                continue
+            clean_words.append(word_txt)
+            lefts.append(wx)
+            tops.append(wy)
+            rights.append(wx + ww)
+            bottoms.append(wy + wh)
+        if clean_words and lefts:
+            parsed_lines.append({
+                "text": " ".join(clean_words),
+                "bbox": [round(min(lefts)), round(min(tops)), round(max(rights)), round(max(bottoms))],
+            })
+    return parsed_lines
+
+
 def extract_ocr_text_local(image_path: str, max_chars: int = 1500) -> str:
-    """Extract readable text locally via pytesseract (or WinRT OCR fallback) without network."""
+    """Extract readable text locally: Windows 11 built-in WinRT OCR first, pytesseract fallback second."""
     if not image_path or not os.path.isfile(image_path):
         return ""
+
+    winrt_lines = extract_winrt_ocr_lines(image_path, timeout=3.0)
+    if winrt_lines:
+        joined = "\n".join(item["text"] for item in winrt_lines if item.get("text"))
+        if joined.strip():
+            return joined.strip()[:max_chars]
+
     try:
         import pytesseract
         from PIL import Image
@@ -196,16 +404,26 @@ def extract_ocr_text_local(image_path: str, max_chars: int = 1500) -> str:
     return ""
 
 
-def _local_active_window_summary() -> str:
+def _local_active_window_summary(target_window: Optional[Dict[str, Any]] = None) -> str:
+    win = target_window if isinstance(target_window, dict) and target_window else _get_topmost_non_echo_window()
+    if win:
+        title = str(win.get("title") or "").strip()
+        app = str(win.get("app") or "").strip()
+        if title and app:
+            return f"{app} — {title}"
+        if title:
+            return title
     try:
         from brain.perception.active_window import get_active_window_info
         meta = get_active_window_info() or {}
         title = str(meta.get("title") or "").strip()
         app = str(meta.get("app") or "").strip()
+        if app.lower() in {"python", "pythonw"} or title.lower() in {"echo", "echo — ai assistant"}:
+            return ""
         if title and app:
-            return f"Active window: {title} ({app})"
+            return f"{app} — {title}"
         if title:
-            return f"Active window: {title}"
+            return title
     except Exception:
         pass
     return ""
@@ -252,8 +470,9 @@ def analyze_image_locally(
     question: str = "Describe what is on this screen concisely.",
     model: Optional[str] = None,
     host: str = OLLAMA_HOST,
+    target_window: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Analyze a local screenshot or image file strictly on-device via Ollama Vision or OCR fallback."""
+    """Analyze a local screenshot or image file strictly on-device via Ollama Vision or Windows WinRT OCR."""
     if not image_path or not os.path.isfile(image_path):
         return {
             "success": False,
@@ -266,6 +485,10 @@ def analyze_image_locally(
 
     q = str(question or "").strip() or "Describe what is on this screen concisely."
     chosen_model = model or detect_ollama_vision_model(host=host)
+    try:
+        win_label = _local_active_window_summary(target_window)
+    except TypeError:
+        win_label = _local_active_window_summary()
 
     if chosen_model:
         try:
@@ -277,58 +500,53 @@ def analyze_image_locally(
                 "backend": "ollama_vision",
                 "model": chosen_model,
                 "vision_available": True,
+                "window": win_label,
                 "image_path": image_path,
                 "ocr_text": "",
                 "summary": answer,
             }
         except Exception as exc:
             ocr_text = extract_ocr_text_local(image_path)
-            win_ctx = _local_active_window_summary()
             parts = [
                 f"Local vision model '{chosen_model}' failed ({type(exc).__name__}). No data was uploaded to the cloud."
             ]
+            if win_label:
+                parts.append(f"Window: {win_label}")
             if ocr_text:
                 parts.append(f"Local OCR text:\n{ocr_text}")
-            elif win_ctx:
-                parts.append(win_ctx)
             return {
                 "success": True,
                 "operation": "analyze_screen_local",
                 "backend": "local_ocr_fallback",
                 "model": chosen_model,
                 "vision_available": False,
+                "window": win_label,
                 "image_path": image_path,
                 "ocr_text": ocr_text,
                 "summary": "\n\n".join(parts),
             }
 
-    # No vision model installed in Ollama -> honest local OCR + active window fallback
+    # No vision model installed in Ollama -> Windows 11 built-in WinRT OCR + target window title
     ocr_text = extract_ocr_text_local(image_path)
-    win_ctx = _local_active_window_summary()
-    local_details = []
-    if win_ctx:
-        local_details.append(win_ctx)
     if ocr_text:
-        local_details.append(ocr_text)
-    if not local_details:
-        try:
-            from PIL import Image
-            with Image.open(image_path) as im:
-                local_details.append(f"Captured local image ({im.width}x{im.height} px), but no readable text was detected via OCR.")
-        except Exception:
-            local_details.append("Captured local image, but no readable text was detected via OCR.")
+        header = f"Screen ({win_label}):" if win_label else "Screen (Local OCR):"
+        concise_ocr = ocr_text[:900] + ("..." if len(ocr_text) > 900 else "")
+        summary = f"{header}\n{concise_ocr}"
+    else:
+        details = f"Active window: {win_label}" if win_label else "Active window detected on desktop"
+        summary = (
+            f"Screen ({win_label or 'Desktop'}):\n{details}.\n"
+            f"No local vision model is installed in Ollama yet (run 'ollama pull {_VISION_HINT_MODEL}' "
+            "for full local screen vision), and local OCR found no readable text in this view."
+        )
 
-    summary = (
-        f"No local vision model is installed in Ollama yet (run 'ollama pull {_VISION_HINT_MODEL}' "
-        f"for full local screen vision). Here is what I can read locally from text/OCR:\n"
-        + "\n".join(local_details)
-    )
     return {
         "success": True,
         "operation": "analyze_screen_local",
         "backend": "local_ocr_fallback",
         "model": None,
         "vision_available": False,
+        "window": win_label,
         "image_path": image_path,
         "ocr_text": ocr_text,
         "summary": summary,
@@ -340,10 +558,20 @@ def describe_screen_locally(
     hide_echo_window: bool = True,
     host: str = OLLAMA_HOST,
 ) -> str:
-    """Capture desktop screenshot locally and analyze via local Ollama Vision or local OCR fallback."""
+    """Capture topmost non-Echo window locally and analyze via Ollama Vision or Windows WinRT OCR."""
     try:
-        shot_path = capture_screen_local(hide_echo_window=hide_echo_window)
-        result = analyze_image_locally(shot_path, question=question, host=host)
+        target_win = _get_topmost_non_echo_window()
+        target_bbox = target_win.get("rect") if isinstance(target_win, dict) else None
+        try:
+            shot_path = capture_screen_local(hide_echo_window=hide_echo_window, bbox=target_bbox)
+        except TypeError:
+            shot_path = capture_screen_local(hide_echo_window=hide_echo_window)
+        result = analyze_image_locally(
+            shot_path,
+            question=question,
+            host=host,
+            target_window=target_win,
+        )
         result["operation"] = "describe_screen_locally"
         return json.dumps(result, ensure_ascii=False)
     except Exception as exc:
