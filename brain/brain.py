@@ -1366,6 +1366,50 @@ class Brain:
             )
         return reply
 
+    @staticmethod
+    def _should_expose_pilot_tool(user_message: str) -> bool:
+        """Expose run_pilot_task to the unified LLM loop ONLY for casual on-screen interaction requests."""
+        raw = " ".join(str(user_message or "").strip().split())
+        low = raw.lower()
+        if not low or "=== attachments ===" in low:
+            return False
+
+        from brain.ai.router import (
+            _is_conceptual_explanation_query,
+            _is_existing_result_filter_followup,
+            parse_casual_box_request,
+            parse_temp_box_leader_command,
+        )
+        if (
+            parse_casual_box_request(raw) > 0
+            or parse_temp_box_leader_command(raw) is not None
+            or _is_existing_result_filter_followup(raw)
+        ):
+            return False
+
+        low_clean = re.sub(r"[^\w\s]", "", low).strip()
+        if _is_conceptual_explanation_query(low_clean):
+            return False
+        if re.search(
+            r"\b(?:box|boxes|boox|chatbox|echochat|echochats|brightness|volume|battery|wi-?fi|bluetooth|"
+            r"movies?|pdfs?|drives?|storage|startup\s+apps|feeling\s+down|mood\s+is\s+down|server\s+go\s+down|"
+            r"what\s+do\s+you\s+know|remember\s+that|favorite)\b",
+            low_clean,
+        ):
+            return False
+        if re.match(r"^(?:who|what|why|when|where|how\s+many|how\s+much|how\s+do\s+i|how\s+does|tell\s+me\s+about)\b", low_clean):
+            return False
+
+        return bool(
+            re.search(
+                r"\b(?:click|tap|press|type|scroll|page\s+down|page\s+up|go\s+(?:down|up|back|forward)|"
+                r"move\s+(?:down|up)|new\s+tab|address\s+bar|search\s+bar|hit\s+(?:that|the|enter)|"
+                r"refresh|reload|select|choose|checkbox|dropdown|button|link|menu|field|webpage|"
+                r"on\s+screen|on\s+my\s+screen|on\s+this\s+page|in\s+chrome|in\s+edge|in\s+notepad|in\s+browser|pilot)\b",
+                low_clean,
+            )
+        )
+
     def _select_unified_tools(self, user_message: str, assessment, *, is_standalone_greeting: bool = False, personal_query: bool = False) -> list:
         """Select a compact, safe tool subset for conversational follow-ups without bloating pure greetings."""
         from brain.cognition.intent_classifier import Intent
@@ -1382,7 +1426,7 @@ class Brain:
         from brain.ai.router import _is_existing_result_filter_followup
 
         is_filter_followup = _is_existing_result_filter_followup(user_message)
-        unified_names = (
+        unified_names = [
             "scan_user_files_by_category",
             "search_files_anywhere",
             "browse_folder",
@@ -1402,7 +1446,15 @@ class Brain:
             "set_power_mode",
             "set_screen_timeout",
             "open_windows_settings",
-        )
+        ]
+        if self._should_expose_pilot_tool(user_message) and "run_pilot_task" in TOOL_FUNCTIONS:
+            unified_names.append("run_pilot_task")
+            try:
+                from execution.pilot_mode import set_pilot_ai_router
+                if getattr(self, "ai", None) is not None:
+                    set_pilot_ai_router(self.ai)
+            except Exception:
+                pass
         rescan_tools = {
             "scan_user_files_by_category",
             "get_startup_apps",
