@@ -380,12 +380,12 @@ def extract_winrt_ocr_lines(image_path: str, timeout: float = 3.0) -> List[Dict[
     return parsed_lines
 
 
-def extract_ocr_text_local(image_path: str, max_chars: int = 1500) -> str:
+def extract_ocr_text_local(image_path: str, max_chars: int = 1500, timeout: float = 3.0) -> str:
     """Extract readable text locally: Windows 11 built-in WinRT OCR first, pytesseract fallback second."""
     if not image_path or not os.path.isfile(image_path):
         return ""
 
-    winrt_lines = extract_winrt_ocr_lines(image_path, timeout=3.0)
+    winrt_lines = extract_winrt_ocr_lines(image_path, timeout=timeout)
     if winrt_lines:
         joined = "\n".join(item["text"] for item in winrt_lines if item.get("text"))
         if joined.strip():
@@ -402,6 +402,59 @@ def extract_ocr_text_local(image_path: str, max_chars: int = 1500) -> str:
     except Exception:
         pass
     return ""
+
+
+def capture_active_screen_context_local(max_chars: int = 2500, ocr_timeout: float = 3.0) -> str:
+    """Read topmost non-Echo window + local WinRT OCR text on-device and scrub before returning."""
+    try:
+        target_win = _get_topmost_non_echo_window() or {}
+    except Exception:
+        target_win = {}
+    if not isinstance(target_win, dict) or not target_win:
+        return ""
+
+    win_title = str(target_win.get("title") or "").strip()
+    app_name = str(target_win.get("app") or "").strip()
+    if not win_title and not app_name:
+        return ""
+
+    # Never capture or OCR password managers, UAC prompts, or banking/payment screens.
+    try:
+        from execution.pilot_screen import detect_sensitive_context
+        blocked, _reason = detect_sensitive_context(win_title, "", [])
+        if blocked:
+            return ""
+    except Exception:
+        pass
+
+    ocr_text = ""
+    try:
+        bbox = target_win.get("rect")
+        try:
+            shot_path = capture_screen_local(hide_echo_window=True, bbox=bbox)
+        except TypeError:
+            shot_path = capture_screen_local(hide_echo_window=True)
+        if shot_path:
+            ocr_text = extract_ocr_text_local(
+                shot_path,
+                max_chars=max(500, int(max_chars)),
+                timeout=ocr_timeout,
+            )
+    except Exception:
+        ocr_text = ""
+
+    win_label = f"{app_name} — {win_title}" if (app_name and win_title) else (win_title or app_name)
+    try:
+        from brain.ai.privacy_scrubber import scrub_text_for_cloud
+        safe_win = scrub_text_for_cloud(win_label) if win_label else ""
+        safe_ocr = scrub_text_for_cloud(ocr_text) if ocr_text else ""
+    except Exception:
+        safe_win = win_label
+        safe_ocr = ocr_text
+
+    body = safe_ocr.strip() if safe_ocr and safe_ocr.strip() else "(no readable OCR text detected)"
+    block = f"=== ACTIVE SCREEN CONTEXT (LOCAL OCR) ===\nWindow: {safe_win}\nOn-screen text:\n{body}"
+    return block[:max(600, int(max_chars))]
 
 
 def _local_active_window_summary(target_window: Optional[Dict[str, Any]] = None) -> str:

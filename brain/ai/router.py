@@ -162,6 +162,96 @@ def _is_conceptual_explanation_query(prompt_clean: str) -> bool:
     return bool(normalized and _CONCEPTUAL_EXPLANATION_PATTERN.match(normalized))
 
 
+_DEICTIC_SCREEN_OBJECT_RE = re.compile(
+    r"\bthis\s+(?:mail|e-?mail|message|msg|page|site|website|link|url|error|bug|traceback|exception|"
+    r"code|screen|tab|post|tweet|chat|dm|text|doc|pdf|alert|warning|popup|notification|offer|job)\b",
+    re.IGNORECASE,
+)
+_DEICTIC_SCREEN_PREDICATE_RE = re.compile(
+    r"\b(?:"
+    r"is\s+this\s+(?:legit|real|fake|scam|a\s+scam|spam|phishing|safe|malicious|true)"
+    r"|what\s+(?:do\s+i\s+do|should\s+i\s+do)\s+with\s+this"
+    r"|(?:explain|summarize|check|verify|review|translate|fix|analyse|analyze)\s+this"
+    r")\b",
+    re.IGNORECASE,
+)
+_READONLY_LOOKUP_RE = re.compile(
+    r"^(?:"
+    r"how\s+(?:many|much)\b"
+    r"|what(?:'s|s|\s+is|\s+are)\s+(?:on\s+(?:my|the)\s+screen|in\s+(?:my\s+)?clipboard|my\s+(?:battery|brightness|volume|ram|cpu|storage|specs?|ip|hostname|path|wifi|bluetooth))"
+    r"|(?:list|show|what|which)\s+(?:all\s+|currently\s+open\s+)?(?:chrome\s+|edge\s+|brave\s+|firefox\s+|browser\s+)?tabs\b"
+    r"|is\s+(?:my\s+)?(?:wi-?fi|bluetooth|battery\s+saver|night\s+light|dark\s+mode|it)\s+(?:on|off|muted|charging|connected)"
+    r"|which\s+(?:of\s+)?(?:those|these|them)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def needs_active_screen_context(text: str) -> bool:
+    """Return True when the user asks about something currently visible on screen ('this mail', 'is this legit?', etc.)."""
+    raw = " ".join(str(text or "").strip().split())
+    if not raw or "=== ATTACHMENTS ===" in raw or raw.startswith("[Replying to "):
+        return False
+    low = raw.lower()
+    if re.match(
+        r"^(?:scroll|go\s+(?:down|up|back|forward)|move\s+(?:down|up)|page\s+(?:down|up)|"
+        r"refresh|reload|click|type|open|delete|remove|close|save|remember|reply\s+to)\b",
+        low,
+    ):
+        return False
+    if _DEICTIC_SCREEN_OBJECT_RE.search(low) or _DEICTIC_SCREEN_PREDICATE_RE.search(low):
+        return True
+    low_clean = re.sub(r"[^\w\s]", "", low).strip()
+    if re.fullmatch(r"(?:so\s+)?(?:what(?:'s|s|\s+is)\s+this|what\s+does\s+this\s+mean)", low_clean):
+        return True
+    return False
+
+
+def is_pure_question_not_action(text: str) -> bool:
+    """Return True for explanatory, capability, or advice questions that MUST NOT run mutating OS/Pilot actions."""
+    raw = " ".join(str(text or "").strip().split())
+    if not raw or "=== ATTACHMENTS ===" in raw:
+        return False
+    low = raw.lower()
+    low_clean = re.sub(r"[^\w\s]", "", low).strip()
+    if not low_clean:
+        return False
+
+    # Never suppress genuine read-only lookups or deictic/wingman Q&A
+    if _READONLY_LOOKUP_RE.match(low_clean):
+        return False
+    if needs_active_screen_context(raw):
+        return False
+
+    if _is_conceptual_explanation_query(low_clean):
+        return True
+
+    # Explanatory / consequence / advice / 'how do I' questions
+    if re.match(
+        r"^(?:why|should\s+i|would\s+(?:it|that|this)|what\s+(?:happens|would\s+happen)\s+if|"
+        r"is\s+it\s+safe\s+to|could\s+i|how\s+do\s+i|how\s+can\s+i|how\s+would\s+i|how\s+to)\b",
+        low_clean,
+    ):
+        return True
+
+    # Capability questions ("can you scroll in chrome?", "does echo support dark mode?")
+    if re.match(r"^(?:does\s+(?:echo|windows|it)|do\s+you|are\s+you\s+able\s+to|can\s+echo)\b", low_clean):
+        return True
+
+    if (
+        raw.endswith("?")
+        and re.match(
+            r"^can\s+(?:you|u)\s+(?:scroll|click|type|kill|close|mute|unmute|dim|brighten|restart|reboot|shut\s*down|lock|sleep|open|delete)\b",
+            low_clean,
+        )
+        and "for me" not in low_clean
+        and "right now" not in low_clean
+    ):
+        return True
+
+    return False
+
+
 def _is_echo_self_resource_query(prompt_clean: str) -> bool:
     """Detect questions about Echo's own RAM/CPU/memory/model usage rather than overall laptop specs."""
     normalized = " ".join(str(prompt_clean or "").lower().split())
@@ -2323,6 +2413,8 @@ class AIRouter:
 
     def _try_hardware_control_route(self, prompt: str, p: str, p_clean: str):
         """Route explicit or natural casual brightness, volume/mute, Bluetooth, and Wi-Fi control commands."""
+        if is_pure_question_not_action(prompt):
+            return None
         norm = " ".join(p_clean.split())
         norm_casual = re.sub(r"^(?:alr|alright|oki|ok|okay|yo|hey|bro)\s+", "", norm).strip()
 
@@ -2484,6 +2576,8 @@ class AIRouter:
 
     def _try_power_control_route(self, prompt: str, p: str, p_clean: str):
         """Route Windows PC power/session controls (distinct from Echo self-restart!)."""
+        if is_pure_question_not_action(prompt):
+            return None
         norm = re.sub(r"\blappy?\b", "laptop", " ".join(p_clean.split()))
         if _is_self_restart_command(norm):
             return None
@@ -2905,6 +2999,8 @@ class AIRouter:
 
     def _try_pilot_route(self, prompt: str, p: str, p_clean: str):
         """Route natural or explicit Safe Pilot GUI commands cleanly without hijacking boxes, tabs, or chat."""
+        if is_pure_question_not_action(prompt) or needs_active_screen_context(prompt):
+            return None
         raw = " ".join(str(prompt or "").strip().split())
         norm = " ".join(str(p_clean or "").lower().split())
         if not raw or not norm:
@@ -3059,8 +3155,10 @@ class AIRouter:
         ):
             return self._run_windows_tool("read_clipboard_text", {}), ["read_clipboard_text"]
 
+        is_pure_q = is_pure_question_not_action(prompt)
+
         # Safe local close_application ("close notepad", "kill notepad", "shut down spotify"; never boxes/tabs/PC/protected OS)
-        m_close_app = re.fullmatch(
+        m_close_app = None if is_pure_q else re.fullmatch(
             r"(?:please\s+)?(?:close|quit|exit|kill|shut\s+down)\s+(?:the\s+)?(.+?)(?:\s+app(?:lication)?)?[.!?]*",
             prompt.strip(),
             re.IGNORECASE,
@@ -3110,7 +3208,7 @@ class AIRouter:
         if _is_echo_self_resource_query(p_clean):
             return self._run_windows_tool("get_echo_self_status", {}), ["get_echo_self_status"]
 
-        is_conceptual = _is_conceptual_explanation_query(p_clean)
+        is_conceptual = _is_conceptual_explanation_query(p_clean) or is_pure_question_not_action(prompt)
 
         if "screen resolution" in p or "refresh rate" in p or "scale factor" in p:
             if not is_conceptual:
