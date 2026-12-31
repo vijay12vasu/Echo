@@ -2080,3 +2080,25 @@ def stop_pilot_task() -> str:
         return _result("stop_pilot_task", stopped=stopped, summary=msg)
     except Exception as exc:
         return _error("stop_pilot_task", "pilot_failed", exc)
+
+
+def pause_pilot_task() -> str:
+    """Pause the currently running Safe Pilot GUI automation task."""
+    try:
+        from execution.pilot_mode import pause_active_pilot
+        paused = pause_active_pilot()
+        msg = "Paused active Pilot task." if paused else "No Pilot task is currently running."
+        return _result("pause_pilot_task", paused=paused, summary=msg)
+    except Exception as exc:
+        return _error("pause_pilot_task", "pilot_failed", exc)
+
+
+def resume_pilot_task() -> str:
+    """Resume the currently paused Safe Pilot GUI automation task."""
+    try:
+        from execution.pilot_mode import resume_active_pilot
+        resumed = resume_active_pilot()
+        msg = "Resumed Pilot task." if resumed else "No paused Pilot task is currently running."
+        return _result("resume_pilot_task", resumed=resumed, summary=msg)
+    except Exception as exc:
+        return _error("resume_pilot_task", "pilot_failed", exc)

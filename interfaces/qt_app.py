@@ -531,6 +531,7 @@ class EchoUIController(QObject):
                 on_cursor=self.bridge.pilot_cursor_signal.emit,
                 on_hide=self.bridge.pilot_hide_signal.emit,
                 on_finished=self.bridge.pilot_finished_signal.emit,
+                on_abort=self.bridge.pilot_hide_signal.emit,
             )
         except Exception as exc:
             print(f"[EchoUI] Pilot overlay integration unavailable: {type(exc).__name__}")
@@ -704,11 +705,28 @@ class EchoUIController(QObject):
     def _ensure_pilot_overlays(self):
         if self.pilot_pill is None or self.pilot_cursor_marker is None:
             from interfaces.qt_pilot_overlay import PilotCursorMarker, PilotStatusPill
-            from execution.pilot_mode import stop_active_pilot
             if self.pilot_pill is None:
-                self.pilot_pill = PilotStatusPill(stop_callback=lambda: stop_active_pilot("Stopped via Pilot STOP pill."))
+                self.pilot_pill = PilotStatusPill(
+                    stop_callback=self._stop_pilot_from_pill,
+                    pause_callback=self._toggle_pilot_pause,
+                )
             if self.pilot_cursor_marker is None:
                 self.pilot_cursor_marker = PilotCursorMarker()
+
+    def _toggle_pilot_pause(self):
+        try:
+            from execution.pilot_mode import toggle_pause_active_pilot
+            return toggle_pause_active_pilot()
+        except Exception:
+            return False
+
+    def _stop_pilot_from_pill(self):
+        self._hide_pilot_overlays()
+        try:
+            from execution.pilot_mode import stop_active_pilot
+            stop_active_pilot("Stopped via Pilot End button.")
+        except Exception:
+            pass
 
     def _show_pilot_status_overlay(self, text: str):
         if not text:

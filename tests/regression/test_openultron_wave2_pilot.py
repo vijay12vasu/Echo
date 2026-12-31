@@ -212,13 +212,17 @@ def test_pilot_sensitive_context_hard_blocks_without_clicking_or_typing():
 
 
 def test_pilot_emergency_kill_switch_esc_mouse_and_stop_pill():
-    # 1. Double-Esc within 0.6s aborts immediately
-    mon_esc = pilot_mod.PilotSafetyMonitor(double_esc_window_s=0.6)
-    assert mon_esc.poll_once(now=10.0, esc_state=0x8000, cursor_pos=(0, 0)) is False  # 1st down
-    assert mon_esc.poll_once(now=10.05, esc_state=0x0000, cursor_pos=(0, 0)) is False  # up
-    assert mon_esc.poll_once(now=10.2, esc_state=0x8000, cursor_pos=(0, 0)) is True   # 2nd down
+    # 1. Single-Esc (held 0x8000 OR latched 0x0001) aborts immediately and triggers on_abort
+    abort_signals = []
+    mon_esc = pilot_mod.PilotSafetyMonitor(on_abort=lambda: abort_signals.append("abort"))
+    assert mon_esc.poll_once(now=10.0, esc_state=0x8000, cursor_pos=(0, 0)) is True
     assert mon_esc.abort_event.is_set()
     assert "Esc" in mon_esc.abort_reason
+    assert abort_signals == ["abort"]
+
+    mon_latch = pilot_mod.PilotSafetyMonitor()
+    assert mon_latch.poll_once(now=10.0, esc_state=0x0001, cursor_pos=(0, 0)) is True
+    assert mon_latch.abort_event.is_set()
 
     # 2. Physical mouse move > 45 px aborts immediately
     mon_mouse = pilot_mod.PilotSafetyMonitor(mouse_threshold_px=45.0)
@@ -228,14 +232,16 @@ def test_pilot_emergency_kill_switch_esc_mouse_and_stop_pill():
     assert mon_mouse.abort_event.is_set()
     assert "mouse" in mon_mouse.abort_reason.lower()
 
-    # 3. PilotStatusPill STOP button aborts live PilotController without touching clicks
+    # 3. PilotStatusPill End button hides pill immediately and aborts live PilotController
     _ensure_qapp()
     ctrl = pilot_mod.PilotController(max_steps=5)
-    pill = PilotStatusPill(stop_callback=lambda: ctrl.stop("Stopped via Pilot STOP pill."))
+    pill = PilotStatusPill(stop_callback=lambda: ctrl.stop("Stopped via Pilot End pill."))
+    pill.show_status("Pilot • Testing")
     clicks = []
 
     def _planner_clicks_after_stop(**_kw):
         pill.stop_btn.click()
+        assert pill.isVisible() is False
         return {"action": "click_element", "id": 1}
 
     res = ctrl.run(
@@ -345,7 +351,7 @@ def test_pilot_routing_isolation_from_browser_movies_brightness_clipboard_and_bo
     assert pilot_calls == ["click search bar and type echo"]
 
 
-def test_pilot_scroll_focuses_targets_safe_content_area_and_releases_lock():
+def test_pilot_scroll_focuses_targets_safe_content_area_and_releases_lock(monkeypatch):
     # Echo's visible window sits over the default 60%, 50% center (600, 400) inside Chrome's rect
     chrome_rect = (0, 0, 1200, 900)
     echo_rects = [(550, 350, 900, 600)]
@@ -353,6 +359,9 @@ def test_pilot_scroll_focuses_targets_safe_content_area_and_releases_lock():
     assert pt is not None
     assert 0 <= pt[0] <= 1200 and 0 <= pt[1] <= 900
     assert not (550 <= pt[0] <= 900 and 350 <= pt[1] <= 600)
+
+    monkeypatch.setattr(pilot_mod, "_get_cursor_pos_win", lambda: pt)
+    monkeypatch.setattr(pilot_mod, "_esc_async_state_win", lambda: 0)
 
     focused = []
     moved = []
@@ -381,7 +390,9 @@ def test_pilot_scroll_focuses_targets_safe_content_area_and_releases_lock():
     assert res["steps_executed"] == 1
     assert focused == ["chrome"]
     assert moved == [pt]
-    assert scrolled == [("down", 5, pt[0], pt[1])]
+    assert len(scrolled) == 4
+    assert all(s[0] == "down" and (s[2], s[3]) == pt for s in scrolled)
+    assert sum(abs(s[1]) for s in scrolled) >= 1200
     assert hidden == ["hide"]
     assert pilot_mod.get_active_pilot_controller() is None
 
@@ -516,3 +527,286 @@ def test_failed_tool_json_responses_never_leak_raw_json(monkeypatch):
     assert not clip_fail.strip().startswith("{")
     assert '"success"' not in clip_fail
     assert "Clipboard access temporarily denied." in clip_fail
+
+
+def test_pilot_natural_triggers_without_prefix_and_strict_exclusions(monkeypatch):
+    b = _make_brain()
+    tools_mod = __import__("brain.ai.tools", fromlist=["TOOL_FUNCTIONS"])
+    calls = []
+
+    for tname in ("run_pilot_task", "pause_pilot_task", "resume_pilot_task", "stop_pilot_task"):
+        def _make_stub(name):
+            def _stub(**kwargs):
+                calls.append((name, kwargs))
+                return json.dumps({"success": True, "summary": f"Stub {name}"})
+            return _stub
+        monkeypatch.setitem(tools_mod.TOOL_FUNCTIONS, tname, _make_stub(tname))
+
+    b.tool_executor = ToolExecutor()
+    b.ai.tool_executor = b.tool_executor
+
+    # Natural triggers WITHOUT "pilot:" must route cleanly to Pilot
+    natural_scroll_and_gui = [
+        "scroll down",
+        "scroll up",
+        "scroll down in chrome",
+        "scroll up in notepad",
+        "scroll down more",
+        "scroll down a little",
+        "scroll to bottom",
+        "scroll to top",
+        "click the search bar and type echo",
+        "type hello in notepad",
+        "click on Save in Notepad",
+    ]
+    for q in natural_scroll_and_gui:
+        calls.clear()
+        b.ai.generate = MagicMock(return_value="should not use LLM")
+        res = b.ai._deterministic_route(q)
+        assert res is not None, f"Expected natural Pilot route for {q!r}"
+        assert calls and calls[0][0] == "run_pilot_task", f"Expected run_pilot_task for {q!r}, got {calls}"
+
+    # Explicit Pilot pause/resume/end control commands
+    for q, expected_tool in [
+        ("pause pilot", "pause_pilot_task"),
+        ("resume pilot", "resume_pilot_task"),
+        ("end pilot", "stop_pilot_task"),
+        ("stop pilot", "stop_pilot_task"),
+    ]:
+        calls.clear()
+        res = b.ai._deterministic_route(q)
+        assert res is not None and calls == [(expected_tool, {})], (q, calls)
+
+    # Bare pause/resume/stop/end must NOT hijack Pilot when NO Pilot task is active
+    pilot_mod._ACTIVE_PILOT_CONTROLLER = None
+    for q in ("pause", "resume", "stop", "end"):
+        res_idle = b.ai._try_pilot_route(q, q, q)
+        assert res_idle is None, f"Bare {q!r} should not match Pilot when idle"
+
+    # Bare pause/resume/stop/end MUST control Pilot when a Pilot task IS active
+    fake_ctrl = pilot_mod.PilotController()
+    pilot_mod._ACTIVE_PILOT_CONTROLLER = fake_ctrl
+    try:
+        for q, expected_tool in [
+            ("pause", "pause_pilot_task"),
+            ("resume", "resume_pilot_task"),
+            ("stop", "stop_pilot_task"),
+            ("end", "stop_pilot_task"),
+        ]:
+            calls.clear()
+            res_active = b.ai._deterministic_route(q)
+            assert res_active is not None and calls == [(expected_tool, {})], (q, calls)
+    finally:
+        pilot_mod._ACTIVE_PILOT_CONTROLLER = None
+
+    # Conceptual, Start button, Echo boxes, Chrome tabs, hardware, clipboard, screen, basic open/close MUST stay excluded
+    excluded = [
+        "how do I scroll in python?",
+        "what does click mean?",
+        "Click the Start button.",
+        "create 2 box",
+        "close all box",
+        "delete unused echochats",
+        "list browser tabs",
+        "set brightness to 50",
+        "what's in my clipboard?",
+        "what's on my screen?",
+        "open chrome",
+        "close notepad",
+    ]
+    for q in excluded:
+        calls.clear()
+        p_low = q.lower().strip()
+        p_clean = "".join(ch for ch in p_low if ch.isalnum() or ch.isspace())
+        assert b.ai._try_pilot_route(q, p_low, p_clean) is None, f"Should exclude {q!r} from Pilot"
+
+
+def test_pilot_scroll_distances_edge_keys_and_mid_burst_abort():
+    # A little -> ~480 units (2 bursts x 240); More -> ~3000 units (6 bursts x 500)
+    little_scrolled = []
+    more_scrolled = []
+    edge_keys = []
+
+    res_little = pilot_mod.PilotController().run(
+        "scroll down a little",
+        focus_fn=lambda _a: True,
+        inspector_fn=lambda **_kw: {"success": True, "window_title": "Chrome", "app": "chrome", "url": "", "rect": (0, 0, 1000, 800), "elements": []},
+        echo_rects_fn=lambda: [],
+        move_fn=lambda _x, _y: None,
+        scroll_fn=lambda d, u, x=None, y=None: little_scrolled.append((d, u)),
+        start_monitor=False,
+    )
+    assert res_little["success"] is True
+    assert 400 <= sum(u for _, u in little_scrolled) <= 600
+
+    res_more = pilot_mod.PilotController().run(
+        "scroll down more in chrome",
+        focus_fn=lambda _a: True,
+        inspector_fn=lambda **_kw: {"success": True, "window_title": "Chrome", "app": "chrome", "url": "", "rect": (0, 0, 1000, 800), "elements": []},
+        echo_rects_fn=lambda: [],
+        move_fn=lambda _x, _y: None,
+        scroll_fn=lambda d, u, x=None, y=None: more_scrolled.append((d, u)),
+        start_monitor=False,
+    )
+    assert res_more["success"] is True
+    assert sum(u for _, u in more_scrolled) >= 2500
+
+    res_edge = pilot_mod.PilotController().run(
+        "scroll to bottom",
+        focus_fn=lambda _a: True,
+        inspector_fn=lambda **_kw: {"success": True, "window_title": "Chrome", "app": "chrome", "url": "", "rect": (0, 0, 1000, 800), "elements": []},
+        echo_rects_fn=lambda: [],
+        move_fn=lambda _x, _y: None,
+        key_fn=lambda k: edge_keys.append(k) or "OK",
+        start_monitor=False,
+    )
+    assert res_edge["success"] is True
+    assert edge_keys == ["ctrl+end"]
+
+    # Mid-burst single-Esc abort stops remaining bursts immediately
+    burst_ctrl = pilot_mod.PilotController()
+    aborted_bursts = []
+
+    def _scroll_and_abort(d, u, x=None, y=None):
+        aborted_bursts.append((d, u))
+        if len(aborted_bursts) == 1:
+            burst_ctrl.monitor.poll_once(esc_state=0x8000, cursor_pos=(0, 0))
+
+    res_mid_abort = burst_ctrl.run(
+        "scroll down more",
+        focus_fn=lambda _a: True,
+        inspector_fn=lambda **_kw: {"success": True, "window_title": "Chrome", "app": "chrome", "url": "", "rect": (0, 0, 1000, 800), "elements": []},
+        echo_rects_fn=lambda: [],
+        move_fn=lambda _x, _y: None,
+        scroll_fn=_scroll_and_abort,
+        start_monitor=False,
+    )
+    assert res_mid_abort["success"] is False
+    assert res_mid_abort.get("aborted") is True
+    assert len(aborted_bursts) == 1
+
+
+def test_pilot_pause_resume_and_end_pill_controls():
+    import threading
+    import time
+
+    _ensure_qapp()
+    statuses = []
+    hidden = []
+    ctrl = pilot_mod.PilotController(max_steps=5, total_timeout_s=2.0)
+
+    # Wire real PilotStatusPill Pause/Resume & End buttons against ctrl
+    pill = PilotStatusPill(
+        pause_callback=ctrl.toggle_pause,
+        stop_callback=lambda: (ctrl.stop("Ended via pill."), hidden.append("pill_hide")),
+    )
+    step_gate = threading.Event()
+    paused_by_main = threading.Event()
+    result_box = {}
+    clicks = []
+
+    def _inspector(**_kw):
+        return {
+            "success": True,
+            "window_title": "Chrome",
+            "app": "chrome",
+            "url": "https://example.com",
+            "rect": (0, 0, 1000, 800),
+            "elements": [{"id": 1, "name": "Next", "control_type": "Button", "bbox": [100, 100, 180, 140], "is_password": False}],
+        }
+
+    step_calls = 0
+
+    def _planner(**_kw):
+        nonlocal step_calls
+        step_calls += 1
+        if step_calls == 1:
+            return {"action": "click_element", "id": 1}
+        return {"action": "done", "summary": "Completed after resume."}
+
+    def _click(*args, **kwargs):
+        clicks.append(args)
+        step_gate.set()
+        paused_by_main.wait(timeout=2.0)
+        return "Clicked"
+
+    t = threading.Thread(
+        target=lambda: result_box.update(
+            ctrl.run(
+                "click Next then done",
+                inspector_fn=_inspector,
+                planner_fn=_planner,
+                click_fn=_click,
+                on_status=lambda s: statuses.append(s),
+                on_hide=lambda: hidden.append("ctrl_hide"),
+                start_monitor=False,
+            )
+        ),
+        daemon=True,
+    )
+    t.start()
+    assert step_gate.wait(timeout=3.0)
+
+    # Pause from Qt main thread via pill button before step 2 starts
+    pill.pause_btn.click()
+    paused_by_main.set()
+    time.sleep(0.05)
+
+    # While paused: pill says "Resume", mouse movement does NOT abort, and deadline hasn't expired
+    assert ctrl.is_paused is True
+    assert pill.pause_btn.text() == "Resume"
+    ctrl.monitor.mark_expected_cursor(140, 120)
+    assert ctrl.monitor.poll_once(esc_state=0, cursor_pos=(800, 700)) is False
+    before_deadline = ctrl.deadline_at
+
+    # Wait briefly, then click Resume on pill -> extends deadline and completes step 2
+    time.sleep(0.08)
+    pill.pause_btn.click()
+    t.join(timeout=3.0)
+    assert result_box.get("success") is True
+    assert ctrl.deadline_at > before_deadline
+    assert pill.pause_btn.text() == "Pause"
+    assert any(s.startswith("Paused") for s in statuses)
+    assert pilot_mod.get_active_pilot_controller() is None
+
+    # Test End while paused wakes immediately and releases active lock
+    ctrl2 = pilot_mod.PilotController(max_steps=4, total_timeout_s=5.0)
+    pill2 = PilotStatusPill(
+        pause_callback=ctrl2.toggle_pause,
+        stop_callback=lambda: ctrl2.stop("Ended while paused."),
+    )
+    pill2.show_status("Paused • Testing")
+    gate2 = threading.Event()
+    res2_box = {}
+
+    def _planner_pause(**_kw):
+        ctrl2.pause()
+        gate2.set()
+        return {"action": "done", "summary": "Should not reach"}
+
+    t2 = threading.Thread(
+        target=lambda: res2_box.update(
+            ctrl2.run(
+                "click Next",
+                inspector_fn=_inspector,
+                planner_fn=_planner_pause,
+                on_status=lambda s: statuses.append(s),
+                on_hide=lambda: hidden.append("end_hide"),
+                start_monitor=False,
+            )
+        ),
+        daemon=True,
+    )
+    t2.start()
+    assert gate2.wait(timeout=3.0)
+    time.sleep(0.05)
+    assert ctrl2.is_paused is True
+    pill2.stop_btn.click()
+    assert pill2.isVisible() is False
+    t2.join(timeout=2.0)
+    pill.close()
+    pill2.close()
+    assert res2_box.get("success") is False
+    assert res2_box.get("aborted") is True
+    assert "end_hide" in hidden
+    assert pilot_mod.get_active_pilot_controller() is None

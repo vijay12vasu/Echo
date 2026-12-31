@@ -164,7 +164,7 @@ class CapabilityRegistry:
             category=CapabilityCategory.GUI_AUTOMATION,
             description="Safe UIA+OCR desktop Pilot automation, mouse and keyboard control, UI inspection.",
             tools=[
-                "run_pilot_task", "stop_pilot_task",
+                "run_pilot_task", "stop_pilot_task", "pause_pilot_task", "resume_pilot_task",
                 "click_at", "drag_to", "type_text", "press_key", "hotkey",
                 "inspect_active_window_ui", "click_ui_element", "type_into_ui_element"
             ],
