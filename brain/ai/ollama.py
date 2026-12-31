@@ -158,6 +158,23 @@ class OllamaModel(BaseModel):
 
         return strip_think_tags(response["message"]["content"])
 
+    def describe_with_image(
+        self,
+        prompt: str,
+        image_path: str,
+        model: str = None,
+        timeout: float = None,
+    ) -> dict:
+        """Inspect a local image strictly through local Ollama Vision (with local OCR fallback)."""
+        del timeout
+        from execution.screen_vision import analyze_image_locally
+        return analyze_image_locally(
+            image_path=image_path,
+            question=prompt,
+            model=model,
+            host=self.HOST,
+        )
+
     def generate_stream(self, prompt: str, on_chunk=None, timeout: float = None, messages: list = None):
         """Stream response deltas from Ollama while stripping any `<think>` blocks."""
         if ollama is None:

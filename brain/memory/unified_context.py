@@ -403,6 +403,52 @@ class UnifiedMemoryContextBuilder:
 
         return retrieved_history
 
+    def _format_recent_tool_list_context(self, *, is_online: bool) -> str:
+        """Provide recent structured list items so analytical follow-ups never need to rescan disk."""
+        conv = getattr(self.memory, "conversation", None) if self.memory else None
+        if not conv or not hasattr(conv, "latest_tool_result"):
+            return ""
+        try:
+            latest = conv.latest_tool_result(list_result=True) or conv.latest_tool_result(list_result=None)
+        except Exception:
+            return ""
+        if not isinstance(latest, dict):
+            return ""
+        snap = latest.get("result") or {}
+        if not isinstance(snap, dict) or not snap.get("success", True):
+            return ""
+        op = str(snap.get("operation") or "")
+        entities = snap.get("entities") or []
+        if op not in {
+            "scan_user_files_by_category", "get_startup_apps", "list_startup_programs",
+            "browse_folder", "search_files_anywhere", "analyze_drive_storage", "chrome_list_tabs",
+        } or not entities:
+            return ""
+        max_items = 60 if is_online else 20
+        cap_chars = 3500 if is_online else 1200
+        lines = []
+        for idx, item in enumerate(entities[:max_items], 1):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            meta = item.get("metadata") or {}
+            extra_bits = []
+            if meta.get("size_bytes"):
+                gb = float(meta["size_bytes"]) / (1024 ** 3)
+                extra_bits.append(f"{gb:.2f} GB" if gb >= 1.0 else f"{float(meta['size_bytes']) / (1024 ** 2):.1f} MB")
+            if meta.get("source"):
+                extra_bits.append(str(meta["source"]))
+            if item.get("path"):
+                extra_bits.append(str(item["path"]))
+            suffix = f" ({', '.join(extra_bits)})" if extra_bits else ""
+            lines.append(f"{idx}. {name}{suffix}")
+        if not lines:
+            return ""
+        rendered = "\n".join(lines)[:cap_chars]
+        return f"=== LATEST TOOL LIST DATA ({op}) ===\n{rendered}"
+
     def _assemble_context(
         self,
         user_message: str,
@@ -648,6 +694,10 @@ class UnifiedMemoryContextBuilder:
         if ctx["retrieved_history"]:
             parts.append("=== RELEVANT PAST CONVERSATIONS (RETRIEVED) ===\n" + "\n".join(ctx["retrieved_history"]))
 
+        tool_list_ctx = self._format_recent_tool_list_context(is_online=is_online_budget)
+        if tool_list_ctx:
+            parts.append(tool_list_ctx)
+
         if ctx["extra_context"]:
             parts.append(ctx["extra_context"])
 
@@ -695,6 +745,9 @@ class UnifiedMemoryContextBuilder:
         system_parts: List[str] = list(ctx["head_parts"])
         if ctx["retrieved_history"]:
             system_parts.append("=== RELEVANT PAST CONVERSATIONS (RETRIEVED) ===\n" + "\n".join(ctx["retrieved_history"]))
+        tool_list_ctx = self._format_recent_tool_list_context(is_online=ctx["is_online_budget"])
+        if tool_list_ctx:
+            system_parts.append(tool_list_ctx)
         system_parts.append(ctx["guidance_block"])
 
         messages: List[Dict[str, str]] = [

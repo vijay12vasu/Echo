@@ -31,7 +31,8 @@ _CLOUD_PROVIDER_SET = frozenset(_CLOUD_PROVIDERS)
 
 def _redact_api_keys(text: str) -> str:
     from config.settings import GROQ_API_KEY, CEREBRAS_API_KEY, GEMINI_API_KEY
-    out = str(text or "")
+    from brain.ai.privacy_scrubber import scrub_text_for_cloud
+    out = scrub_text_for_cloud(str(text or ""))
     for secret in (GROQ_API_KEY, CEREBRAS_API_KEY, GEMINI_API_KEY):
         if secret:
             out = out.replace(secret, "***")
@@ -753,10 +754,43 @@ def parse_chrome_page_qa_intent(prompt: str) -> bool:
     )
 
 
+_EXISTING_RESULT_FOLLOWUP_RE = re.compile(
+    r"\b(?:"
+    r"(?:which|what|any|how\s+many|only|filter|sort|show|list|pick|find)\s+(?:ones?\s+)?(?:of|from|in)\s+(?:those|them|these|that\s+list|the\s+list|the\s+results?|above)"
+    r"|from\s+(?:that|the)\s+(?:list|results?|scan)"
+    r"|(?:those|these|them)\s+(?:movies|films|videos|songs|files|apps|programs|folders|pdfs|items)\b"
+    r"|which\s+(?:ones?|items?)\s+(?:are|were|have|had|above|under|from|in)\b"
+    r"|which\s+(?:of\s+(?:those|these|them)\s+)?(?:startup\s+apps|apps|movies|films|videos|songs|pdfs|files)\s+(?:are|were|have|had|from|by)\b"
+    r"|only\s+(?:the\s+)?(?:\d{4}|[a-z]+)\s+(?:movies|films|videos|songs|files|pdfs|apps)\s+(?:from|in)\b"
+    r"|how\s+many\s+(?:of\s+)?(?:those|them|these)\b"
+    r"|(?:above|over|under|below|larger\s+than|bigger\s+than|smaller\s+than)\s+\d+(?:\.\d+)?\s*(?:gb|mb|kb)\b"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _is_existing_result_filter_followup(prompt: str) -> bool:
+    """Detect analytical/filter follow-ups over previously listed items so disk/registry scans do not re-run."""
+    text = " ".join(str(prompt or "").lower().strip().split())
+    if not text:
+        return False
+    # Explicit rescan/refresh phrases or new target scans must still execute normally.
+    if re.search(
+        r"\b(?:scan\s+again|re-?scan|refresh|deep(?:er)?\s+scan|thorough\s+scan|check\s+all\s+drives|search\s+all\s+drives)\b",
+        text,
+    ):
+        return False
+    if re.search(r"\b[a-z]\s*(?::|drive)\b", text):
+        return False
+    return bool(_EXISTING_RESULT_FOLLOWUP_RE.search(text))
+
+
 def parse_file_category_query(prompt: str) -> Optional[dict]:
     """Detect conversational file-category count/listing queries without hijacking deletes or conceptual questions."""
     raw = " ".join(str(prompt or "").strip().rstrip(".!?").split())
     if not raw or "=== ATTACHMENTS ===" in raw:
+        return None
+    if _is_existing_result_filter_followup(raw):
         return None
     low = raw.lower()
     low_clean = re.sub(r"[^\w\s]", "", low).strip()
@@ -773,7 +807,7 @@ def parse_file_category_query(prompt: str) -> Optional[dict]:
         r"pdfs?(?:\s+files?)?|documents?|docs|installers?|setups?)"
     )
     has_cue = bool(
-        re.search(r"\b(?:how\s+many|do\s+i\s+have|have\s+i\s+got|are\s+there\s+any|find|search|scan|deep\s+scan|deeper\s+scan|show|list|check|count)\b", low_clean)
+        re.search(r"\b(?:how\s+many|do\s+i\s+have|have\s+i\s+got|are\s+there\s+any|find|search|rescan|re\s*scan|scan|refresh|deep\s+scan|deeper\s+scan|show|list|check|count)\b", low_clean)
     )
     if not has_cue:
         return None
@@ -782,7 +816,7 @@ def parse_file_category_query(prompt: str) -> Optional[dict]:
         return None
     # For generic "how many X do i have", ensure local laptop/drive/my/show/find ownership cues exist for non-PC-specific words
     ownership_or_scope = bool(
-        re.search(r"\b(?:lap(?:top)?|pc|computer|all\s+drives|drive|desktop|downloads|documents|pictures|videos|music|my|i\s+have|find\s+all|list\s+my|show\s+my|deep(?:er)?\s+scan|on\s+[a-z]|in\s+[a-z])\b", low_clean)
+        re.search(r"\b(?:lap(?:top)?|pc|computer|all\s+drives|drive|desktop|downloads|documents|pictures|videos|music|my|i\s+have|find\s+all|list\s+my|show\s+my|deep(?:er)?\s+scan|again|rescan|re\s*scan|refresh|on\s+[a-z]|in\s+[a-z])\b", low_clean)
     )
     if not ownership_or_scope:
         return None
@@ -998,8 +1032,9 @@ def _contains_private_attachments(prompt: str) -> bool:
 def _log_timing(line: str):
     try:
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        safe_line = _redact_api_keys(str(line or ""))
         with open(AI_TIMING_LOG_FILE, "a") as f:
-            f.write(f"[{timestamp}] {line}\n")
+            f.write(f"[{timestamp}] {safe_line}\n")
     except Exception:
         pass
 
@@ -2273,6 +2308,8 @@ class AIRouter:
         if re.search(r"\b(?:what|which)\s+apps\s+run\s+(?:at|on)\s+startup\b|\bstartup\s+apps\b|\bwhat\s+runs\s+(?:at|on)\s+startup\b", norm) and not re.search(
             r"\bopen\b.*\bsettings\b", norm
         ):
+            if _is_existing_result_filter_followup(prompt):
+                return None
             return self._run_windows_tool("get_startup_apps", {}), ["get_startup_apps"]
 
         if re.search(r"\b(?:bluetooth\s+devices|devices\s+(?:are\s+)?connected\s+(?:to|via)\s+bluetooth|paired\s+bluetooth)\b", norm):
@@ -2718,9 +2755,10 @@ class AIRouter:
         import re
         import threading
 
-        p = prompt.lower().strip()
+        if _contains_private_attachments(prompt):
+            return None
 
-        p = p.lower().strip()
+        p = prompt.lower().strip()
 
         # Remove punctuation for easier matching
         p_clean = re.sub(r'[^\w\s]', '', p)
@@ -2750,6 +2788,53 @@ class AIRouter:
             action = chrome_cmd["action"]
             args = chrome_cmd.get("args", {})
             return self._run_windows_tool(action, args), [action]
+
+        # Zero-AI user-defined routines (create / list / delete / run locally via ToolExecutor)
+        try:
+            from execution.routines import RoutineManager
+            rm = RoutineManager()
+            r_cmd = rm.parse_command(prompt)
+            if r_cmd is not None:
+                return rm.execute_command(r_cmd, self.tool_executor)
+        except Exception:
+            pass
+
+        # Instant local clipboard read
+        norm_clip = " ".join(p_clean.split())
+        if re.fullmatch(
+            r"(?:please\s+)?(?:what(?:'s|s|\s+is)\s+in\s+(?:my\s+)?clipboard|"
+            r"(?:read|show|check|get)\s+(?:my\s+)?clipboard(?:\s+contents?)?)",
+            norm_clip,
+        ):
+            return self._run_windows_tool("read_clipboard_text", {}), ["read_clipboard_text"]
+
+        # Safe local close_application ("close notepad", "close spotify"; never boxes/tabs/protected OS/Echo)
+        m_close_app = re.fullmatch(
+            r"(?:please\s+)?(?:close|quit|exit)\s+(?:the\s+)?(.+?)(?:\s+app(?:lication)?)?[.!?]*",
+            prompt.strip(),
+            re.IGNORECASE,
+        )
+        if m_close_app:
+            app_target = m_close_app.group(1).strip().strip("\"'")
+            app_low = app_target.lower()
+            if (
+                app_target
+                and app_low not in {"it", "that", "this", "window", "chrome tab", "memory viewer", "memory"}
+                and not re.search(r"\b(?:box|boxes|boox|chatbox|echochat|echochats|tab|tabs|window|windows)\b", app_low)
+            ):
+                return self.tool_executor.execute("close_application", {"app_name": app_target}), ["close_application"]
+
+        # 100% local on-demand screen inspection ("what's on my screen?", "read my screen")
+        if not _is_conceptual_explanation_query(p_clean) and re.search(
+            r"\b(?:what(?:'s|s|\s+is)\s+on\s+(?:my|the)\s+screen|"
+            r"read\s+(?:my|the)\s+screen|"
+            r"describe\s+(?:my|the)\s+screen|"
+            r"explain\s+what(?:'s|s|\s+is)\s+on\s+(?:my|the)\s+screen|"
+            r"what\s+error\s+is\s+on\s+(?:my|the)\s+screen|"
+            r"look\s+at\s+(?:my|the)\s+screen)\b",
+            norm_clip,
+        ):
+            return self._run_windows_tool("describe_screen_locally", {"question": prompt}), ["describe_screen_locally"]
 
         clear_storage_result = self._resolve_storage_clear_followup(prompt)
         if clear_storage_result:
@@ -3370,7 +3455,7 @@ class AIRouter:
             health = self.health.get_health(name)
 
             capability_score = 0.0
-            health_score = 50.0 - (health.consecutive_failures * 5.0)
+            health_score = 50.0 - ((health.consecutive_failures if health else 0) * 5.0)
             reliability_score = 0.0
             latency_score = 0.0
 
@@ -3408,7 +3493,7 @@ class AIRouter:
                     capability_score += 20.0
 
             # Historical reliability and latency
-            if classification in health.stats:
+            if health and classification in health.stats:
                 stats = health.stats[classification]
                 reliability_score += (stats.ewma_success_rate * 20.0)
                 if stats.p95_latency > 0:
@@ -3457,7 +3542,17 @@ class AIRouter:
                 return self._local_model_failure()
             return self._get_failure_message(prompt)
 
+        cloud_prompt_cache = None
         for name, provider in chain:
+            is_cloud = name in _CLOUD_PROVIDER_SET or name in {"grok", "nvidia"}
+            if is_cloud:
+                if cloud_prompt_cache is None:
+                    from brain.ai.privacy_scrubber import scrub_text_for_cloud
+                    cloud_prompt_cache = scrub_text_for_cloud(prompt)
+                outgoing_prompt = cloud_prompt_cache
+            else:
+                outgoing_prompt = prompt
+
             health = self.health.get_health(name)
 
             # Calculate dynamic timeout based on P95 latency
@@ -3487,13 +3582,13 @@ class AIRouter:
             try:
                 if on_chunk is not None and hasattr(provider, "generate_stream"):
                     stream_chunks = []
-                    for c in provider.generate_stream(prompt, on_chunk=chunk_cb, timeout=effective_timeout):
+                    for c in provider.generate_stream(outgoing_prompt, on_chunk=chunk_cb, timeout=effective_timeout):
                         stream_chunks.append(c)
                     result = "".join(stream_chunks).strip()
                     if not result:
                         raise ValueError("Provider returned empty stream")
                 else:
-                    result = provider.generate(prompt, timeout=effective_timeout)
+                    result = provider.generate(outgoing_prompt, timeout=effective_timeout)
                     if on_chunk and result:
                         on_chunk(result)
 
@@ -3594,7 +3689,22 @@ class AIRouter:
                 return self._local_model_failure(), []
             return self._get_failure_message(prompt), []
 
+        cloud_prompt_cache = None
+        cloud_messages_cache = None
         for name, provider in chain:
+            is_cloud = name in _CLOUD_PROVIDER_SET or name in {"grok", "nvidia"}
+            if is_cloud:
+                from brain.ai.privacy_scrubber import scrub_text_for_cloud, scrub_messages_for_cloud
+                if cloud_prompt_cache is None:
+                    cloud_prompt_cache = scrub_text_for_cloud(prompt)
+                if cloud_messages_cache is None and messages is not None:
+                    cloud_messages_cache = scrub_messages_for_cloud(messages)
+                outgoing_prompt = cloud_prompt_cache
+                outgoing_messages = cloud_messages_cache
+            else:
+                outgoing_prompt = prompt
+                outgoing_messages = messages
+
             health = self.health.get_health(name)
 
             p95 = 0.0
@@ -3635,9 +3745,9 @@ class AIRouter:
                 if not current_tools and on_chunk is not None and hasattr(provider, "generate_stream"):
                     stream_chunks = []
                     try:
-                        stream_iter = provider.generate_stream(prompt, on_chunk=chunk_cb, timeout=effective_timeout, messages=messages)
+                        stream_iter = provider.generate_stream(outgoing_prompt, on_chunk=chunk_cb, timeout=effective_timeout, messages=outgoing_messages)
                     except TypeError:
-                        stream_iter = provider.generate_stream(prompt, on_chunk=chunk_cb, timeout=effective_timeout)
+                        stream_iter = provider.generate_stream(outgoing_prompt, on_chunk=chunk_cb, timeout=effective_timeout)
                     for c in stream_iter:
                         stream_chunks.append(c)
                     answer_text = "".join(stream_chunks).strip()
@@ -3647,15 +3757,15 @@ class AIRouter:
                 else:
                     try:
                         result = provider.chat_with_tools(
-                            prompt,
+                            outgoing_prompt,
                             current_tools,
                             self.tool_executor,
                             timeout=effective_timeout,
-                            messages=messages,
+                            messages=outgoing_messages,
                         )
                     except TypeError:
                         result = provider.chat_with_tools(
-                            prompt,
+                            outgoing_prompt,
                             current_tools,
                             self.tool_executor,
                             timeout=effective_timeout,

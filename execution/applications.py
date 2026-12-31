@@ -210,21 +210,96 @@ def is_application_running(app_name: str) -> bool:
             
     return False
 
+_PROTECTED_PROCESS_NAMES = frozenset({
+    "system",
+    "system idle process",
+    "registry",
+    "smss",
+    "smss.exe",
+    "csrss",
+    "csrss.exe",
+    "wininit",
+    "wininit.exe",
+    "winlogon",
+    "winlogon.exe",
+    "services",
+    "services.exe",
+    "lsass",
+    "lsass.exe",
+    "svchost",
+    "svchost.exe",
+    "dwm",
+    "dwm.exe",
+    "explorer",
+    "explorer.exe",
+    "file explorer",
+    "fontdrvhost",
+    "fontdrvhost.exe",
+    "sihost",
+    "sihost.exe",
+    "ctfmon",
+    "ctfmon.exe",
+    "conhost",
+    "conhost.exe",
+    "audiodg",
+    "audiodg.exe",
+    "memory compression",
+    "msmpeng",
+    "msmpeng.exe",
+    "python",
+    "python.exe",
+    "pythonw",
+    "pythonw.exe",
+    "llama-server",
+    "llama-server.exe",
+    "echo",
+    "echo.exe",
+})
+
+
+def _is_protected_app_target(app_name: str, target_exe: str = "") -> bool:
+    low_name = " ".join(str(app_name or "").strip().lower().split())
+    low_exe = os.path.basename(str(target_exe or "")).strip().lower()
+    stem = low_exe[:-4] if low_exe.endswith(".exe") else low_exe
+    if low_name in _PROTECTED_PROCESS_NAMES or f"{low_name}.exe" in _PROTECTED_PROCESS_NAMES:
+        return True
+    if low_exe in _PROTECTED_PROCESS_NAMES or stem in _PROTECTED_PROCESS_NAMES:
+        return True
+    return False
+
+
 def close_application(app_name: str) -> str:
-    """Closes an application gracefully if possible."""
-    exe_path = discover_application(app_name)
-    target_exe = os.path.basename(exe_path).lower() if exe_path else (app_name.lower() + ".exe")
-        
-    closed = False
-    for proc in psutil.process_iter(['name']):
+    """Closes a user application gracefully while strictly blocking critical OS and Echo processes."""
+    clean_name = str(app_name or "").strip()
+    if not clean_name:
+        return "Please specify an application name to close."
+
+    if _is_protected_app_target(clean_name):
+        return f"Refused to close protected system or Echo process: {clean_name}."
+
+    exe_path = discover_application(clean_name)
+    target_exe = os.path.basename(exe_path).lower() if exe_path else (clean_name.lower() if clean_name.lower().endswith(".exe") else f"{clean_name.lower()}.exe")
+
+    if _is_protected_app_target(clean_name, target_exe):
+        return f"Refused to close protected system or Echo process: {clean_name}."
+
+    self_pid = os.getpid()
+    closed_count = 0
+    for proc in psutil.process_iter(['pid', 'name']):
         try:
-            if proc.info['name'] and proc.info['name'].lower() == target_exe:
+            if proc.info.get('pid') == self_pid:
+                continue
+            pname = str(proc.info.get('name') or '').strip()
+            if not pname:
+                continue
+            if pname.lower() == target_exe or pname.lower() == f"{clean_name.lower()}.exe":
+                if _is_protected_app_target(clean_name, pname):
+                    return f"Refused to close protected system or Echo process: {pname}."
                 proc.terminate()
-                closed = True
+                closed_count += 1
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             pass
-            
-    if closed:
-        return f"Closed {app_name}."
-    else:
-        return f"Could not find running process for {app_name}."
+
+    if closed_count > 0:
+        return f"Closed {clean_name}."
+    return f"Could not find running process for {clean_name}."

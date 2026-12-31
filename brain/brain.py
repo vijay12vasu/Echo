@@ -456,6 +456,11 @@ class Brain:
         if proactive_history is not None:
             return proactive_history
 
+        if "=== ATTACHMENTS ===" in str(user_message or ""):
+            image_qa = self._try_image_attachment_qa(user_message, ephemeral=ephemeral)
+            if image_qa is not None:
+                return image_qa
+
         if assessment.intent not in {Intent.GREETING, Intent.EMOTIONAL_EXPRESSION}:
             deterministic_response = self._try_deterministic_route(user_message, ephemeral=ephemeral)
             if deterministic_response is not None:
@@ -953,7 +958,10 @@ class Brain:
             or getattr(self.ai, "force_local_mode", False)
         ):
             prefix = "Offline • " if getattr(self.ai, "online_provider_available", None) is False else ""
-            route_label = f"{prefix}Local • Tools" if tools_used else f"{prefix}Local • Deterministic"
+            if "describe_screen_locally" in set(tools_used or []):
+                route_label = f"{prefix}Local • Vision"
+            else:
+                route_label = f"{prefix}Local • Tools" if tools_used else f"{prefix}Local • Deterministic"
             notify = getattr(self.ai, "_notify", None)
             if callable(notify):
                 notify(route_label)
@@ -988,6 +996,47 @@ class Brain:
 
         self._update_offered_action_from_turn(user_message, response, tools_used, turn_records)
         return response
+
+    def _try_image_attachment_qa(self, user_message: str, *, ephemeral: bool = False):
+        """Analyze attached local images/screenshots strictly on-device via Ollama Vision or local OCR fallback."""
+        text = str(user_message or "")
+        if "=== ATTACHMENTS ===" not in text:
+            return None
+        image_exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+        paths = re.findall(r"\[Attachment:[^\]]*?-\s*Path:\s*([^\]]+?)\]", text)
+        image_paths = [p.strip() for p in paths if p.strip().lower().endswith(image_exts)]
+        if not image_paths:
+            return None
+
+        question = text.split("=== ATTACHMENTS ===", 1)[0].strip() or "Describe this image concisely."
+        from execution.screen_vision import analyze_image_locally
+
+        replies = []
+        for img_path in image_paths[:3]:
+            res = analyze_image_locally(img_path, question=question)
+            summary = str((res or {}).get("summary") or "").strip()
+            if summary:
+                replies.append(summary)
+        if not replies:
+            return None
+
+        answer = "\n\n".join(replies)
+        prefix = "Offline • " if getattr(self.ai, "online_provider_available", None) is False else ""
+        notify = getattr(self.ai, "_notify", None)
+        if callable(notify):
+            notify(f"{prefix}Local • Vision")
+
+        if not ephemeral:
+            self._record_completed_turn(
+                user_message,
+                answer,
+                active_project=None,
+                intent="LOCAL_VISION",
+                tools_used=["analyze_image_locally"],
+                update_state=False,
+                consolidate=False,
+            )
+        return answer
 
     def _try_chrome_page_qa(
         self,
@@ -1330,7 +1379,9 @@ class Brain:
             return []
 
         from brain.ai.tools import TOOL_FUNCTIONS
+        from brain.ai.router import _is_existing_result_filter_followup
 
+        is_filter_followup = _is_existing_result_filter_followup(user_message)
         unified_names = (
             "scan_user_files_by_category",
             "search_files_anywhere",
@@ -1352,7 +1403,18 @@ class Brain:
             "set_screen_timeout",
             "open_windows_settings",
         )
-        return [TOOL_FUNCTIONS[n] for n in unified_names if n in TOOL_FUNCTIONS]
+        rescan_tools = {
+            "scan_user_files_by_category",
+            "get_startup_apps",
+            "browse_folder",
+            "search_files_anywhere",
+            "analyze_drive_storage",
+        }
+        return [
+            TOOL_FUNCTIONS[n]
+            for n in unified_names
+            if n in TOOL_FUNCTIONS and not (is_filter_followup and n in rescan_tools)
+        ]
 
     def _think_unified_turn(
         self,
