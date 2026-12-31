@@ -315,3 +315,119 @@ def test_texting_ux_up_recall_quote_reply_copy_and_interrupt(monkeypatch):
     assert chat._last_assistant_bubble is not None
     assert chat._last_assistant_bubble._text == "Fresh answer for gen2."
     chat.close()
+
+
+def test_deictic_this_mail_auto_attaches_local_winrt_ocr_and_scrubs_secrets(monkeypatch, tmp_path):
+    from brain.ai.router import needs_active_screen_context
+    import execution.screen_vision as sv_mod
+
+    assert needs_active_screen_context("so..what do i do with this mail?") is True
+    assert needs_active_screen_context("is this legit?") is True
+    assert needs_active_screen_context("explain this error") is True
+    assert needs_active_screen_context("summarize this page") is True
+    assert needs_active_screen_context('[Replying to Echo: "prior"] ok') is False
+
+    fake_shot = tmp_path / "mail_screen.png"
+    fake_shot.write_bytes(b"fake")
+    ocr_calls = []
+
+    monkeypatch.setattr(
+        sv_mod,
+        "_get_topmost_non_echo_window",
+        lambda **_kw: {"hwnd": 42, "app": "chrome", "title": "Inbox - URGENT Prize Winner", "rect": (0, 0, 1200, 800)},
+    )
+    monkeypatch.setattr(sv_mod, "capture_screen_local", lambda **_kw: str(fake_shot))
+    monkeypatch.setattr(
+        sv_mod,
+        "extract_ocr_text_local",
+        lambda path, **_kw: ocr_calls.append(path) or "Click here to claim $5000! Token: sk-test-secret1234567890.",
+    )
+
+    b = _make_brain()
+    captured_prompts = []
+    captured_messages = []
+
+    def _capture(prompt, *, tools=None, messages=None, **_kw):
+        captured_prompts.append((prompt, tools))
+        captured_messages.append(messages)
+        return ("Looks like spam/phishing — delete it without clicking that link.", [])
+
+    b.ai.generate_with_tools = _capture
+    ans = b.think("so..what do i do with this mail?")
+    assert "phishing" in ans.lower() or "spam" in ans.lower()
+    assert len(ocr_calls) == 1
+    assert captured_prompts
+    p_text, p_tools = captured_prompts[0]
+    assert p_tools == []
+    assert "=== ACTIVE SCREEN CONTEXT (LOCAL OCR) ===" in p_text
+    assert "Inbox - URGENT Prize Winner" in p_text
+    assert "Click here to claim $5000!" in p_text
+    assert "sk-test-secret1234567890" not in p_text
+    assert "=== ACTIVE SCREEN CONTEXT (LOCAL OCR) ===" in captured_messages[0][-1]["content"]
+
+    # Sensitive window (1Password / UAC) must skip OCR completely
+    ocr_calls.clear()
+    monkeypatch.setattr(
+        sv_mod,
+        "_get_topmost_non_echo_window",
+        lambda **_kw: {"hwnd": 99, "app": "1Password", "title": "1Password Vault Unlock", "rect": (0, 0, 800, 600)},
+    )
+    assert sv_mod.capture_active_screen_context_local() == ""
+    assert ocr_calls == []
+
+
+def test_question_vs_work_guard_blocks_mutating_actions_keeps_read_lookups(monkeypatch):
+    from brain.ai.router import is_pure_question_not_action
+    from brain.cognition.intent_classifier import Intent, IntentAssessment
+
+    b = _make_brain()
+    tools_mod = __import__("brain.ai.tools", fromlist=["TOOL_FUNCTIONS"])
+    tool_calls = []
+
+    for name in (
+        "get_brightness_status", "set_brightness", "get_audio_status", "set_volume", "set_mute",
+        "close_application", "run_pilot_task", "scan_user_files_by_category",
+        "describe_screen_locally", "read_clipboard_text",
+    ):
+        def _stub_factory(n):
+            def _stub(*args, **kwargs):
+                tool_calls.append((n, args, kwargs))
+                if n == "get_brightness_status":
+                    return json.dumps({"success": True, "brightness_percent": 60})
+                return json.dumps({"success": True, "summary": f"Stub {n} ok"})
+            return _stub
+        monkeypatch.setitem(tools_mod.TOOL_FUNCTIONS, name, _stub_factory(name))
+
+    b.tool_executor = ToolExecutor()
+    b.ai.tool_executor = b.tool_executor
+
+    # 1. Pure questions MUST stay answer-only (0 mutating/deterministic tool calls & empty _select_unified_tools)
+    pure_questions = [
+        "why is my screen so bright?",
+        "how do i kill a frozen app?",
+        "can you scroll in chrome?",
+        "should i mute my laptop?",
+    ]
+    assess_q = IntentAssessment(Intent.GENERAL_QUESTION, 0.9)
+    for pq in pure_questions:
+        assert is_pure_question_not_action(pq) is True, pq
+        tool_calls.clear()
+        assert b.ai._deterministic_route(pq) is None, f"Should NOT run tool for {pq!r}"
+        assert tool_calls == [], (pq, tool_calls)
+        assert b._select_unified_tools(pq, assess_q) == []
+
+    # 2. Genuine read-only lookups & direct imperatives MUST still work normally
+    expected_routes = [
+        ("how many movies i have in my lap?", "scan_user_files_by_category"),
+        ("what's on my screen?", "describe_screen_locally"),
+        ("what's in my clipboard?", "read_clipboard_text"),
+        ("too bright bro", "set_brightness"),
+        ("kill notepad", "close_application"),
+        ("go down a bit", "run_pilot_task"),
+    ]
+    for cmd, expected_tool in expected_routes:
+        assert is_pure_question_not_action(cmd) is False, cmd
+        tool_calls.clear()
+        res = b.ai._deterministic_route(cmd)
+        assert res is not None, f"Expected deterministic route for {cmd!r}"
+        assert any(t[0] == expected_tool for t in tool_calls), (cmd, tool_calls)

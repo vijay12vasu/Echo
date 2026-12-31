@@ -496,10 +496,17 @@ class Brain:
             if chrome_qa_response is not None:
                 return chrome_qa_response
 
-        from brain.ai.router import requires_internet, is_personal_or_private_query
+        from brain.ai.router import (
+            is_personal_or_private_query,
+            is_pure_question_not_action,
+            needs_active_screen_context,
+            requires_internet,
+        )
         profile_mem = getattr(getattr(self, "memory", None), "profile", None)
         personal_query = is_personal_or_private_query(user_message, profile_mem)
         internet_request = False if personal_query else requires_internet(user_message)
+        screen_deictic = needs_active_screen_context(user_message)
+        pure_question = is_pure_question_not_action(user_message)
         is_explicit_continuation = (
             assessment.intent == Intent.TASK_CONTINUATION
             and assessment.reason not in {"conversational_affirmation", "conversational_negation"}
@@ -507,6 +514,8 @@ class Brain:
         )
         if (
             personal_query
+            or screen_deictic
+            or pure_question
             or assessment.intent in {
                 Intent.GREETING, Intent.CASUAL_CONVERSATION,
                 Intent.EMOTIONAL_EXPRESSION, Intent.GENERAL_QUESTION,
@@ -521,7 +530,7 @@ class Brain:
                 on_reset=on_reset,
                 extra_context=extra_context,
                 ephemeral=ephemeral,
-                allow_tools=not personal_query,
+                allow_tools=(not personal_query) and (not pure_question) and (not screen_deictic),
             )
 
         # --------------------------------------------------
@@ -1073,6 +1082,24 @@ class Brain:
             except (TypeError, ValueError):
                 page_data = None
 
+        if not page_data or not str(page_data.get("text") or "").strip():
+            # Fallback to bounded local non-Echo WinRT OCR if Chrome bridge/UIA had no body text
+            try:
+                from execution.screen_vision import capture_active_screen_context_local
+                ocr_ctx = capture_active_screen_context_local()
+            except Exception:
+                ocr_ctx = ""
+            if ocr_ctx:
+                combined_extra = f"{extra_context}\n\n{ocr_ctx}".strip() if extra_context else ocr_ctx
+                return self._think_fast_conversation(
+                    user_message,
+                    assessment=assessment,
+                    on_chunk=on_chunk,
+                    on_reset=on_reset,
+                    extra_context=combined_extra,
+                    ephemeral=ephemeral,
+                )
+
         if not page_data:
             prefix = "Offline • " if getattr(self.ai, "online_provider_available", None) is False else ""
             notify = getattr(self.ai, "_notify", None)
@@ -1435,7 +1462,15 @@ class Brain:
             return []
 
         from brain.ai.tools import TOOL_FUNCTIONS
-        from brain.ai.router import _is_existing_result_filter_followup
+        from brain.ai.router import (
+            _is_existing_result_filter_followup,
+            is_pure_question_not_action,
+            needs_active_screen_context,
+        )
+
+        if is_pure_question_not_action(user_message) or needs_active_screen_context(user_message):
+            # Question-vs-Work Guard: pure questions and screen Q&A stay answer-only with zero mutating tools.
+            return []
 
         is_filter_followup = _is_existing_result_filter_followup(user_message)
         unified_names = [
@@ -1527,8 +1562,21 @@ class Brain:
         )
 
         t_prompt_start = time.perf_counter()
+        from brain.ai.router import is_personal_or_private_query, needs_active_screen_context
         personal_query = is_personal_or_private_query(
             user_message, getattr(getattr(self, "memory", None), "profile", None)
+        )
+        screen_ctx = ""
+        if needs_active_screen_context(user_message) and "=== ACTIVE SCREEN CONTEXT" not in str(extra_context or ""):
+            try:
+                from execution.screen_vision import capture_active_screen_context_local
+                screen_ctx = capture_active_screen_context_local()
+            except Exception:
+                screen_ctx = ""
+        combined_extra = (
+            f"{extra_context}\n\n{screen_ctx}".strip()
+            if (extra_context and screen_ctx)
+            else (screen_ctx or str(extra_context or "").strip())
         )
         active_tools = (
             self._select_unified_tools(
@@ -1549,7 +1597,7 @@ class Brain:
             is_standalone_greeting=is_standalone_greeting,
             personal_query=personal_query,
             active_project=None,
-            extra_context=extra_context,
+            extra_context=combined_extra,
             include_tool_rules=bool(active_tools),
         )
         prompt = builder.build_prompt(user_message, **build_kwargs)
