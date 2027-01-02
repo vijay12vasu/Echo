@@ -3009,12 +3009,18 @@ class AIRouter:
                 store = None
         return store
 
-    def _run_playbook_workflow(self, workflow: dict, store) -> tuple:
+    def _run_playbook_workflow(self, workflow: dict, store, _seen_triggers: Optional[set] = None) -> tuple:
         """Execute a taught Playbook workflow sequentially through Echo's safe tools/router."""
         trigger = str(workflow.get("trigger") or "").strip()
         steps = [str(s or "").strip() for s in (workflow.get("steps") or []) if str(s or "").strip()]
         if not steps:
             return f"Workflow '{trigger}' has no steps yet.", ["playbook_workflow"]
+
+        seen = set(_seen_triggers or ())
+        norm_trig = " ".join(re.sub(r"[^\w\s]", " ", trigger.lower()).split())
+        if norm_trig in seen:
+            return f"Skipped recursive Playbook loop for '{trigger}'.", ["playbook_workflow"]
+        seen.add(norm_trig)
 
         try:
             from execution.pilot_mode import detect_sensitive_instruction, clear_pilot_abort, is_pilot_abort_requested
@@ -3027,35 +3033,40 @@ class AIRouter:
 
         step_outputs = []
         used_tools = ["playbook_workflow"]
-        for idx, step in enumerate(steps, 1):
-            if is_pilot_abort_requested():
-                step_outputs.append(f"{idx}. Aborted by Esc.")
-                break
-            try:
-                from execution.pilot_mode import detect_sensitive_instruction
-                blocked, reason = detect_sensitive_instruction(step)
-                if blocked:
-                    step_outputs.append(f"{idx}. Blocked: {reason}")
+        prev_seen = getattr(self, "_active_playbook_triggers", None)
+        self._active_playbook_triggers = seen
+        try:
+            for idx, step in enumerate(steps, 1):
+                if is_pilot_abort_requested():
+                    step_outputs.append(f"{idx}. Aborted by Esc.")
                     break
-            except Exception:
-                pass
+                try:
+                    from execution.pilot_mode import detect_sensitive_instruction
+                    blocked, reason = detect_sensitive_instruction(step)
+                    if blocked:
+                        step_outputs.append(f"{idx}. Blocked: {reason}")
+                        break
+                except Exception:
+                    pass
 
-            res = self._deterministic_route(step)
-            if res is None:
-                res = self.generate_with_tools(step, [])
-            if isinstance(res, tuple):
-                out_text, step_tools = str(res[0] or "").strip(), list(res[1] or [])
-            else:
-                out_text, step_tools = str(res or "").strip(), []
+                res = self._deterministic_route(step)
+                if res is None:
+                    res = self.generate_with_tools(step, [])
+                if isinstance(res, tuple):
+                    out_text, step_tools = str(res[0] or "").strip(), list(res[1] or [])
+                else:
+                    out_text, step_tools = str(res or "").strip(), []
 
-            for t in step_tools:
-                if t not in used_tools:
-                    used_tools.append(t)
-            step_outputs.append(f"{idx}. {step} -> {out_text or 'done'}")
+                for t in step_tools:
+                    if t not in used_tools:
+                        used_tools.append(t)
+                step_outputs.append(f"{idx}. {step} -> {out_text or 'done'}")
 
-            low_out = out_text.lower()
-            if any(marker in low_out for marker in ("blocked", "refused", "aborted", "confirm", "yes to proceed")):
-                break
+                low_out = out_text.lower()
+                if any(marker in low_out for marker in ("blocked", "refused", "aborted", "confirm", "yes to proceed")):
+                    break
+        finally:
+            self._active_playbook_triggers = prev_seen
 
         summary = f"Ran workflow \"{trigger}\":\n" + "\n".join(step_outputs)
         return summary, used_tools
@@ -3067,7 +3078,7 @@ class AIRouter:
             return None
 
         try:
-            from brain.memory.playbook import parse_playbook_command, _is_sensitive_playbook_text
+            from brain.memory.playbook import parse_playbook_command, _is_sensitive_playbook_text, _normalize_phrase
         except Exception:
             return None
 
@@ -3105,11 +3116,13 @@ class AIRouter:
                     steps_preview = " -> ".join(saved.get("steps") or [])
                     return f"{verb} Playbook workflow '{saved['trigger']}': {steps_preview}", ["playbook_teach"]
 
-        # Trigger taught workflow only when prompt is not a pure question
+        # Trigger taught workflow only when prompt is not a pure question or active recursive trigger
         if not is_pure_question_not_action(prompt):
             wf = store.find_matching_workflow(prompt)
             if wf is not None:
-                return self._run_playbook_workflow(wf, store)
+                active_trigs = getattr(self, "_active_playbook_triggers", None) or set()
+                if _normalize_phrase(wf.get("trigger") or "") not in active_trigs:
+                    return self._run_playbook_workflow(wf, store, _seen_triggers=active_trigs)
         return None
 
     def _try_pilot_route(self, prompt: str, p: str, p_clean: str):
@@ -3154,6 +3167,7 @@ class AIRouter:
         try:
             from execution.pilot_mode import (
                 _parse_direct_browser_action,
+                _parse_direct_hotkey_command,
                 _parse_simple_scroll_command,
                 detect_sensitive_instruction,
                 get_active_pilot_controller,
@@ -3165,6 +3179,7 @@ class AIRouter:
             set_pilot_ai_router = None
             _parse_simple_scroll_command = None
             _parse_direct_browser_action = None
+            _parse_direct_hotkey_command = None
             detect_sensitive_instruction = None
 
         if callable(detect_sensitive_instruction):
@@ -3208,6 +3223,7 @@ class AIRouter:
             norm,
         ).strip()
 
+        is_fast_hotkey = callable(_parse_direct_hotkey_command) and _parse_direct_hotkey_command(raw) is not None
         is_fast_scroll = callable(_parse_simple_scroll_command) and _parse_simple_scroll_command(raw) is not None
         is_fast_browser = callable(_parse_direct_browser_action) and _parse_direct_browser_action(raw) is not None
         is_multistep_copilot = bool(
@@ -3218,7 +3234,7 @@ class AIRouter:
                 polite_norm,
             )
         )
-        is_gui_cmd = is_fast_scroll or is_fast_browser or is_multistep_copilot or bool(
+        is_gui_cmd = is_fast_hotkey or is_fast_scroll or is_fast_browser or is_multistep_copilot or bool(
             re.match(r"^(?:double\s+|right\s+)?click\b.+\band\s+type\b.+$", polite_norm)
             or re.match(r"^(?:double\s+|right\s+)?click\s+(?:on\s+)?(?:the\s+)?.+\s+(?:in|on)\s+.+$", polite_norm)
             or re.match(r"^type\s+.+\s+(?:in|into)\s+.+$", polite_norm)
@@ -3269,15 +3285,15 @@ class AIRouter:
         if leader_cmd is not None and not leader_cmd.get("requires_open_boxes"):
             return "No extra boxes are open.", ["temp_box_leader"]
 
+        playbook_result = self._try_playbook_route(prompt)
+        if playbook_result is not None:
+            return playbook_result
+
         chrome_cmd = parse_chrome_intent(prompt)
         if chrome_cmd is not None:
             action = chrome_cmd["action"]
             args = chrome_cmd.get("args", {})
             return self._run_windows_tool(action, args), [action]
-
-        playbook_result = self._try_playbook_route(prompt)
-        if playbook_result is not None:
-            return playbook_result
 
         # Zero-AI user-defined routines (create / list / delete / run locally via ToolExecutor)
         try:
