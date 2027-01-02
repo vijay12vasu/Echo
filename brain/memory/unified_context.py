@@ -533,6 +533,16 @@ class UnifiedMemoryContextBuilder:
                 except Exception:
                     pass
 
+            playbook_mem = getattr(self.memory, "playbook", None) if self.memory else None
+            format_playbook = getattr(playbook_mem, "format_prompt_block", None)
+            if callable(format_playbook):
+                try:
+                    playbook_block = str(format_playbook(query=user_message, max_items=6, for_cloud=will_use_cloud) or "").strip()
+                    if playbook_block:
+                        head_parts.append(playbook_block)
+                except Exception:
+                    pass
+
         if personal_query:
             if not profile_sections["about_user"] and not profile_sections["preferences"] and not retrieved_history:
                 head_parts.append(
