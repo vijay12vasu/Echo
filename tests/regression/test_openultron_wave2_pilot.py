@@ -1758,3 +1758,122 @@ def test_autonomous_look_tools_taskbar_list_and_win_slot_launch(monkeypatch, tmp
     )
     blocked_look = json.loads(b.tool_executor.execute("look_at_screen", {}))
     assert blocked_look["success"] is False and blocked_look["blocked"] is True
+
+
+def test_win11_xaml_taskbar_enumeration_pinned_and_running_left_to_right(monkeypatch):
+    from contextlib import contextmanager
+    import execution.browser_uia as buia_mod
+    import execution.screen_vision as sv_mod
+
+    class _Rect:
+        def __init__(self, left, right):
+            self.left = left
+            self.right = right
+
+    class _Node:
+        def __init__(self, *, name="", cls="", aid="", ctype="ButtonControl", left=0, right=40, children=None):
+            self.Name = name
+            self.ClassName = cls
+            self.AutomationId = aid
+            self.ControlTypeName = ctype
+            self.BoundingRectangle = _Rect(left, right)
+            self._children = list(children or [])
+
+        def GetChildren(self):
+            return self._children
+
+    # Out-of-order XAML buttons nested inside DesktopWindowContentBridge under Shell_TrayWnd
+    xaml_host = _Node(
+        ctype="PaneControl",
+        cls="Windows.UI.Composition.DesktopWindowContentBridge",
+        left=0,
+        right=1920,
+        children=[
+            _Node(name="Start", aid="StartButton", left=10, right=48),
+            _Node(name="Search", aid="SearchButton", left=50, right=90),
+            _Node(name="Widgets", aid="WidgetsButton", left=95, right=135),
+            _Node(
+                name="WhatsApp - Pinned",
+                cls="Taskbar.TaskListButtonAutomationPeer",
+                aid="Appid:WhatsApp",
+                left=400,
+                right=444,
+            ),
+            _Node(
+                name="Google Chrome - 2 running windows",
+                cls="Taskbar.TaskListButtonAutomationPeer",
+                aid="Appid:Chrome",
+                left=250,
+                right=294,
+            ),
+            _Node(
+                name="Visual Studio Code - 1 running window",
+                cls="Taskbar.TaskListButtonAutomationPeer",
+                aid="Appid:VSCode",
+                left=350,
+                right=394,
+            ),
+            _Node(
+                name="File Explorer",
+                cls="Taskbar.TaskListButtonAutomationPeer",
+                aid="Appid:Microsoft.Windows.Explorer",
+                left=300,
+                right=344,
+            ),
+        ],
+    )
+    tray_root = _Node(ctype="PaneControl", cls="Shell_TrayWnd", left=0, right=1920, children=[])
+
+    class _FakeWin32Gui:
+        @staticmethod
+        def FindWindow(cls_name, _title):
+            return 100 if cls_name == "Shell_TrayWnd" else 0
+
+        @staticmethod
+        def EnumChildWindows(parent, cb, _extra):
+            if parent == 100:
+                cb(200, None)
+                cb(201, None)
+
+        @staticmethod
+        def GetClassName(hwnd):
+            return {
+                100: "Shell_TrayWnd",
+                200: "Windows.UI.Composition.DesktopWindowContentBridge",
+                201: "Windows.UI.Input.InputSite.WindowClass",
+            }.get(hwnd, "")
+
+    class _FakeAuto:
+        @staticmethod
+        def ControlFromHandle(hwnd):
+            if hwnd in (200, 201):
+                return xaml_host
+            if hwnd == 100:
+                return tray_root
+            return None
+
+    @contextmanager
+    def _noop_scope():
+        yield
+
+    monkeypatch.setattr(sv_mod.os, "name", "nt")
+    monkeypatch.setitem(__import__("sys").modules, "win32gui", _FakeWin32Gui)
+    monkeypatch.setitem(__import__("sys").modules, "uiautomation", _FakeAuto)
+    monkeypatch.setattr(buia_mod, "_uia_com_scope", _noop_scope)
+    monkeypatch.setattr(
+        sv_mod,
+        "_enum_visible_window_apps",
+        lambda **_kw: (_ for _ in ()).throw(AssertionError("Must NOT fall back to open windows when UIA finds buttons!")),
+    )
+
+    tb = sv_mod.list_taskbar_apps_local()
+    assert tb["success"] is True
+    assert tb["source"] == "uia_taskbar"
+    assert [a["name"] for a in tb["apps"]] == [
+        "Google Chrome",
+        "File Explorer",
+        "Visual Studio Code",
+        "WhatsApp",
+    ]
+    assert [a["slot"] for a in tb["apps"]] == [1, 2, 3, 4]
+    assert "4. WhatsApp" in tb["summary"]

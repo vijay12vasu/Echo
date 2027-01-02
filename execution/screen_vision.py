@@ -686,12 +686,21 @@ def describe_screen_locally(
 
 _TASKBAR_WIDGET_IGNORE_RE = re.compile(
     r"^(?:start|search|type\s+here\s+to\s+search|task\s*view|widgets|chat|"
-    r"show\s+hidden\s+icons|system\s+tray(?:\s+overflow)?|notification\s*center|"
+    r"show\s+hidden\s+icons|system\s+tray(?:\s+overflow)?|overflow|notification\s*center|"
     r"quick\s*settings|action\s*center|copilot|clock|date\s+and\s+time|"
     r"battery|network|internet|speakers?|volume|microphone|input\s+indicator|"
     r"touch\s+keyboard|taskbar|desktop)$",
     re.IGNORECASE,
 )
+
+_TASKBAR_IGNORED_AUTOMATION_IDS = frozenset({
+    "startbutton",
+    "searchbutton",
+    "taskviewbutton",
+    "widgetsbutton",
+    "overflowbutton",
+    "systemtrayicon",
+})
 
 
 def _clean_taskbar_app_label(raw_label: str) -> str:
@@ -708,8 +717,47 @@ def _clean_taskbar_app_label(raw_label: str) -> str:
     return txt
 
 
-def _inspect_uia_taskbar_buttons(max_nodes: int = 160) -> List[Dict[str, Any]]:
-    """Inspect Windows Shell_TrayWnd buttons via UIA sorted left-to-right."""
+def _collect_taskbar_uia_roots(tray_hwnd: int, auto_mod, win32gui_mod) -> List[Any]:
+    """Collect UIA root controls for Shell_TrayWnd and its XAML/task-list child HWNDs."""
+    child_handles: List[Tuple[int, str]] = []
+    try:
+        win32gui_mod.EnumChildWindows(
+            int(tray_hwnd),
+            lambda ch, _extra: child_handles.append((int(ch), str(win32gui_mod.GetClassName(ch) or ""))) or True,
+            None,
+        )
+    except Exception:
+        child_handles = []
+
+    def _priority(item: Tuple[int, str]) -> int:
+        cn = item[1].lower()
+        if "desktopwindowcontentbridge" in cn or "desktopwindowxamlsource" in cn:
+            return 0
+        if "mstasklistwclass" in cn or "mstaskwwclass" in cn:
+            return 1
+        if "inputsite" in cn:
+            return 2
+        return 3
+
+    child_handles.sort(key=_priority)
+    roots: List[Any] = []
+    seen_hwnds = set()
+    ordered_hwnds = [ch for ch, _ in child_handles] + [int(tray_hwnd)]
+    for hwnd in ordered_hwnds:
+        if hwnd in seen_hwnds:
+            continue
+        seen_hwnds.add(hwnd)
+        try:
+            ctrl = auto_mod.ControlFromHandle(int(hwnd))
+            if ctrl is not None:
+                roots.append(ctrl)
+        except Exception:
+            continue
+    return roots
+
+
+def _inspect_uia_taskbar_buttons(max_nodes: int = 500, timeout_s: float = 1.5) -> List[Dict[str, Any]]:
+    """Inspect Windows 11 XAML and classic taskbar buttons via UIA sorted left-to-right."""
     if os.name != "nt":
         return []
     try:
@@ -724,45 +772,62 @@ def _inspect_uia_taskbar_buttons(max_nodes: int = 160) -> List[Dict[str, Any]]:
         return []
 
     buttons: List[Dict[str, Any]] = []
+    start_t = time.perf_counter()
     with _uia_com_scope():
         try:
-            root = auto.ControlFromHandle(int(tray_hwnd))
-            if root is None:
+            roots = _collect_taskbar_uia_roots(int(tray_hwnd), auto, win32gui)
+            if not roots:
                 return []
-            queue = [root]
-            seen_ids = set()
+            seen_keys = set()
             visited = 0
-            while queue and visited < max_nodes:
-                node = queue.pop(0)
-                visited += 1
-                try:
-                    children = node.GetChildren() or []
-                except Exception:
-                    children = []
-                for ch in children:
-                    queue.append(ch)
+            for root in roots:
+                if visited >= max_nodes or (time.perf_counter() - start_t) >= timeout_s:
+                    break
+                queue = [root]
+                root_found_xaml = False
+                while queue and visited < max_nodes and (time.perf_counter() - start_t) < timeout_s:
+                    node = queue.pop(0)
+                    visited += 1
                     try:
-                        ctype = str(getattr(ch, "ControlTypeName", "") or "")
-                        if ctype not in {"ButtonControl", "Button"}:
-                            continue
-                        name = _clean_taskbar_app_label(getattr(ch, "Name", "") or "")
-                        if not name or _TASKBAR_WIDGET_IGNORE_RE.match(name):
-                            continue
-                        rect = getattr(ch, "BoundingRectangle", None)
-                        left = int(getattr(rect, "left", 0) or 0) if rect is not None else 0
-                        right = int(getattr(rect, "right", 0) or 0) if rect is not None else 0
-                        if rect is not None and right <= left:
-                            continue
-                        aid = str(getattr(ch, "AutomationId", "") or "").lower()
-                        if aid in {"startbutton", "searchbutton", "taskviewbutton", "widgetsbutton"}:
-                            continue
-                        key = name.lower()
-                        if key in seen_ids:
-                            continue
-                        seen_ids.add(key)
-                        buttons.append({"name": name, "x": left})
+                        children = node.GetChildren() or []
                     except Exception:
-                        continue
+                        children = []
+                    for ch in children:
+                        queue.append(ch)
+                        try:
+                            cls_name = str(getattr(ch, "ClassName", "") or "")
+                            aid = str(getattr(ch, "AutomationId", "") or "")
+                            ctype = str(getattr(ch, "ControlTypeName", "") or "")
+                            is_xaml_task_btn = (
+                                cls_name == "Taskbar.TaskListButtonAutomationPeer"
+                                or aid.startswith("Appid:")
+                            )
+                            is_classic_btn = ctype in {"ButtonControl", "Button"}
+                            if not (is_xaml_task_btn or is_classic_btn):
+                                continue
+                            aid_low = aid.lower()
+                            if aid_low in _TASKBAR_IGNORED_AUTOMATION_IDS:
+                                continue
+                            name = _clean_taskbar_app_label(getattr(ch, "Name", "") or "")
+                            if not name or _TASKBAR_WIDGET_IGNORE_RE.match(name):
+                                continue
+                            rect = getattr(ch, "BoundingRectangle", None)
+                            left = int(getattr(rect, "left", 0) or 0) if rect is not None else 0
+                            right = int(getattr(rect, "right", 0) or 0) if rect is not None else 0
+                            if rect is not None and right <= left:
+                                continue
+                            if is_xaml_task_btn:
+                                root_found_xaml = True
+                            dedup_key = (aid_low or name.lower(), round(left / 6))
+                            if dedup_key in seen_keys:
+                                continue
+                            seen_keys.add(dedup_key)
+                            buttons.append({"name": name, "x": left, "appid": aid})
+                        except Exception:
+                            continue
+                # Once primary XAML ContentBridge yields taskbar app buttons, skip redundant InputSite mirror
+                if root_found_xaml and buttons:
+                    break
         except Exception:
             return []
 
