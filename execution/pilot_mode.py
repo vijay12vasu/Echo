@@ -39,6 +39,28 @@ _RISKY_KEYS = frozenset({
     "win+l",
 })
 
+_SENSITIVE_INSTRUCTION_RE = re.compile(
+    r"\b(?:"
+    r"credential\s+manager|password\s+manager|1password|bitwarden|keepass|lastpass|dashlane|"
+    r"fill\s+(?:my\s+|the\s+)?(?:login|credentials?|password)|"
+    r"(?:type|enter|input|autofill|submit)\s+(?:my\s+|the\s+)?(?:password|passcode|pin\s*code|cvv|cvc)|"
+    r"uac|user\s+account\s+control|bank\s+login|online\s+banking|"
+    r"credit\s+card|debit\s+card|cvv|cvc|checkout\s+payment"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def detect_sensitive_instruction(instruction: str) -> Tuple[bool, str]:
+    """Pre-action hard block for sensitive credentials, password managers, UAC, or payment instructions."""
+    if _SENSITIVE_INSTRUCTION_RE.search(str(instruction or "")):
+        return (
+            True,
+            "Blocked for your security: Echo Co-Pilot never opens credential/password managers, UAC, logins, or payment screens.",
+        )
+    return False, ""
+
+
 _OUTBOUND_CONTEXT_RE = re.compile(
     r"\b(?:compose|reply|comment|message|tweet|post|email|checkout|payment|send)\b",
     re.IGNORECASE,
@@ -57,6 +79,7 @@ Reply with ONE compact JSON object ONLY (no markdown, no explanation outside JSO
 
 Rules:
 - Never repeat an action that already succeeded.
+- Navigate only ONE clean URL per step (after Ctrl+L); never concatenate two URLs together.
 - If the user's goal is satisfied, immediately return {{"action": "done", "summary": "..."}}.
 - Reuse already-open windows first and only use element ids listed below.
 - Never enter passwords, PINs, OTPs, or payment details.
@@ -465,6 +488,36 @@ def _clean_typed_payload(raw_val: str) -> str:
     return txt
 
 
+def _sanitize_single_navigation_text(text: str) -> str:
+    """Prevent accidental glued URL concatenation like https://a.comhttps://b.com."""
+    s = str(text or "").strip()
+    url_starts = [m.start() for m in re.finditer(r"https?://", s, re.IGNORECASE)]
+    if len(url_starts) >= 2:
+        # Take the last complete URL if glued without whitespace, avoiding concatenation corruptions
+        last_url = s[url_starts[-1]:].split()[0]
+        if last_url:
+            return last_url
+    return s
+
+
+def _split_trailing_browser_followup(raw_payload: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Strip trailing chained actions (e.g. ', and scroll down a bit') from search queries."""
+    txt = str(raw_payload or "").strip()
+    m_chain = re.match(
+        r"^(.+?)(?:\s*,\s*|\s+)(?:and\s+then|and|then)\s+"
+        r"((?:scroll|go\s+(?:down|up|to\s+(?:the\s+)?(?:top|bottom))|move\s+(?:down|up)|page\s+(?:down|up))\b.*)$",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    if m_chain:
+        head = _clean_typed_payload(m_chain.group(1).rstrip(" ,"))
+        tail = m_chain.group(2).strip()
+        scroll_cmd = _parse_simple_scroll_command(tail)
+        if head and scroll_cmd is not None:
+            return head, scroll_cmd
+    return _clean_typed_payload(txt), None
+
+
 def _parse_direct_browser_action(instruction: str) -> Optional[Dict[str, Any]]:
     """Fast native browser shortcut parser (Ctrl+T, Ctrl+L, Alt+Left/Right, Ctrl+R) avoiding LLM timeout."""
     raw = " ".join(str(instruction or "").strip().split())
@@ -479,6 +532,10 @@ def _parse_direct_browser_action(instruction: str) -> Optional[Dict[str, Any]]:
     if re.search(r"\b(?:box|boxes|boox|chatbox|echochat|echochats)\b", low):
         return None
     if _NON_BROWSER_APP_RE.search(low):
+        return None
+
+    # If a trailing clause asks to read/summarize/extract page info, route via full Co-Pilot loop instead of shortcut
+    if re.search(r"\b(?:and|then)\s+(?:tell\s+me|read|summarize|extract|headings?)\b", low):
         return None
 
     def _extract_browser_app(text_low: str) -> Optional[str]:
@@ -506,20 +563,28 @@ def _parse_direct_browser_action(instruction: str) -> Optional[Dict[str, Any]]:
     if re.fullmatch(rf"(?:open\s+(?:a\s+)?)?new\s+(?:(?:{_BROWSER_SHORTCUT_NAMES})\s+)?tab(?:\s+in\s+(?:the\s+)?(?:{_BROWSER_SHORTCUT_NAMES}))?", low):
         return {"kind": "new_tab", "keys": "ctrl+t", "text": "", "submit": False, "browser_app": browser_app}
 
-    # 2. New Tab + Type / Search (supports word order variants cleanly)
+    # 2. New Tab + Type / Search (supports chained trailing scroll cleanly)
     new_tab_patterns = [
-        # "click search bar and type echo in new tab" / "click address bar in a new tab and type echo"
-        r"^(?:click\s+(?:on\s+)?(?:the\s+)?(?:search|address|url)\s*bar\s+(?:and\s+)?)(type|search(?:\s+for)?|look\s+up|go\s+to|open)\s+(.+?)\s+(?:in|into|on)\s+(?:a\s+)?new\s+(?:(?:" + _BROWSER_SHORTCUT_NAMES + r")\s+)?tab(?:\s+(?:in|on)\s+(?:the\s+)?(?:" + _BROWSER_SHORTCUT_NAMES + r"))?$",
-        # "open a new tab and type echo" / "open new chrome tab and search for python"
+        # "click search bar and type echo in new tab"
+        r"^(?:click\s+(?:on\s+)?(?:the\s+)?(?:search|address|url)\s*bar\s+(?:and\s+)?)(type|search(?:\s+for)?|look\s+up|go\s+to|open)\s+(.+?)\s+(?:in|into|on)\s+(?:a\s+)?new\s+(?:(?:" + _BROWSER_SHORTCUT_NAMES + r")\s+)?tab(?:\s+(?:in|on)\s+(?:the\s+)?(?:" + _BROWSER_SHORTCUT_NAMES + r"))?(.*)$",
+        # "open a new tab and type echo" / "open a new tab, search for python asyncio docs, and scroll down a bit"
         r"^(?:open\s+(?:a\s+)?)?new\s+(?:(?:" + _BROWSER_SHORTCUT_NAMES + r")\s+)?tab(?:\s+in\s+(?:the\s+)?(?:" + _BROWSER_SHORTCUT_NAMES + r"))?(?:\s*,\s*|\s+and\s+|\s+)(?:(?:click\s+(?:on\s+)?(?:the\s+)?(?:search|address|url)\s*bar\s+and\s+)?)(type|search(?:\s+for)?|look\s+up|go\s+to|open)\s+(.+?)$",
         # "search echo in a new tab" / "type github.com in new tab"
-        r"^(type|search(?:\s+for)?|look\s+up|go\s+to|open)\s+(.+?)\s+(?:in|into|on)\s+(?:a\s+)?new\s+(?:(?:" + _BROWSER_SHORTCUT_NAMES + r")\s+)?tab(?:\s+(?:in|on)\s+(?:the\s+)?(?:" + _BROWSER_SHORTCUT_NAMES + r"))?$",
+        r"^(type|search(?:\s+for)?|look\s+up|go\s+to|open)\s+(.+?)\s+(?:in|into|on)\s+(?:a\s+)?new\s+(?:(?:" + _BROWSER_SHORTCUT_NAMES + r")\s+)?tab(?:\s+(?:in|on)\s+(?:the\s+)?(?:" + _BROWSER_SHORTCUT_NAMES + r"))?(.*)$",
     ]
-    for pat in new_tab_patterns:
+    for idx, pat in enumerate(new_tab_patterns):
         m = re.match(pat, cleaned, flags=re.IGNORECASE)
         if m:
             verb = m.group(1).lower()
-            payload = _clean_typed_payload(m.group(2))
+            raw_body = m.group(2)
+            trailing_after_tab = str(m.group(3) or "").strip() if idx != 1 and m.lastindex and m.lastindex >= 3 else ""
+            if trailing_after_tab and re.match(r"^(?:,?\s*(?:and\s+then|and|then)\s+)", trailing_after_tab, re.I):
+                payload, followup_scroll = _split_trailing_browser_followup(f"{raw_body} {trailing_after_tab}")
+            elif idx != 1 and trailing_after_tab:
+                continue
+            else:
+                payload, followup_scroll = _split_trailing_browser_followup(raw_body)
+            payload = _sanitize_single_navigation_text(payload)
             if payload:
                 submit = not verb.startswith("type")
                 return {
@@ -527,22 +592,25 @@ def _parse_direct_browser_action(instruction: str) -> Optional[Dict[str, Any]]:
                     "text": payload,
                     "submit": submit,
                     "browser_app": browser_app,
+                    "followup_scroll": followup_scroll,
                 }
 
     # 3. Current Tab Address / Search Bar (Ctrl+L)
     addr_patterns = [
-        # "click the search bar and type echo" / "click address bar in chrome and search python"
+        # "click the search bar and type echo"
         (r"^(?:click\s+(?:on\s+)?(?:the\s+)?(?:search|address|url)\s*bar(?:\s+in\s+(?:the\s+)?(?:" + _BROWSER_SHORTCUT_NAMES + r"))?\s+(?:and\s+)?)(type|search(?:\s+for)?|look\s+up|go\s+to)\s+(.+?)$", False),
-        # "type github.com in address bar" / "type echo into search bar"
-        (r"^(type|search(?:\s+for)?|look\s+up)\s+(.+?)\s+(?:in|into|on)\s+(?:the\s+)?(?:search|address|url)\s*bar(?:\s+in\s+(?:the\s+)?(?:" + _BROWSER_SHORTCUT_NAMES + r"))?$", False),
-        # "search python in chrome" / "search echo on edge" (explicit browser target)
+        # "type github.com in address bar"
+        (r"^(type|search(?:\s+for)?|look\s+up)\s+(.+?)\s+(?:in|into|on)\s+(?:the\s+)?(?:search|address|url)\s*bar(?:\s+in\s+(?:the\s+)?(?:" + _BROWSER_SHORTCUT_NAMES + r"))?(.*)$", False),
+        # "search python in chrome"
         (r"^(search(?:\s+for)?|look\s+up)\s+(.+?)\s+(?:in|on)\s+(?:the\s+)?(" + _BROWSER_SHORTCUT_NAMES + r")$", True),
     ]
     for pat, explicit_browser in addr_patterns:
         m = re.match(pat, cleaned, flags=re.IGNORECASE)
         if m:
             verb = m.group(1).lower()
-            payload = _clean_typed_payload(m.group(2))
+            raw_body = m.group(2)
+            payload, followup_scroll = _split_trailing_browser_followup(raw_body)
+            payload = _sanitize_single_navigation_text(payload)
             if payload:
                 submit = not verb.startswith("type")
                 return {
@@ -551,6 +619,7 @@ def _parse_direct_browser_action(instruction: str) -> Optional[Dict[str, Any]]:
                     "submit": submit,
                     "browser_app": browser_app,
                     "explicit_browser": bool(explicit_browser or browser_app),
+                    "followup_scroll": followup_scroll,
                 }
 
     return None
@@ -999,6 +1068,16 @@ class PilotController:
             return not self.monitor.abort_event.is_set()
 
         try:
+            # 0. Pre-action hard block BEFORE opening, focusing, or inspecting any window
+            blocked_inst, block_inst_msg = detect_sensitive_instruction(instruction)
+            if blocked_inst:
+                return {
+                    "success": False,
+                    "blocked": True,
+                    "operation": "run_pilot_task",
+                    "summary": block_inst_msg,
+                }
+
             # Fast native browser shortcut path (Ctrl+T, Ctrl+L, Alt+Left/Right, Ctrl+R) — instant <1s, zero UIA bloat
             from execution.pilot_screen import is_browser_app_name
 
@@ -1075,8 +1154,9 @@ class PilotController:
                                 pass
                         return {"success": True, "operation": "run_pilot_task", "steps_executed": 1, "history": history, "summary": summary}
 
-                    text_val = str(browser_shortcut.get("text") or "")
+                    text_val = _sanitize_single_navigation_text(str(browser_shortcut.get("text") or ""))
                     should_submit = bool(browser_shortcut.get("submit"))
+                    followup_scroll = browser_shortcut.get("followup_scroll")
                     steps_done = 0
 
                     if kind == "new_tab_input":
@@ -1092,9 +1172,10 @@ class PilotController:
                         do_keys("ctrl+l")
                         history.append('Pressed "ctrl+l" (succeeded)')
                         steps_done += 1
-                        if not _sleep_interruptible(0.10):
+                        if not _sleep_interruptible(0.08):
                             reason = self.monitor.abort_reason or "Stopped by user."
                             return {"success": False, "aborted": True, "operation": "run_pilot_task", "summary": f"Pilot aborted: {reason}"}
+                        do_keys("backspace")
 
                     if text_val:
                         _emit_status(f'Pilot • Typing "{text_val[:24]}"')
@@ -1108,12 +1189,38 @@ class PilotController:
                         history.append('Pressed "enter" (succeeded)')
                         steps_done += 1
 
+                    if followup_scroll and not self.monitor.abort_event.is_set():
+                        _sleep_interruptible(0.20)
+                        f_dir = followup_scroll["direction"]
+                        f_edge = followup_scroll.get("edge")
+                        echo_rects = do_echo_rects() if callable(do_echo_rects) else []
+                        safe_pt = compute_safe_content_point(screen_meta.get("rect"), echo_rects)
+                        cx, cy = safe_pt if safe_pt else (None, None)
+                        _emit_status(f"Pilot • Scrolling {f_dir}")
+                        if cx is not None and cy is not None:
+                            self._move_cursor_safely(do_move, ui_cursor, cx, cy)
+                        if f_edge in ("bottom", "top") and (key_fn is not None or scroll_fn is None):
+                            do_keys("ctrl+end" if f_edge == "bottom" else "ctrl+home")
+                        else:
+                            self._execute_scroll_bursts(
+                                direction=f_dir,
+                                bursts=followup_scroll["bursts"],
+                                burst_units=followup_scroll["burst_units"],
+                                cx=cx,
+                                cy=cy,
+                                do_scroll=do_scroll,
+                            )
+                        history.append(f"Scrolled {f_dir} (succeeded)")
+                        steps_done += 1
+
                     if kind == "new_tab_input":
                         summary = (
                             f'Opened a new tab in {app_label} and searched for "{text_val}".'
                             if should_submit
                             else f'Opened a new tab in {app_label} and typed "{text_val}".'
                         )
+                        if followup_scroll:
+                            summary = f"{summary.rstrip('.')} and scrolled {followup_scroll['direction']}."
                     else:
                         summary = (
                             f'Searched for "{text_val}" in {app_label}.'
@@ -1509,7 +1616,7 @@ class PilotController:
                     executed_signatures.add(sig)
                     last_succeeded_sig = sig
                 elif action == "type_text":
-                    txt = str(plan.get("text") or "")
+                    txt = _sanitize_single_navigation_text(str(plan.get("text") or ""))
                     if not txt:
                         continue
                     if elem is not None:

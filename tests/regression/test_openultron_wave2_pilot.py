@@ -918,7 +918,7 @@ def test_pilot_fast_browser_shortcuts_new_tab_and_search_without_llm_planner():
         start_monitor=False,
     )
     assert res_addr["success"] is True
-    assert keys_calls == ["ctrl+l", "enter"]
+    assert keys_calls == ["ctrl+l", "backspace", "enter"]
     assert typed_calls == ["fastapi"]
 
 
@@ -1361,3 +1361,144 @@ def test_copilot_multistep_checkpoint_resume_preserves_remaining_step_budget():
     assert res_box.get("steps_executed") == 2
     assert res_box.get("remaining_steps") == 18
     assert len(clicks) == 2
+
+
+def test_copilot_preaction_hard_blocks_sensitive_instructions_before_focus():
+    focus_calls = []
+    inspect_calls = []
+
+    ctrl = pilot_mod.PilotController(max_steps=20, total_timeout_s=90.0)
+    res = ctrl.run(
+        "copilot: open windows credential manager and fill my login",
+        focus_fn=lambda a: focus_calls.append(a) or True,
+        inspector_fn=lambda **_kw: inspect_calls.append(True) or {},
+        start_monitor=False,
+    )
+    assert res["success"] is False
+    assert res.get("blocked") is True
+    assert "security" in res["summary"].lower()
+    assert focus_calls == []
+    assert inspect_calls == []
+
+    # AIRouter also blocks before calling ToolExecutor
+    b = _make_brain()
+    b.tool_executor.execute = MagicMock(side_effect=AssertionError("Should NOT execute tool on blocked instruction"))
+    route_res = b.ai._try_pilot_route(
+        "copilot: open windows credential manager and fill my login",
+        "copilot: open windows credential manager and fill my login",
+        "copilot open windows credential manager and fill my login",
+    )
+    assert route_res is not None
+    assert route_res[1] == ["pilot_security_block"]
+    assert "blocked for your security" in route_res[0].lower()
+
+
+def test_pilot_chained_search_strips_scroll_clause_and_dedups_glued_urls():
+    keys_calls = []
+    typed_calls = []
+    scrolled = []
+    moved = []
+
+    fake_router = MagicMock()
+    fake_router.generate.side_effect = AssertionError("Chained browser search+scroll shortcut must NOT invoke LLM planner!")
+
+    res = pilot_mod.PilotController().run(
+        "open a new tab, search for python asyncio docs, and scroll down a bit",
+        ai_router=fake_router,
+        focus_fn=lambda _a: True,
+        inspector_fn=lambda **_kw: {
+            "success": True,
+            "window_title": "New Tab — Google Chrome",
+            "app": "chrome",
+            "url": "",
+            "rect": (0, 0, 1200, 900),
+            "elements": [],
+        },
+        echo_rects_fn=lambda: [],
+        key_fn=lambda k: keys_calls.append(k) or "OK",
+        type_fn=lambda t: typed_calls.append(t) or "OK",
+        move_fn=lambda x, y: moved.append((x, y)),
+        scroll_fn=lambda d, u, x=None, y=None: scrolled.append((d, u)),
+        start_monitor=False,
+    )
+    assert res["success"] is True
+    assert keys_calls == ["ctrl+t", "enter"]
+    assert typed_calls == ["python asyncio docs"]
+    assert len(scrolled) == 2 and all(d == "down" for d, _ in scrolled)
+
+    # Glued URL concatenation protection
+    assert pilot_mod._sanitize_single_navigation_text("https://a.comhttps://b.com") == "https://b.com"
+
+
+def test_pilot_natural_multistep_routing_without_copilot_prefix():
+    b = _make_brain()
+    b.tool_executor.execute = MagicMock(return_value=json.dumps({"success": True, "summary": "Co-Pilot done"}))
+
+    for cmd, expected_max in [
+        ("scroll down to the bottom of this page and tell me the main headings", 20),
+        ("copilot: scroll down to the bottom of this page and tell me the main headings", 20),
+        ("open a new tab, search for python asyncio docs, and scroll down a bit", None),
+    ]:
+        b.tool_executor.execute.reset_mock()
+        res = b.ai._deterministic_route(cmd)
+        assert res is not None, f"Expected direct Co-Pilot/Pilot route for {cmd!r}"
+        args = b.tool_executor.execute.call_args[0][1]
+        if expected_max is not None:
+            assert args.get("max_steps") == expected_max
+
+
+def test_screen_capture_hide_restore_hook_guarantees_restore_on_error(monkeypatch, tmp_path):
+    events = []
+    monkeypatch.setattr(vision_mod, "_screenshots_dir", lambda: str(tmp_path))
+    vision_mod.set_screen_capture_visibility_hooks(
+        on_hide=lambda: events.append("hide") or True,
+        on_restore=lambda: events.append("restore"),
+    )
+    try:
+        import PIL.ImageGrab as ig
+        monkeypatch.setattr(ig, "grab", lambda **_kw: (_ for _ in ()).throw(RuntimeError("Simulated grab failure")))
+        import subprocess
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *_a, **_kw: MagicMock(returncode=1, stderr="pwsh err"),
+        )
+        try:
+            vision_mod.capture_screen_local(hide_echo_window=True)
+        except RuntimeError:
+            pass
+        assert events == ["hide", "restore"]
+    finally:
+        vision_mod.set_screen_capture_visibility_hooks(on_hide=None, on_restore=None)
+
+
+def test_checkpoint_pause_clears_chat_thinking_status_immediately():
+    _ensure_qapp()
+    from interfaces.qt_app import EchoUIController
+    from interfaces.qt_chat import ChatWindow
+    from interfaces.qt_pilot_overlay import PilotStatusPill
+
+    b = _make_brain()
+    chat = ChatWindow(brain=b)
+    chat.set_status("Thinking...")
+    assert chat.status_label.text() == "Thinking..."
+    assert chat.status_label.isHidden() is False
+
+    dummy = EchoUIController.__new__(EchoUIController)
+    dummy.chat = chat
+    dummy.pilot_pill = PilotStatusPill()
+    dummy.pilot_cursor_marker = MagicMock()
+    dummy.notify_proactive = MagicMock()
+
+    # Showing Checkpoint status clears chat "Thinking..." immediately and flips pill to Resume
+    dummy._show_pilot_status_overlay("Checkpoint • Complete verification, then Resume")
+    assert chat.status_label.text() == ""
+    assert chat.status_label.isHidden() is True
+    assert dummy.pilot_pill.pause_btn.text() == "Resume"
+
+    chat.set_status("Thinking...")
+    dummy._on_pilot_checkpoint_notice("CAPTCHA detected.")
+    assert chat.status_label.text() == ""
+    assert chat.status_label.isHidden() is True
+    dummy.pilot_pill.close()
+    chat.close()

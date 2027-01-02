@@ -748,6 +748,7 @@ class ChatWindow(QWidget):
             self.status_label.setText(text)
             self.status_label.show()
         else:
+            self.status_label.clear()
             self.status_label.hide()
         self.recalculate_geometry()
 
