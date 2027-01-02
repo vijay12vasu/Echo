@@ -500,6 +500,38 @@ def _sanitize_single_navigation_text(text: str) -> str:
     return s
 
 
+def _is_url_or_address_target(text: str, elem: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True when typing a URL or targeting a browser address/search bar."""
+    txt = str(text or "").strip()
+    if re.search(r"^(?:https?://|www\.)|[a-z0-9-]+\.(?:com|org|net|io|dev|edu|gov|ai|co)\b", txt, re.IGNORECASE):
+        return True
+    if isinstance(elem, dict):
+        el_name = str(elem.get("name") or "")
+        if re.search(r"\b(?:address|search\s*bar|url|location|omnibox)\b", el_name, re.IGNORECASE):
+            return True
+    return False
+
+
+def _extract_visible_headings_summary(elements: List[Dict[str, Any]], max_items: int = 6) -> str:
+    """Collect clean visible page headings/labels when terminating a bounded scroll loop."""
+    labels: List[str] = []
+    seen = set()
+    for el in (elements or []):
+        if not isinstance(el, dict) or el.get("is_password"):
+            continue
+        name = " ".join(str(el.get("name") or "").split()).strip()
+        if len(name) < 3 or len(name) > 80:
+            continue
+        low = name.lower()
+        if low in seen or low in {"back", "forward", "reload", "refresh", "close", "minimize", "maximize"}:
+            continue
+        seen.add(low)
+        labels.append(name)
+        if len(labels) >= max_items:
+            break
+    return "; ".join(labels)
+
+
 def _split_trailing_browser_followup(raw_payload: str) -> Tuple[str, Optional[Dict[str, Any]]]:
     """Strip trailing chained actions (e.g. ', and scroll down a bit') from search queries."""
     txt = str(raw_payload or "").strip()
@@ -1172,10 +1204,14 @@ class PilotController:
                         do_keys("ctrl+l")
                         history.append('Pressed "ctrl+l" (succeeded)')
                         steps_done += 1
-                        if not _sleep_interruptible(0.08):
+                        if not _sleep_interruptible(0.05):
                             reason = self.monitor.abort_reason or "Stopped by user."
                             return {"success": False, "aborted": True, "operation": "run_pilot_task", "summary": f"Pilot aborted: {reason}"}
+                        do_keys("ctrl+a")
                         do_keys("backspace")
+                        if not _sleep_interruptible(0.04):
+                            reason = self.monitor.abort_reason or "Stopped by user."
+                            return {"success": False, "aborted": True, "operation": "run_pilot_task", "summary": f"Pilot aborted: {reason}"}
 
                     if text_val:
                         _emit_status(f'Pilot • Typing "{text_val[:24]}"')
@@ -1184,6 +1220,8 @@ class PilotController:
                         steps_done += 1
 
                     if should_submit and not self.monitor.abort_event.is_set():
+                        # Defeat inline browser Omnibox autocomplete suffixes before pressing Enter
+                        do_keys("delete")
                         _emit_status("Pilot • Pressing enter")
                         do_keys("enter")
                         history.append('Pressed "enter" (succeeded)')
@@ -1338,6 +1376,7 @@ class PilotController:
                 }
 
             _emit_status("Pilot • Inspecting screen...")
+            consecutive_scrolls = 0
             for step in range(1, self.max_steps + 1):
                 if not self._wait_if_paused():
                     reason = self.monitor.abort_reason or "Stopped by user."
@@ -1574,6 +1613,7 @@ class PilotController:
 
                 # Execute atomic action
                 if action == "focus_window":
+                    consecutive_scrolls = 0
                     tq = str(plan.get("title_query") or plan.get("text") or "").strip()
                     _emit_status(f'Pilot • Focusing "{tq}"')
                     if do_focus(tq):
@@ -1585,6 +1625,7 @@ class PilotController:
                     else:
                         history.append(f'Focus failed for "{tq}"')
                 elif action == "click_element":
+                    consecutive_scrolls = 0
                     center = self._element_center(elem)
                     if not center:
                         return {
@@ -1616,6 +1657,7 @@ class PilotController:
                     executed_signatures.add(sig)
                     last_succeeded_sig = sig
                 elif action == "type_text":
+                    consecutive_scrolls = 0
                     txt = _sanitize_single_navigation_text(str(plan.get("text") or ""))
                     if not txt:
                         continue
@@ -1632,6 +1674,10 @@ class PilotController:
                                 }
                             do_click(cx, cy, button="left", clicks=1)
                             self.monitor.record_pilot_cursor(cx, cy)
+                    if _is_url_or_address_target(txt, elem):
+                        do_keys("ctrl+a")
+                        do_keys("backspace")
+                        _sleep_interruptible(0.04)
                     _emit_status("Pilot • Typing text")
                     do_type(txt)
                     field_desc = f'"{elem.get("name")}"' if (elem and elem.get("name")) else f"#{eid}" if eid else "active field"
@@ -1643,6 +1689,7 @@ class PilotController:
                     last_succeeded_sig = sig
                     last_typed_norm = norm_txt
                 elif action == "press_keys":
+                    consecutive_scrolls = 0
                     keys = str(plan.get("keys") or "")
                     if not keys:
                         continue
@@ -1656,6 +1703,27 @@ class PilotController:
                     executed_signatures.add(sig)
                     last_succeeded_sig = sig
                 elif action == "scroll":
+                    if consecutive_scrolls >= 2:
+                        visible_preview = _extract_visible_headings_summary(elements)
+                        done_summary = (
+                            f"Scrolled to view content. Visible on screen: {visible_preview}."
+                            if visible_preview
+                            else "Finished scrolling the page."
+                        )
+                        if callable(ui_finished):
+                            try:
+                                ui_finished(done_summary)
+                            except Exception:
+                                pass
+                        return {
+                            "success": True,
+                            "operation": "run_pilot_task",
+                            "steps_executed": step - 1,
+                            "remaining_steps": max(0, self.max_steps - (step - 1)),
+                            "history": history,
+                            "summary": done_summary,
+                        }
+                    consecutive_scrolls += 1
                     direction = str(plan.get("direction") or "down").lower()
                     bursts = max(2, min(6, int(plan.get("bursts") or 4)))
                     burst_units = max(120, min(600, int(plan.get("burst_units") or 400)))

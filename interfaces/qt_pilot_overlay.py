@@ -201,7 +201,20 @@ class PilotStatusPill(QWidget):
                 self._apply_pause_visuals(bool(paused_now))
             except Exception:
                 pass
+        self._reposition_within_screen()
+
+    def _reposition_within_screen(self) -> None:
         self.adjustSize()
+        app = QApplication.instance()
+        screen = app.primaryScreen() if app else None
+        if screen is not None:
+            geom = screen.availableGeometry()
+            margin = 16
+            max_x = max(geom.x() + margin, geom.x() + geom.width() - self.width() - margin)
+            desired_x = geom.x() + (geom.width() - self.width()) // 2
+            clamped_x = max(geom.x() + margin, min(desired_x, max_x))
+            y = geom.y() + 14
+            self.move(clamped_x, y)
 
     def trigger_stop(self) -> None:
         self.hide()
@@ -225,14 +238,7 @@ class PilotStatusPill(QWidget):
         self.status_label.setText(clean)
         inferred_paused = clean.lower().startswith(("paused", "checkpoint")) if paused is None else bool(paused)
         self._apply_pause_visuals(inferred_paused)
-        self.adjustSize()
-        app = QApplication.instance()
-        screen = app.primaryScreen() if app else None
-        if screen is not None:
-            geom = screen.availableGeometry()
-            x = geom.x() + (geom.width() - self.width()) // 2
-            y = geom.y() + 14
-            self.move(x, y)
+        self._reposition_within_screen()
         if not self.isVisible():
             self.show()
         self.raise_()

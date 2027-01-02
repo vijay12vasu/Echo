@@ -902,10 +902,10 @@ def test_pilot_fast_browser_shortcuts_new_tab_and_search_without_llm_planner():
         start_monitor=False,
     )
     assert res_search["success"] is True
-    assert keys_calls == ["ctrl+t", "enter"]
+    assert keys_calls == ["ctrl+t", "delete", "enter"]
     assert typed_calls == ["python"]
 
-    # Current tab search in chrome -> uses ctrl+l + type + enter cleanly
+    # Current tab search in chrome -> uses ctrl+l -> ctrl+a -> backspace -> type -> delete -> enter cleanly
     keys_calls.clear()
     typed_calls.clear()
     res_addr = pilot_mod.PilotController().run(
@@ -918,7 +918,7 @@ def test_pilot_fast_browser_shortcuts_new_tab_and_search_without_llm_planner():
         start_monitor=False,
     )
     assert res_addr["success"] is True
-    assert keys_calls == ["ctrl+l", "backspace", "enter"]
+    assert keys_calls == ["ctrl+l", "ctrl+a", "backspace", "delete", "enter"]
     assert typed_calls == ["fastapi"]
 
 
@@ -1422,7 +1422,7 @@ def test_pilot_chained_search_strips_scroll_clause_and_dedups_glued_urls():
         start_monitor=False,
     )
     assert res["success"] is True
-    assert keys_calls == ["ctrl+t", "enter"]
+    assert keys_calls == ["ctrl+t", "delete", "enter"]
     assert typed_calls == ["python asyncio docs"]
     assert len(scrolled) == 2 and all(d == "down" for d, _ in scrolled)
 
@@ -1502,3 +1502,106 @@ def test_checkpoint_pause_clears_chat_thinking_status_immediately():
     assert chat.status_label.isHidden() is True
     dummy.pilot_pill.close()
     chat.close()
+
+
+def test_pilot_type_text_selects_all_and_clears_before_url():
+    events = []
+    ctrl = pilot_mod.PilotController(max_steps=4)
+    res = ctrl.run(
+        "navigate to recaptcha demo",
+        inspector_fn=lambda **_kw: {
+            "success": True,
+            "window_title": "Gemini — Google Chrome",
+            "app": "chrome",
+            "url": "https://gemini.google.com/app",
+            "rect": (0, 0, 1200, 800),
+            "elements": [
+                {"id": 1, "name": "Address and search bar", "control_type": "Edit", "bbox": [120, 42, 800, 74], "is_password": False}
+            ],
+        },
+        planner_fn=lambda step, **_kw: (
+            {"action": "type_text", "id": 1, "text": "https://www.google.com/recaptcha/api2/demo"}
+            if step == 1
+            else {"action": "done", "summary": "Navigated to demo."}
+        ),
+        move_fn=lambda *_a: None,
+        click_fn=lambda x, y, **_kw: events.append(("click", x, y)),
+        key_fn=lambda k: events.append(("key", k)) or "OK",
+        type_fn=lambda t: events.append(("type", t)) or "OK",
+        start_monitor=False,
+    )
+    assert res["success"] is True
+    assert events == [
+        ("click", 460, 58),
+        ("key", "ctrl+a"),
+        ("key", "backspace"),
+        ("type", "https://www.google.com/recaptcha/api2/demo"),
+    ]
+
+
+def test_pilot_scroll_loop_cap_terminates_cleanly_and_pill_clears_thinking_on_start():
+    scroll_calls = []
+    ctrl = pilot_mod.PilotController(max_steps=10)
+    res = ctrl.run(
+        "scroll down to the bottom of this page and tell me the main headings",
+        inspector_fn=lambda **_kw: {
+            "success": True,
+            "window_title": "Python Asyncio Docs — Chrome",
+            "app": "chrome",
+            "url": "https://docs.python.org/3/library/asyncio.html",
+            "rect": (0, 0, 1200, 800),
+            "elements": [
+                {"id": 1, "name": "Coroutines and Tasks", "control_type": "Text", "bbox": [50, 120, 400, 150], "is_password": False},
+                {"id": 2, "name": "Streams", "control_type": "Text", "bbox": [50, 180, 400, 210], "is_password": False},
+            ],
+        },
+        planner_fn=lambda **_kw: {"action": "scroll", "direction": "down"},
+        move_fn=lambda *_a: None,
+        scroll_fn=lambda d, u, x=None, y=None: scroll_calls.append((d, u)),
+        start_monitor=False,
+    )
+    assert res["success"] is True
+    assert res["steps_executed"] == 2
+    assert len(scroll_calls) == 8  # capped at 2 consecutive scroll steps (2 x 4 bursts)
+    assert "Coroutines and Tasks" in res["summary"]
+
+    # Active Pilot status also clears chat "Thinking..." immediately (not only Checkpoint/Paused)
+    _ensure_qapp()
+    from interfaces.qt_app import EchoUIController
+    from interfaces.qt_chat import ChatWindow
+    from interfaces.qt_pilot_overlay import PilotStatusPill
+
+    b = _make_brain()
+    chat = ChatWindow(brain=b)
+    chat.set_status("Thinking...")
+    dummy = EchoUIController.__new__(EchoUIController)
+    dummy.chat = chat
+    dummy.pilot_pill = PilotStatusPill()
+    dummy.pilot_cursor_marker = MagicMock()
+
+    dummy._show_pilot_status_overlay("Pilot • Scrolling down")
+    assert chat.status_label.text() == ""
+    assert chat.status_label.isHidden() is True
+    dummy.pilot_pill.close()
+    chat.close()
+
+
+def test_pilot_status_pill_clamps_within_narrow_screen_bounds(monkeypatch):
+    from PySide6.QtCore import QRect
+
+    app = _ensure_qapp()
+    from interfaces.qt_pilot_overlay import PilotStatusPill
+
+    narrow_geom = QRect(0, 0, 360, 800)
+    fake_screen = MagicMock()
+    fake_screen.availableGeometry.return_value = narrow_geom
+    monkeypatch.setattr(app, "primaryScreen", lambda: fake_screen)
+
+    pill = PilotStatusPill()
+    pill.show_status("Checkpoint • Complete verification, then Resume")
+    pill.adjustSize()
+    right_edge = pill.x() + pill.width()
+    assert pill.x() >= narrow_geom.x() + 16
+    if pill.width() + 32 <= narrow_geom.width():
+        assert right_edge <= narrow_geom.x() + narrow_geom.width() - 16
+    pill.close()
