@@ -581,4 +581,27 @@ def parse_playbook_command(text: str) -> Optional[Dict[str, Any]]:
     if m_dont and not raw.endswith("?"):
         return {"action": "teach_rule", "topic": _extract_topic(raw), "instruction": raw, "raw": raw}
 
+    # 5. Conversational strategy tips ("u can see taskbar ryt... so i say any apps from taskbar.. u can use window key shortcuts to open oki")
+    if not raw.endswith("?") and re.search(
+        r"(?:\bso\s+(?:if\s+)?i\s+(?:say|ask\s+(?:for|about))\b|\bwhen\s+i\s+(?:say|ask\s+(?:for|about))\b).+?"
+        r"\b(?:u|you)\s+(?:can|could|should|need\s+to)\s+(?:use|check|open|run|press|hit|click|look|do)\b",
+        raw,
+        re.IGNORECASE,
+    ):
+        cleaned_tip = _strip_teaching_filler(raw)
+        # Drop leading rhetorical warmup ("u can see taskbar ryt... ") before "so i say ..." if present
+        m_so = re.search(r"\b(?:so\s+(?:if\s+)?i\s+(?:say|ask)|when\s+i\s+(?:say|ask))\b(.+)$", cleaned_tip, re.IGNORECASE)
+        body = m_so.group(0).strip() if m_so else cleaned_tip
+        body = re.sub(r"\.{2,}", ", ", body)
+        body = " ".join(body.split())
+        topic = _extract_topic(body)
+        if body:
+            return {
+                "action": "teach_rule",
+                "topic": topic,
+                "instruction": body,
+                "raw": raw,
+                "strategy_tip": True,
+            }
+
     return None

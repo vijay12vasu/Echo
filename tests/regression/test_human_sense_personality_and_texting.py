@@ -431,3 +431,23 @@ def test_question_vs_work_guard_blocks_mutating_actions_keeps_read_lookups(monke
         res = b.ai._deterministic_route(cmd)
         assert res is not None, f"Expected deterministic route for {cmd!r}"
         assert any(t[0] == expected_tool for t in tool_calls), (cmd, tool_calls)
+
+
+def test_self_awareness_manifest_and_resourceful_problem_solving_injected():
+    from brain.memory.unified_context import UnifiedMemoryContextBuilder
+
+    b = _make_brain()
+    builder = UnifiedMemoryContextBuilder(b.memory)
+
+    prompt_text = builder.build_prompt("open youtube from taskbar", intent_label="conversation")
+    msgs = builder.build_messages("open youtube from taskbar", intent_label="conversation")
+    sys_msg = msgs[0]["content"]
+
+    for rendered in (prompt_text, sys_msg):
+        assert "=== ECHO REAL CAPABILITIES & PROBLEM-SOLVING ===" in rendered
+        assert "WinRT OCR" in rendered
+        assert "Win+1..9" in rendered
+        assert "Pilot/Co-Pilot" in rendered
+        assert "Playbook" in rendered
+        assert "Resourceful Problem-Solving Rule" in rendered
+        assert "never touch passwords, Credential Manager, UAC, or banking/payment screens" in rendered

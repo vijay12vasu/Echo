@@ -522,6 +522,11 @@ class UnifiedMemoryContextBuilder:
                 f"{PersonalityEngine.core_voice_guidance()}"
             )
 
+        head_parts.append(
+            "=== ECHO REAL CAPABILITIES & PROBLEM-SOLVING ===\n"
+            f"{PersonalityEngine.ECHO_SELF_AWARENESS_RULES}"
+        )
+
         if not is_standalone_greeting:
             style_mem = getattr(self.memory, "style", None) if self.memory else None
             format_style = getattr(style_mem, "format_prompt_block", None)

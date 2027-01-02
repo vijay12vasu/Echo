@@ -123,13 +123,18 @@ def test_playbook_workflow_teach_run_inspect_and_forget():
     assert "Study mode is" in q_reply
     assert exec_calls == []
 
-    # Invoke workflow directly
+    # Invoke workflow directly -> quiet human reply, trace recorded for follow-up
     b.ai.generate_with_tools = MagicMock(side_effect=AssertionError("LLM must NOT run for deterministic workflow steps"))
     run_reply = b.think("study mode")
-    assert 'Ran workflow "study mode"' in run_reply
+    assert run_reply == "Done."
+    assert "Ran workflow" not in run_reply
     assert [c[0] for c in exec_calls] == ["set_mute", "set_brightness"]
     assert exec_calls[0][1] == {"muted": True}
     assert exec_calls[1][1] == {"level": 45}
+
+    trace_reply = b.think("what did you just do?")
+    assert "study mode" in trace_reply.lower()
+    assert "mute volume" in trace_reply.lower()
 
     # Forget workflow & confirm cleared
     forgot = b.think("forget the workflow study mode")
@@ -216,14 +221,26 @@ def test_casual_playbook_teaching_saves_locally_and_overrides_builtin_chrome_rou
     assert saved_wfs[0]["trigger"] == "youtube"
     assert saved_wfs[0]["steps"] == ["click window + 5"]
 
-    # 2. Saying "open youtube", "youtube", or "open yt" triggers the taught workflow (Win + 5), NEVER Chrome
-    for invoke_phrase in ("open youtube", "youtube", "open yt"):
+    # 2. Saying "open youtube", "youtube", or "open yt" triggers the taught workflow (Win + 5) quietly, NEVER Chrome
+    for invoke_phrase, expected_quiet in (
+        ("open youtube", "Opened youtube."),
+        ("youtube", "Done."),
+        ("open yt", "Opened youtube."),
+    ):
         dispatched_hotkeys.clear()
         out = b.think(invoke_phrase)
-        assert 'Ran workflow "youtube"' in out
-        assert "Pressed Win + 5." in out
+        assert out == expected_quiet, (invoke_phrase, out)
+        assert "Pressed Win + 5" not in out
+        assert "1. click window + 5" not in out
+        assert b.ai._last_workflow_trace["trigger"] == "youtube"
+        assert any("Pressed Win + 5." in s for s in b.ai._last_workflow_trace["steps"])
         assert dispatched_hotkeys == [["win", "5"]], (invoke_phrase, dispatched_hotkeys)
     assert chrome_or_app_calls == []
+
+    # Asking what Echo did reveals the traced steps on demand
+    explained = b.think("what did you do?")
+    assert "youtube" in explained.lower()
+    assert "Pressed Win + 5." in explained
 
     # 3. Question guard: "what is youtube?" stays answer-only and never runs Win + 5
     dispatched_hotkeys.clear()
@@ -231,3 +248,21 @@ def test_casual_playbook_teaching_saves_locally_and_overrides_builtin_chrome_rou
     q_ans = b.think("what is youtube?")
     assert "video platform" in q_ans
     assert dispatched_hotkeys == []
+
+
+def test_casual_strategy_tip_saved_locally_without_cloud():
+    b = _make_stub_brain()
+
+    ack = b.think(
+        "u can see taskbar ryt... so i say any apps from taskbar.. u can use window key shortcuts to open oki"
+    )
+    assert ack.startswith("Noted —")
+
+    rules = b.memory.playbook.list_entries(kind="rule")
+    assert len(rules) == 1
+    assert "window key shortcuts" in rules[0]["instruction"].lower()
+
+    builder = UnifiedMemoryContextBuilder(b.memory)
+    prompt_text = builder.build_prompt("open notepad from taskbar", intent_label="conversation")
+    assert "=== LEARNED WORK PLAYBOOK (FOLLOW THESE) ===" in prompt_text
+    assert "window key shortcuts" in prompt_text.lower()

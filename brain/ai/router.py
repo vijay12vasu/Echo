@@ -3009,7 +3009,25 @@ class AIRouter:
                 store = None
         return store
 
-    def _run_playbook_workflow(self, workflow: dict, store, _seen_triggers: Optional[set] = None) -> tuple:
+    def _format_quiet_workflow_reply(self, trigger: str, user_prompt: str) -> str:
+        """Return a brief human-like completion instead of dumping mechanical workflow step logs."""
+        clean_trig = " ".join(str(trigger or "").strip().split())
+        low_prompt = " ".join(str(user_prompt or "").strip().lower().split())
+        if re.match(r"^(?:please\s+)?open\b", low_prompt) and clean_trig:
+            return f"Opened {clean_trig}."
+        if re.match(r"^(?:please\s+)?launch\b", low_prompt) and clean_trig:
+            return f"Launched {clean_trig}."
+        if re.match(r"^(?:please\s+)?start\b", low_prompt) and clean_trig:
+            return f"Started {clean_trig}."
+        return "Done."
+
+    def _run_playbook_workflow(
+        self,
+        workflow: dict,
+        store,
+        _seen_triggers: Optional[set] = None,
+        user_prompt: str = "",
+    ) -> tuple:
         """Execute a taught Playbook workflow sequentially through Echo's safe tools/router."""
         trigger = str(workflow.get("trigger") or "").strip()
         steps = [str(s or "").strip() for s in (workflow.get("steps") or []) if str(s or "").strip()]
@@ -3033,17 +3051,20 @@ class AIRouter:
 
         step_outputs = []
         used_tools = ["playbook_workflow"]
+        halted_reply = None
         prev_seen = getattr(self, "_active_playbook_triggers", None)
         self._active_playbook_triggers = seen
         try:
             for idx, step in enumerate(steps, 1):
                 if is_pilot_abort_requested():
+                    halted_reply = "Aborted."
                     step_outputs.append(f"{idx}. Aborted by Esc.")
                     break
                 try:
                     from execution.pilot_mode import detect_sensitive_instruction
                     blocked, reason = detect_sensitive_instruction(step)
                     if blocked:
+                        halted_reply = reason
                         step_outputs.append(f"{idx}. Blocked: {reason}")
                         break
                 except Exception:
@@ -3063,13 +3084,20 @@ class AIRouter:
                 step_outputs.append(f"{idx}. {step} -> {out_text or 'done'}")
 
                 low_out = out_text.lower()
-                if any(marker in low_out for marker in ("blocked", "refused", "aborted", "confirm", "yes to proceed")):
+                if any(marker in low_out for marker in ("blocked", "refused", "aborted", "confirm", "yes to proceed", "failed", "error:")):
+                    halted_reply = out_text or "Workflow stopped before completing."
                     break
         finally:
             self._active_playbook_triggers = prev_seen
 
-        summary = f"Ran workflow \"{trigger}\":\n" + "\n".join(step_outputs)
-        return summary, used_tools
+        quiet_reply = halted_reply or self._format_quiet_workflow_reply(trigger, user_prompt)
+        self._last_workflow_trace = {
+            "trigger": trigger,
+            "steps": list(step_outputs),
+            "reply": quiet_reply,
+            "succeeded": halted_reply is None,
+        }
+        return quiet_reply, used_tools
 
     def _try_playbook_route(self, prompt: str):
         """Handle Playbook teaching, inspection, deletion, and taught workflow runs."""
@@ -3081,6 +3109,19 @@ class AIRouter:
             from brain.memory.playbook import parse_playbook_command, _is_sensitive_playbook_text, _normalize_phrase
         except Exception:
             return None
+
+        # Answer explicit follow-ups asking what the last quiet workflow did
+        norm_p = _normalize_phrase(prompt)
+        if re.fullmatch(
+            r"(?:please\s+)?(?:what\s+did\s+(?:you|u)\s+(?:just\s+)?do|show\s+(?:the\s+)?(?:last\s+)?(?:workflow\s+)?steps?)",
+            norm_p,
+        ):
+            trace = getattr(self, "_last_workflow_trace", None)
+            if isinstance(trace, dict) and trace.get("steps"):
+                return (
+                    f"Last workflow \"{trace.get('trigger', '')}\":\n" + "\n".join(trace["steps"]),
+                    ["playbook_trace"],
+                )
 
         cmd = parse_playbook_command(prompt)
         if cmd is not None:
@@ -3105,6 +3146,8 @@ class AIRouter:
                         saved = store.add_or_update_rule(cmd.get("topic") or "", cmd.get("instruction") or "")
                     except PermissionError as exc:
                         return str(exc), ["playbook_refused"]
+                    if cmd.get("strategy_tip"):
+                        return f"Noted — I'll remember that for {saved['topic']}.", ["playbook_teach"]
                     verb = "Updated" if saved.get("action") == "updated" else "Saved"
                     return f"{verb} Playbook rule [{saved['topic']}]: {saved['instruction']}", ["playbook_teach"]
                 if action == "teach_workflow":
@@ -3122,7 +3165,12 @@ class AIRouter:
             if wf is not None:
                 active_trigs = getattr(self, "_active_playbook_triggers", None) or set()
                 if _normalize_phrase(wf.get("trigger") or "") not in active_trigs:
-                    return self._run_playbook_workflow(wf, store, _seen_triggers=active_trigs)
+                    return self._run_playbook_workflow(
+                        wf,
+                        store,
+                        _seen_triggers=active_trigs,
+                        user_prompt=prompt,
+                    )
         return None
 
     def _try_pilot_route(self, prompt: str, p: str, p_clean: str):
