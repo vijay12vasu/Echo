@@ -3026,11 +3026,11 @@ class AIRouter:
         ):
             return None
 
-        if re.fullmatch(r"(?:please\s+)?(?:stop|abort|halt|cancel|end|exit)\s+(?:the\s+)?pilot(?:\s+mode|\s+task)?", norm):
+        if re.fullmatch(r"(?:please\s+)?(?:stop|abort|halt|cancel|end|exit)\s+(?:the\s+)?(?:co-?)?pilot(?:\s+mode|\s+task)?", norm):
             return self._run_windows_tool("stop_pilot_task", {}), ["stop_pilot_task"]
-        if re.fullmatch(r"(?:please\s+)?pause\s+(?:the\s+)?pilot(?:\s+mode|\s+task)?", norm):
+        if re.fullmatch(r"(?:please\s+)?pause\s+(?:the\s+)?(?:co-?)?pilot(?:\s+mode|\s+task)?", norm):
             return self._run_windows_tool("pause_pilot_task", {}), ["pause_pilot_task"]
-        if re.fullmatch(r"(?:please\s+)?(?:resume|continue|unpause)\s+(?:the\s+)?pilot(?:\s+mode|\s+task)?", norm):
+        if re.fullmatch(r"(?:please\s+)?(?:resume|continue|unpause)\s+(?:the\s+)?(?:co-?)?pilot(?:\s+mode|\s+task)?", norm):
             return self._run_windows_tool("resume_pilot_task", {}), ["resume_pilot_task"]
 
         # Bare "pause" / "resume" / "stop" / "end" control Pilot ONLY while a Pilot task is actively running.
@@ -3057,19 +3057,23 @@ class AIRouter:
                 return self._run_windows_tool("stop_pilot_task", {}), ["stop_pilot_task"]
 
         m_explicit = re.match(
-            r"^(?:pilot\s*[:,-]\s*|use\s+pilot(?:\s+mode)?\s+to\s+|in\s+pilot(?:\s+mode)?\s*[,:]?\s*)(.+)$",
+            r"^(?:(co-?pilot|pilot)\s*[:,-]\s*|use\s+(co-?pilot|pilot)(?:\s+mode)?\s+to\s+|in\s+(co-?pilot|pilot)(?:\s+mode)?\s*[,:]?\s*)(.+)$",
             raw,
             re.IGNORECASE,
         )
         if m_explicit:
-            goal = m_explicit.group(1).strip()
+            mode_tok = next((g for g in m_explicit.groups()[:3] if g), "pilot").lower()
+            goal = (m_explicit.group(4) or "").strip()
             if goal:
                 if callable(set_pilot_ai_router):
                     try:
                         set_pilot_ai_router(self)
                     except Exception:
                         pass
-                return self._run_windows_tool("run_pilot_task", {"instruction": goal}), ["run_pilot_task"]
+                tool_args = {"instruction": goal}
+                if "copilot" in mode_tok or "co-pilot" in mode_tok:
+                    tool_args["max_steps"] = 20
+                return self._run_windows_tool("run_pilot_task", tool_args), ["run_pilot_task"]
 
         if re.fullmatch(r"(?:please\s+)?click\s+(?:the\s+)?start\s+button[.!]?", p):
             return None

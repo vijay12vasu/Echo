@@ -223,7 +223,7 @@ class PilotStatusPill(QWidget):
         if len(clean) > 64:
             clean = clean[:61].rstrip() + "..."
         self.status_label.setText(clean)
-        inferred_paused = clean.lower().startswith("paused") if paused is None else bool(paused)
+        inferred_paused = clean.lower().startswith(("paused", "checkpoint")) if paused is None else bool(paused)
         self._apply_pause_visuals(inferred_paused)
         self.adjustSize()
         app = QApplication.instance()

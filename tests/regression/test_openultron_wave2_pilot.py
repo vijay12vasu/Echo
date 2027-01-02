@@ -1000,3 +1000,170 @@ def test_unified_llm_tool_selection_exposes_pilot_only_for_casual_ui_requests():
 
     chat_tools = b._select_unified_tools("i'm feeling down today", casual_ui_assess)
     assert "run_pilot_task" not in {fn.__name__ for fn in chat_tools}
+
+
+def test_copilot_captcha_and_2fa_checkpoint_auto_pause_resume_and_budget():
+    import threading
+    import time
+
+    # 1. Detector distinguishes CAPTCHA & 2FA checkpoints cleanly from hard-blocked passwords/banking
+    hit_cap, reason_cap = pilot_screen_mod.detect_human_checkpoint(
+        "Security Check — Google Chrome",
+        "https://challenges.cloudflare.com/cdn-cgi/challenge",
+        [{"id": 1, "name": "Verify you are human", "control_type": "CheckBox", "is_password": False}],
+    )
+    assert hit_cap is True and "captcha" in reason_cap.lower()
+
+    hit_2fa, reason_2fa = pilot_screen_mod.detect_human_checkpoint(
+        "Sign in verification — Edge",
+        "https://example.com/mfa",
+        [{"id": 1, "name": "Enter 6-digit code from Authenticator", "control_type": "Edit", "is_password": False}],
+    )
+    assert hit_2fa is True and "2fa" in reason_2fa.lower()
+
+    # Password fields MUST remain strictly hard-blocked (NOT downgraded to a checkpoint)
+    hit_pwd, _ = pilot_screen_mod.detect_human_checkpoint(
+        "Account Sign In",
+        "https://example.com/login",
+        [{"id": 1, "name": "Password", "control_type": "Edit", "is_password": True}],
+    )
+    assert hit_pwd is False
+
+    # 2. Co-Pilot budget supports max_steps=20, total_timeout_s=90.0 while defaults stay compact
+    default_ctrl = pilot_mod.PilotController()
+    assert default_ctrl.max_steps == 8 and default_ctrl.total_timeout_s == 30.0
+    long_ctrl = pilot_mod.PilotController(max_steps=20, total_timeout_s=90.0)
+    assert long_ctrl.max_steps == 20 and long_ctrl.total_timeout_s == 90.0
+    assert pilot_mod.is_copilot_long_task("copilot: fill out application form step by step") is True
+
+    # Router forwards "copilot: ..." with max_steps=20
+    b = _make_brain()
+    b.tool_executor.execute = MagicMock(return_value=json.dumps({"success": True, "summary": "Co-Pilot done"}))
+    b.ai._try_pilot_route("copilot: fill out form", "copilot: fill out form", "copilot fill out form")
+    b.tool_executor.execute.assert_called_once_with("run_pilot_task", {"instruction": "fill out form", "max_steps": 20})
+
+    # 3. Mid-run CAPTCHA checkpoint auto-pauses, updates PilotStatusPill & notification callback, suspends mouse abort, preserves deadline, and resumes cleanly
+    _ensure_qapp()
+    statuses = []
+    checkpoints = []
+    clicks = []
+    hidden = []
+    ctrl = pilot_mod.PilotController(max_steps=20, total_timeout_s=90.0)
+    pill = PilotStatusPill(
+        pause_callback=ctrl.toggle_pause,
+        stop_callback=lambda: ctrl.stop("Ended by user."),
+    )
+    ckpt_gate = threading.Event()
+    res_box = {}
+    inspect_count = 0
+
+    def _inspector(**_kw):
+        nonlocal inspect_count
+        inspect_count += 1
+        if inspect_count == 1:
+            return {
+                "success": True,
+                "window_title": "Just a moment... — Chrome",
+                "app": "chrome",
+                "url": "https://example.com/cdn-cgi/challenge",
+                "rect": (0, 0, 1200, 900),
+                "elements": [{"id": 1, "name": "Verify you are human", "control_type": "CheckBox", "bbox": [200, 200, 240, 240], "is_password": False}],
+            }
+        return {
+            "success": True,
+            "window_title": "Dashboard — Chrome",
+            "app": "chrome",
+            "url": "https://example.com/dashboard",
+            "rect": (0, 0, 1200, 900),
+            "elements": [{"id": 2, "name": "Continue", "control_type": "Button", "bbox": [400, 300, 500, 340], "is_password": False}],
+        }
+
+    plan_calls = 0
+
+    def _planner(**_kw):
+        nonlocal plan_calls
+        plan_calls += 1
+        if plan_calls == 1:
+            return {"action": "click_element", "id": 2}
+        return {"action": "done", "summary": "Completed workflow after checkpoint."}
+
+    t = threading.Thread(
+        target=lambda: res_box.update(
+            ctrl.run(
+                "copilot: continue dashboard flow",
+                inspector_fn=_inspector,
+                planner_fn=_planner,
+                click_fn=lambda *a, **kw: clicks.append(a) or "Clicked",
+                move_fn=lambda *_a: None,
+                on_status=lambda s: statuses.append(s),
+                on_checkpoint=lambda r: (checkpoints.append(r), ckpt_gate.set()),
+                on_hide=lambda: hidden.append("hide"),
+                start_monitor=False,
+            )
+        ),
+        daemon=True,
+    )
+    t.start()
+    assert ckpt_gate.wait(timeout=3.0)
+    time.sleep(0.05)
+
+    assert ctrl.is_paused is True
+    assert checkpoints and "captcha" in checkpoints[0].lower()
+    assert any(s.startswith("Checkpoint •") for s in statuses)
+
+    # Pill switches to paused amber "Resume" UI when shown the Checkpoint status string
+    pill.show_status(statuses[-1])
+    assert pill.pause_btn.text() == "Resume"
+
+    # Mouse movement must NOT abort during checkpoint pause, whereas single-Esc remains armed on monitor
+    ctrl.monitor.mark_expected_cursor(200, 200)
+    assert ctrl.monitor.poll_once(esc_state=0, cursor_pos=(950, 850)) is False
+    esc_only_mon = pilot_mod.PilotSafetyMonitor()
+    esc_only_mon.set_paused(True)
+    assert esc_only_mon.poll_once(esc_state=0x8000, cursor_pos=(950, 850)) is True
+
+    before_deadline = ctrl.deadline_at
+    time.sleep(0.10)
+    # Click Resume on the pill -> re-inspects screen, advances deadline, clicks Continue, and finishes
+    pill.pause_btn.click()
+    t.join(timeout=3.0)
+    pill.close()
+
+    assert res_box.get("success") is True
+    assert res_box.get("summary") == "Completed workflow after checkpoint."
+    assert inspect_count >= 2
+    assert len(clicks) == 1
+    assert ctrl.deadline_at > before_deadline
+    assert pilot_mod.get_active_pilot_controller() is None
+
+
+def test_copilot_checkpoint_still_hard_blocks_password_uac_and_banking():
+    clicks = []
+    checkpoints = []
+
+    for title, url, elems in [
+        ("Sign In — 1Password", "https://1password.com", [{"id": 1, "name": "Verify you are human", "control_type": "Button", "bbox": [10, 10, 50, 30], "is_password": False}]),
+        ("Checkout Payment", "https://checkout.stripe.com/pay", [{"id": 1, "name": "Enter OTP", "control_type": "Edit", "bbox": [10, 10, 50, 30], "is_password": False}]),
+        ("Account Verify", "https://example.com", [{"id": 1, "name": "Master Password", "control_type": "Edit", "bbox": [10, 10, 50, 30], "is_password": True}]),
+    ]:
+        ctrl = pilot_mod.PilotController(max_steps=20, total_timeout_s=90.0)
+        res = ctrl.run(
+            "copilot: submit form",
+            inspector_fn=lambda t=title, u=url, e=elems, **_kw: {
+                "success": True,
+                "window_title": t,
+                "app": "chrome",
+                "url": u,
+                "rect": (0, 0, 1000, 700),
+                "elements": e,
+            },
+            planner_fn=lambda **_kw: {"action": "click_element", "id": 1},
+            click_fn=lambda *a, **kw: clicks.append(a),
+            on_checkpoint=lambda r: checkpoints.append(r),
+            start_monitor=False,
+        )
+        assert res["success"] is False
+        assert res.get("blocked") is True
+
+    assert clicks == []
+    assert checkpoints == []

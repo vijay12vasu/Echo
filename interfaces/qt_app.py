@@ -92,6 +92,7 @@ class BrainBridge(QObject):
     pilot_cursor_signal = Signal(int, int)
     pilot_hide_signal = Signal()
     pilot_finished_signal = Signal(str)
+    pilot_checkpoint_signal = Signal(str)
 
     def __init__(self, chat):
         super().__init__()
@@ -118,6 +119,7 @@ class BrainBridge(QObject):
         self.pilot_cursor_signal.connect(self._on_pilot_cursor, Qt.QueuedConnection)
         self.pilot_hide_signal.connect(self._on_pilot_hide, Qt.QueuedConnection)
         self.pilot_finished_signal.connect(self._on_pilot_finished, Qt.QueuedConnection)
+        self.pilot_checkpoint_signal.connect(self._on_pilot_checkpoint, Qt.QueuedConnection)
         # Explicit QueuedConnection: emitters are background threads
         self.response_signal.connect(self.chat.receive_response, Qt.QueuedConnection)
         if callable(getattr(self.chat, "receive_chunk", None)):
@@ -369,6 +371,12 @@ class BrainBridge(QObject):
         if handler:
             handler(summary)
 
+    @Slot(str)
+    def _on_pilot_checkpoint(self, reason):
+        handler = getattr(self, "pilot_checkpoint_handler", None)
+        if handler:
+            handler(reason)
+
 
 def _queue_chat_status_clear_if_current(bridge, chat, generation: int):
     """Clear the current request status through Qt instead of calling a QWidget from a worker."""
@@ -523,6 +531,7 @@ class EchoUIController(QObject):
         self.bridge.pilot_cursor_handler = self._show_pilot_cursor_overlay
         self.bridge.pilot_hide_handler = self._hide_pilot_overlays
         self.bridge.pilot_finished_handler = self._on_pilot_finished_notice
+        self.bridge.pilot_checkpoint_handler = self._on_pilot_checkpoint_notice
         try:
             from execution.pilot_mode import set_pilot_ai_router, set_pilot_ui_callbacks
             set_pilot_ai_router(self.brain.ai)
@@ -532,6 +541,7 @@ class EchoUIController(QObject):
                 on_hide=self.bridge.pilot_hide_signal.emit,
                 on_finished=self.bridge.pilot_finished_signal.emit,
                 on_abort=self.bridge.pilot_hide_signal.emit,
+                on_checkpoint=self.bridge.pilot_checkpoint_signal.emit,
             )
         except Exception as exc:
             print(f"[EchoUI] Pilot overlay integration unavailable: {type(exc).__name__}")
@@ -752,6 +762,16 @@ class EchoUIController(QObject):
         chat = getattr(self, "chat", None)
         if chat is None or not chat.isVisible():
             self.notify_proactive("Echo", clean_msg, notification_type="pilot_completed")
+
+    def _on_pilot_checkpoint_notice(self, reason: str):
+        clean_reason = str(reason or "Verification needed.").strip()
+        chat = getattr(self, "chat", None)
+        if chat is None or not chat.isVisible():
+            self.notify_proactive(
+                "Echo Co-Pilot Checkpoint",
+                f"{clean_reason} Complete verification, then click Resume.",
+                notification_type="pilot_checkpoint",
+            )
 
     def _on_toast_activation(self, payload):
         """Restore this chat and display its stored task/event result."""
