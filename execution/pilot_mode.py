@@ -83,7 +83,7 @@ Rules:
 - If the user's goal is satisfied, immediately return {{"action": "done", "summary": "..."}}.
 - Reuse already-open windows first and only use element ids listed below.
 - Never enter passwords, PINs, OTPs, or payment details.
-
+{playbook_block}
 USER GOAL: {instruction}
 STEP: {step}/{max_steps}
 COMPLETED STEPS SO FAR:
@@ -879,6 +879,19 @@ class PilotController:
         if router is None:
             return None
 
+        playbook_block = ""
+        try:
+            pb_store = getattr(getattr(router, "memory", None), "playbook", None)
+            if pb_store is None:
+                from brain.memory.playbook import get_active_playbook_store
+                pb_store = get_active_playbook_store()
+            if pb_store is not None and callable(getattr(pb_store, "format_prompt_block", None)):
+                raw_pb = str(pb_store.format_prompt_block(query=instruction, max_items=6, for_cloud=True) or "").strip()
+                if raw_pb:
+                    playbook_block = f"\n{raw_pb}\n"
+        except Exception:
+            playbook_block = ""
+
         prompt = _PILOT_PLANNER_PROMPT.format(
             instruction=instruction,
             step=step,
@@ -888,6 +901,7 @@ class PilotController:
             app=str(screen.get("app") or ""),
             url=str(screen.get("url") or ""),
             elements_text=self._format_elements_for_planner(screen.get("elements") or []),
+            playbook_block=playbook_block,
         )
         try:
             from brain.ai.privacy_scrubber import scrub_text_for_cloud

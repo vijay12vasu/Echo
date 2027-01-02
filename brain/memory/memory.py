@@ -5,6 +5,7 @@ from brain.memory.project_memory import ProjectMemory
 from brain.memory.knowledge_base import KnowledgeBase
 from brain.memory.task_memory import TaskMemory
 from brain.memory.style_profile import StyleProfile
+from brain.memory.playbook import PlaybookStore, set_active_playbook_store
 
 
 class Memory:
@@ -17,6 +18,8 @@ class Memory:
         self.events = EventMemory()
         self.projects = ProjectMemory()
         self.style = StyleProfile()
+        self.playbook = PlaybookStore()
+        set_active_playbook_store(self.playbook)
         
         from brain.memory.failure_memory import FailureMemory
         self.failures = FailureMemory()

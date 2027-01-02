@@ -37,6 +37,7 @@ def isolate_echo_database(tmp_path_factory, monkeypatch):
         "UI_STATE_FILE": os.path.join(test_db_dir, "ui_state.json"),
         "PROACTIVE_STATE_FILE": os.path.join(test_db_dir, "proactive_state.json"),
         "ROUTINES_FILE": os.path.join(test_db_dir, "routines.json"),
+        "PLAYBOOK_FILE": os.path.join(test_db_dir, "playbook.json"),
         "STYLE_PROFILE_FILE": os.path.join(test_db_dir, "style_profile.json"),
         "LOGS_DIR": test_logs_dir,
         "AI_TIMING_LOG_FILE": os.path.join(test_logs_dir, "ai.log"),
@@ -59,6 +60,7 @@ def isolate_echo_database(tmp_path_factory, monkeypatch):
         "brain.memory.intention_memory": ("INTENTIONS_FILE",),
         "brain.cognition.proactive_engine": ("PROACTIVE_STATE_FILE",),
         "execution.routines": ("ROUTINES_FILE",),
+        "brain.memory.playbook": ("PLAYBOOK_FILE",),
         "brain.memory.style_profile": ("STYLE_PROFILE_FILE",),
         "interfaces.qt_chat": ("UI_STATE_FILE",),
     }

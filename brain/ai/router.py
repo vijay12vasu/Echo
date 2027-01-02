@@ -2998,6 +2998,120 @@ class AIRouter:
         reply = self.generate("fast_response", wingman_prompt)
         return reply, ["read_clipboard_text", "reply_wingman"]
 
+    def _get_playbook_store(self):
+        mem = getattr(self, "memory", None)
+        store = getattr(mem, "playbook", None) if mem is not None else None
+        if store is None:
+            try:
+                from brain.memory.playbook import get_active_playbook_store
+                store = get_active_playbook_store()
+            except Exception:
+                store = None
+        return store
+
+    def _run_playbook_workflow(self, workflow: dict, store) -> tuple:
+        """Execute a taught Playbook workflow sequentially through Echo's safe tools/router."""
+        trigger = str(workflow.get("trigger") or "").strip()
+        steps = [str(s or "").strip() for s in (workflow.get("steps") or []) if str(s or "").strip()]
+        if not steps:
+            return f"Workflow '{trigger}' has no steps yet.", ["playbook_workflow"]
+
+        try:
+            from execution.pilot_mode import detect_sensitive_instruction, clear_pilot_abort, is_pilot_abort_requested
+            blocked, reason = detect_sensitive_instruction(trigger + " ; " + " ; ".join(steps))
+            if blocked:
+                return reason, ["playbook_refused"]
+            clear_pilot_abort()
+        except Exception:
+            is_pilot_abort_requested = lambda: False  # noqa: E731
+
+        step_outputs = []
+        used_tools = ["playbook_workflow"]
+        for idx, step in enumerate(steps, 1):
+            if is_pilot_abort_requested():
+                step_outputs.append(f"{idx}. Aborted by Esc.")
+                break
+            try:
+                from execution.pilot_mode import detect_sensitive_instruction
+                blocked, reason = detect_sensitive_instruction(step)
+                if blocked:
+                    step_outputs.append(f"{idx}. Blocked: {reason}")
+                    break
+            except Exception:
+                pass
+
+            res = self._deterministic_route(step)
+            if res is None:
+                res = self.generate_with_tools(step, [])
+            if isinstance(res, tuple):
+                out_text, step_tools = str(res[0] or "").strip(), list(res[1] or [])
+            else:
+                out_text, step_tools = str(res or "").strip(), []
+
+            for t in step_tools:
+                if t not in used_tools:
+                    used_tools.append(t)
+            step_outputs.append(f"{idx}. {step} -> {out_text or 'done'}")
+
+            low_out = out_text.lower()
+            if any(marker in low_out for marker in ("blocked", "refused", "aborted", "confirm", "yes to proceed")):
+                break
+
+        summary = f"Ran workflow \"{trigger}\":\n" + "\n".join(step_outputs)
+        return summary, used_tools
+
+    def _try_playbook_route(self, prompt: str):
+        """Handle Playbook teaching, inspection, deletion, and taught workflow runs."""
+        store = self._get_playbook_store()
+        if store is None:
+            return None
+
+        try:
+            from brain.memory.playbook import parse_playbook_command, _is_sensitive_playbook_text
+        except Exception:
+            return None
+
+        cmd = parse_playbook_command(prompt)
+        if cmd is not None:
+            action = cmd.get("action")
+            if action == "list":
+                return store.format_human_summary(), ["playbook_list"]
+            if action == "forget":
+                removed = store.forget_entry(cmd.get("query") or "")
+                if not removed:
+                    return f"No Playbook rule or workflow matched '{cmd.get('query', '')}'.", ["playbook_forget"]
+                labels = [
+                    r.get("topic") if r.get("kind") == "rule" else f"workflow '{r.get('trigger')}'"
+                    for r in removed
+                ]
+                return f"Forgot from Playbook: {', '.join(str(x) for x in labels if x)}.", ["playbook_forget"]
+            if action in {"teach_rule", "teach_workflow"}:
+                blocked, reason = _is_sensitive_playbook_text(cmd.get("raw") or prompt)
+                if blocked:
+                    return reason, ["playbook_refused"]
+                if action == "teach_rule":
+                    try:
+                        saved = store.add_or_update_rule(cmd.get("topic") or "", cmd.get("instruction") or "")
+                    except PermissionError as exc:
+                        return str(exc), ["playbook_refused"]
+                    verb = "Updated" if saved.get("action") == "updated" else "Saved"
+                    return f"{verb} Playbook rule [{saved['topic']}]: {saved['instruction']}", ["playbook_teach"]
+                if action == "teach_workflow":
+                    try:
+                        saved = store.add_or_update_workflow(cmd.get("trigger") or "", cmd.get("steps") or [])
+                    except PermissionError as exc:
+                        return str(exc), ["playbook_refused"]
+                    verb = "Updated" if saved.get("action") == "updated" else "Saved"
+                    steps_preview = " -> ".join(saved.get("steps") or [])
+                    return f"{verb} Playbook workflow '{saved['trigger']}': {steps_preview}", ["playbook_teach"]
+
+        # Trigger taught workflow only when prompt is not a pure question
+        if not is_pure_question_not_action(prompt):
+            wf = store.find_matching_workflow(prompt)
+            if wf is not None:
+                return self._run_playbook_workflow(wf, store)
+        return None
+
     def _try_pilot_route(self, prompt: str, p: str, p_clean: str):
         """Route natural or explicit Safe Pilot GUI commands cleanly without hijacking boxes, tabs, or chat."""
         if is_pure_question_not_action(prompt):
@@ -3160,6 +3274,10 @@ class AIRouter:
             action = chrome_cmd["action"]
             args = chrome_cmd.get("args", {})
             return self._run_windows_tool(action, args), [action]
+
+        playbook_result = self._try_playbook_route(prompt)
+        if playbook_result is not None:
+            return playbook_result
 
         # Zero-AI user-defined routines (create / list / delete / run locally via ToolExecutor)
         try:
