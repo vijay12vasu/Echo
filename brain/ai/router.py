@@ -1861,10 +1861,20 @@ class AIRouter:
         list_result = mem.conversation.latest_tool_result(list_result=True) if conversational else None
         latest = list_result or mem.conversation.latest_tool_result(list_result=None)
         if not latest:
+            if re.fullmatch(r"(?:please\s+)?(?:open|launch|start|use)\s+(?:it|that|this)[.!?]*", text):
+                return None
             return "The previous result is no longer available. Please repeat the search or listing.", []
 
         snapshot = latest["result"]
         entities = snapshot.get("entities", [])
+        if (
+            not entities
+            and not snapshot.get("folder_path")
+            and not snapshot.get("primary_path")
+            and not snapshot.get("path")
+            and re.fullmatch(r"(?:please\s+)?(?:open|launch|start|use)\s+(?:it|that|this)[.!?]*", text)
+        ):
+            return None
         if not snapshot.get("success", True):
             return "The previous local operation did not complete successfully, so there is no verified result to use.", []
 
@@ -2071,6 +2081,8 @@ class AIRouter:
         if delete_requested:
             return "I couldn't resolve a verified file or folder in the previous result. Nothing was deleted.", []
         if open_requested:
+            if not entities and snapshot.get("operation") in {"list_taskbar_apps", "open_taskbar_app", "run_pilot_task", "look_at_screen"}:
+                return None
             return "I couldn't resolve a unique item from the previous result. Ask for the first, second, or largest item.", []
         return "I couldn't resolve that reference in the previous result.", []
 
@@ -3173,6 +3185,57 @@ class AIRouter:
                     )
         return None
 
+    def _match_and_launch_taskbar_target(self, target_query: str) -> Optional[tuple]:
+        """Look up target_query in list_taskbar_apps and launch Win+1..9 if matched cleanly."""
+        q = " ".join(str(target_query or "").strip().lower().split())
+        if not q or q in {"the", "app", "that", "it", "this"}:
+            return None
+        try:
+            raw_tb = self.tool_executor.execute("list_taskbar_apps", {})
+            tb_data = json.loads(raw_tb) if isinstance(raw_tb, str) else {}
+        except Exception:
+            tb_data = {}
+        apps = tb_data.get("apps") if isinstance(tb_data, dict) else []
+        if not apps:
+            return None
+
+        from execution.screen_vision import _clean_taskbar_app_label
+
+        matched = None
+        for app in apps:
+            aname = _clean_taskbar_app_label(app.get("name") or "")
+            alow = aname.lower()
+            if q == alow or re.search(rf"\b{re.escape(q)}\b", alow):
+                matched = {**app, "clean_name": aname}
+                break
+        if matched is None and len(q) >= 3:
+            for app in apps:
+                aname = _clean_taskbar_app_label(app.get("name") or "")
+                if q in aname.lower():
+                    matched = {**app, "clean_name": aname}
+                    break
+        if matched is None:
+            return None
+
+        slot = int(matched.get("slot") or 0)
+        clean_name = matched.get("clean_name") or str(matched.get("name") or q)
+        if slot < 1 or slot > 9:
+            return (
+                f"Found '{clean_name}' at taskbar slot {slot}, which is outside Win+1..9.",
+                ["list_taskbar_apps"],
+            )
+        res = self.tool_executor.execute("run_pilot_task", {"instruction": f"press win+{slot}"})
+        try:
+            parsed = json.loads(res) if isinstance(res, str) and res.strip().startswith("{") else None
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict) and not parsed.get("success"):
+            return (
+                parsed.get("summary") or f"Could not open {clean_name}.",
+                ["list_taskbar_apps", "run_pilot_task"],
+            )
+        return f"Opened {clean_name}.", ["list_taskbar_apps", "run_pilot_task"]
+
     def _try_taskbar_route(self, prompt: str, p_clean: str):
         """List taskbar apps locally or launch Nth/named taskbar app cleanly via Win+1..9."""
         raw = " ".join(str(prompt or "").strip().split())
@@ -3180,14 +3243,21 @@ class AIRouter:
         if not raw or not norm:
             return None
 
+        # Strip optional leading conversational filler words ("now ", "please ", "hey echo ", "just ")
+        stripped = re.sub(
+            r"^(?:(?:now|then|so|ok|okay|please|hey(?:\s+echo)?|just|can\s+you|could\s+you)\s+)+",
+            "",
+            norm,
+        ).strip()
+        if not stripped:
+            return None
+
         # 1. List taskbar apps ("now list those apps in taskbar", "what's on my taskbar?")
         if re.fullmatch(
-            r"(?:(?:now|ok|okay|please|hey\s+echo)\s+)*"
             r"(?:(?:list|show|check|see|get|what(?:'s|s|\s+is|\s+are)(?:\s+all)?(?:\s+the)?)\s+)?"
             r"(?:(?:those|these|the|all|my)\s+)?apps?\s+(?:on|in|from)\s+(?:my\s+|the\s+)?taskbar|"
-            r"(?:(?:now|ok|okay|please|hey\s+echo)\s+)*"
             r"(?:list|show|check|what(?:'s|s|\s+is|\s+are))\s+(?:(?:on|in)\s+)?(?:my\s+|the\s+)?taskbar(?:\s+apps?)?",
-            norm,
+            stripped,
         ):
             return self._run_windows_tool("list_taskbar_apps", {}), ["list_taskbar_apps"]
 
@@ -3209,11 +3279,11 @@ class AIRouter:
 
         # 2. Open Nth taskbar app ("open 4th app in taskbar", "open taskbar app 5", "switch to 3rd app in taskbar")
         m_ord = re.fullmatch(
-            rf"(?:please\s+)?(?:open|launch|start|switch\s+to|focus|click)\s+(?:the\s+)?({ord_alts})\s+(?:app|icon|item|program|window)?\s*(?:on|in|from)\s+(?:my\s+|the\s+)?taskbar|"
-            rf"(?:please\s+)?(?:open|launch|start|switch\s+to|focus|click)\s+(?:the\s+)?({ord_alts})\s+taskbar\s+(?:app|icon|item|program|window)|"
-            rf"(?:please\s+)?(?:open|launch|start|switch\s+to|focus|click)\s+(?:the\s+)?taskbar\s+(?:app|icon|item|program|window)?\s*#?(\d+)|"
-            rf"(?:please\s+)?(?:open|launch|start|switch\s+to|focus|click)\s+(?:the\s+)?app\s*#?(\d+)\s+(?:on|in|from)\s+(?:my\s+|the\s+)?taskbar",
-            norm,
+            rf"(?:open|launch|start|switch\s+to|focus|click)\s+(?:the\s+)?({ord_alts})\s+(?:app|icon|item|program|window)?\s*(?:on|in|from)\s+(?:my\s+|the\s+)?taskbar|"
+            rf"(?:open|launch|start|switch\s+to|focus|click)\s+(?:the\s+)?({ord_alts})\s+taskbar\s+(?:app|icon|item|program|window)|"
+            rf"(?:open|launch|start|switch\s+to|focus|click)\s+(?:the\s+)?taskbar\s+(?:app|icon|item|program|window)?\s*#?(\d+)|"
+            rf"(?:open|launch|start|switch\s+to|focus|click)\s+(?:the\s+)?app\s*#?(\d+)\s+(?:on|in|from)\s+(?:my\s+|the\s+)?taskbar",
+            stripped,
         )
         if m_ord:
             tok = next((g for g in m_ord.groups() if g), "")
@@ -3234,49 +3304,80 @@ class AIRouter:
                 return parsed.get("summary") or f"Could not open taskbar app {slot}.", ["run_pilot_task"]
             return f"Opened taskbar app {slot}.", ["run_pilot_task"]
 
-        # 3. Open named taskbar app ("open <name> from taskbar")
+        # 3. Open named taskbar app explicitly ("open <name> from taskbar")
         m_named = re.fullmatch(
-            r"(?:please\s+)?(?:open|launch|start|switch\s+to|focus)\s+(?:the\s+)?(.+?)\s+(?:app\s+)?(?:from|on|in)\s+(?:my\s+|the\s+)?taskbar",
-            norm,
+            r"(?:open|launch|start|switch\s+to|focus)\s+(?:the\s+)?(.+?)\s+(?:app\s+)?(?:from|on|in)\s+(?:my\s+|the\s+)?taskbar",
+            stripped,
         )
         if m_named:
             target = m_named.group(1).strip()
-            if target and target not in {"the", "app", "that"}:
+            if target and target not in {"the", "app", "that", "it", "this"}:
+                hit = self._match_and_launch_taskbar_target(target)
+                if hit is not None:
+                    return hit
                 try:
                     raw_tb = self.tool_executor.execute("list_taskbar_apps", {})
                     tb_data = json.loads(raw_tb) if isinstance(raw_tb, str) else {}
-                except Exception:
-                    tb_data = {}
-                apps = tb_data.get("apps") if isinstance(tb_data, dict) else []
-                matched = None
-                for app in apps or []:
-                    aname = str(app.get("name") or "").strip()
-                    alow = aname.lower()
-                    if target == alow or re.search(rf"\b{re.escape(target)}\b", alow):
-                        matched = app
-                        break
-                if matched is None:
-                    for app in apps or []:
-                        aname = str(app.get("name") or "").strip()
-                        if target in aname.lower():
-                            matched = app
-                            break
-                if matched is None:
                     summary = tb_data.get("summary") if isinstance(tb_data, dict) else ""
-                    if summary:
-                        return f"I couldn't find '{target}' on the taskbar.\n{summary}", ["list_taskbar_apps"]
-                    return f"I couldn't find '{target}' on the taskbar.", ["list_taskbar_apps"]
-                slot = int(matched.get("slot") or 0)
-                if slot < 1 or slot > 9:
-                    return f"Found '{matched.get('name')}' at taskbar slot {slot}, which is outside Win+1..9.", ["list_taskbar_apps"]
-                res = self.tool_executor.execute("run_pilot_task", {"instruction": f"press win+{slot}"})
-                try:
-                    parsed = json.loads(res) if isinstance(res, str) and res.strip().startswith("{") else None
                 except Exception:
-                    parsed = None
-                if isinstance(parsed, dict) and not parsed.get("success"):
-                    return parsed.get("summary") or f"Could not open {matched.get('name')}.", ["list_taskbar_apps", "run_pilot_task"]
-                return f"Opened {matched.get('name')}.", ["list_taskbar_apps", "run_pilot_task"]
+                    summary = ""
+                if summary:
+                    return f"I couldn't find '{target}' on the taskbar.\n{summary}", ["list_taskbar_apps"]
+                return f"I couldn't find '{target}' on the taskbar.", ["list_taskbar_apps"]
+
+        # 4. Short-turn pronoun follow-ups ("open it", "open that", "its in taskbar..use that")
+        is_pronoun_open = bool(
+            re.fullmatch(
+                r"(?:open|launch|start|switch\s+to|use)\s+(?:it|that|this)(?:\s+(?:from|on|in)\s+(?:my\s+|the\s+)?taskbar)?|"
+                r"(?:its|it\s+is|thats|that\s+is)\s+(?:in|on)\s+(?:the\s+)?taskbar.*?(?:use|open|launch)\s+(?:it|that|this)",
+                stripped,
+            )
+        )
+        if is_pronoun_open:
+            conv = getattr(getattr(self, "memory", None), "conversation", None)
+            if conv is not None and callable(getattr(conv, "load", None)):
+                try:
+                    recent = conv.load() or []
+                    tb_raw = self.tool_executor.execute("list_taskbar_apps", {})
+                    tb_data = json.loads(tb_raw) if isinstance(tb_raw, str) else {}
+                    apps = tb_data.get("apps") if isinstance(tb_data, dict) else []
+                    from execution.screen_vision import _clean_taskbar_app_label
+                    for ex in reversed(recent[-3:]):
+                        u_txt = str(ex.get("user") or "").lower()
+                        matches = []
+                        for app in apps or []:
+                            aname = _clean_taskbar_app_label(app.get("name") or "")
+                            alow = aname.lower()
+                            if alow and re.search(rf"\b{re.escape(alow)}\b", u_txt):
+                                matches.append(aname)
+                        if len(matches) == 1:
+                            hit = self._match_and_launch_taskbar_target(matches[0])
+                            if hit is not None:
+                                return hit
+                except Exception:
+                    pass
+            return None
+
+        # 5. Direct "open <app>" / "now open <app>" matched against pinned/running taskbar slots
+        m_direct_app = re.fullmatch(r"(?:open|launch|start|switch\s+to)\s+(?:the\s+)?(.+)", stripped)
+        if m_direct_app:
+            target = m_direct_app.group(1).strip()
+            blocked_direct = {
+                "downloads", "documents", "desktop", "pictures", "videos", "music", "home",
+                "home folder", "user temp", "temp", "appdata", "localappdata",
+                "chrome tab", "new tab", "settings", "playbook", "memory", "memory viewer",
+            }
+            if (
+                target
+                and target not in blocked_direct
+                and not target.endswith((" folder", " drive", " tab", " tabs", " box", " boxes"))
+                and "://" not in raw.lower()
+                and not re.match(r"^[a-z]:", target)
+                and not re.search(r"\.[a-z0-9]{2,5}$", target)
+            ):
+                hit = self._match_and_launch_taskbar_target(target)
+                if hit is not None:
+                    return hit
 
         return None
 
@@ -3902,19 +4003,20 @@ class AIRouter:
                         return self._run_windows_tool("open_folder", {"path": folder_arg}), ["open_folder"]
                     return self._run_windows_tool("open_in_explorer", {"path": folder_arg}), ["open_in_explorer"]
 
-                from execution.applications import discover_application
-                # A. Known application
-                if discover_application(target):
-                    return self.tool_executor.execute("open_application", {"app_name": target}), ["open_application"]
+                if target_lower not in {"it", "that", "this", "them", "one", "those", "these"}:
+                    from execution.applications import discover_application
+                    # A. Known application
+                    if discover_application(target):
+                        return self.tool_executor.execute("open_application", {"app_name": target}), ["open_application"]
 
-                drive_open_m = re.fullmatch(r"([a-z])(?:\s+drive|:)", target_lower)
-                if drive_open_m:
-                    return self._run_windows_tool("open_in_explorer", {"path": f"{drive_open_m.group(1).upper()}:\\"}), ["open_in_explorer"]
+                    drive_open_m = re.fullmatch(r"([a-z])(?:\s+drive|:)", target_lower)
+                    if drive_open_m:
+                        return self._run_windows_tool("open_in_explorer", {"path": f"{drive_open_m.group(1).upper()}:\\"}), ["open_in_explorer"]
 
-                # C. Existing path (File or Folder)
-                if os.path.exists(target):
-                    tool = "open_folder" if os.path.isdir(target) else "open_file"
-                    return self._run_windows_tool(tool, {"path": target}), [tool]
+                    # C. Existing path (File or Folder)
+                    if os.path.exists(target):
+                        tool = "open_folder" if os.path.isdir(target) else "open_file"
+                        return self._run_windows_tool(tool, {"path": target}), [tool]
 
                 # A filename from the previous structured tool result can be
                 # opened by name without exposing a shell command.

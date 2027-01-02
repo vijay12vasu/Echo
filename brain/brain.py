@@ -449,7 +449,18 @@ class Brain:
 
         if assessment.intent == Intent.CLARIFICATION:
             if assessment.reason == "no unambiguous recent file result":
-                return "Which file would you like me to open?"
+                deterministic_response = self._try_deterministic_route(user_message, ephemeral=ephemeral)
+                if deterministic_response is not None:
+                    return deterministic_response
+                return self._think_unified_turn(
+                    user_message,
+                    assessment=assessment,
+                    on_chunk=on_chunk,
+                    on_reset=on_reset,
+                    extra_context=extra_context,
+                    ephemeral=ephemeral,
+                    allow_tools=True,
+                )
             if assessment.reason == "ambiguous recent file results":
                 return "Which file do you mean? I found more than one recent file."
             # A correction to this turn stays ephemeral and forces a fresh,
@@ -1476,6 +1487,7 @@ class Brain:
         unified_names = [
             "look_at_screen",
             "list_taskbar_apps",
+            "open_taskbar_app",
             "scan_user_files_by_category",
             "search_files_anywhere",
             "browse_folder",

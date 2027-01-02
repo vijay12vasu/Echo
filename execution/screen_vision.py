@@ -709,7 +709,7 @@ def _clean_taskbar_app_label(raw_label: str) -> str:
     if not txt:
         return ""
     txt = re.sub(
-        r"\s*(?:-\s*\d+\s+running\s+windows?|,\s*\d+\s+running\s+windows?|-\s*running\s+window|-\s*pinned)\s*$",
+        r"(?:\s*-\s*\d+\s+running\s+windows?|,\s*\d+\s+running\s+windows?|\s*-\s*running\s+window|(?:\s*-\s*|\s+)pinned)\s*$",
         "",
         txt,
         flags=re.IGNORECASE,

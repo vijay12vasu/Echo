@@ -434,6 +434,7 @@ def test_question_vs_work_guard_blocks_mutating_actions_keeps_read_lookups(monke
 
 
 def test_self_awareness_manifest_and_resourceful_problem_solving_injected():
+    from brain.cognition.intent_classifier import Intent, IntentAssessment
     from brain.memory.unified_context import UnifiedMemoryContextBuilder
 
     b = _make_brain()
@@ -450,4 +451,10 @@ def test_self_awareness_manifest_and_resourceful_problem_solving_injected():
         assert "Pilot/Co-Pilot" in rendered
         assert "Playbook" in rendered
         assert "Resourceful Problem-Solving Rule" in rendered
+        assert "ZERO Hallucinated Actions" in rendered
         assert "never touch passwords, Credential Manager, UAC, or banking/payment screens" in rendered
+
+    assess = IntentAssessment(Intent.CASUAL_CONVERSATION, 0.9)
+    taskbar_tools = {t.__name__ for t in b._select_unified_tools("its in taskbar..use that", assess)}
+    assert "open_taskbar_app" in taskbar_tools
+    assert "list_taskbar_apps" in taskbar_tools
