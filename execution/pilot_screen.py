@@ -241,6 +241,54 @@ def detect_sensitive_context(
     return False, ""
 
 
+_CAPTCHA_CHECKPOINT_RE = re.compile(
+    r"\b(?:"
+    r"captcha|re-?captcha|hcaptcha|turnstile|cf-challenge|"
+    r"verify\s+you\s+are\s+human|are\s+you\s+(?:a\s+)?robot|"
+    r"human\s+verification|i'?m\s+not\s+a\s+robot|"
+    r"puzzle\s+verification|just\s+a\s+moment"
+    r")\b|cdn-cgi/challenge|challenges\.cloudflare\.com|google\.com/recaptcha",
+    re.IGNORECASE,
+)
+
+_OTP_2FA_CHECKPOINT_RE = re.compile(
+    r"\b(?:"
+    r"two-?factor|2fa|multi-?factor|mfa|authenticator\s+code|"
+    r"enter\s+(?:the\s+)?(?:otp|verification\s+code|6-digit\s+code|one-time\s+(?:code|passcode))|"
+    r"(?:otp|verification\s+code)\s+(?:sent|required|prompt)|"
+    r"verify\s+your\s+identity|check\s+your\s+(?:phone|email)\s+for\s+(?:a\s+)?code|"
+    r"approve\s+sign-?in"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def detect_human_checkpoint(
+    window_title: str,
+    url: str = "",
+    elements: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[bool, str]:
+    """Identify human-in-the-loop CAPTCHA or 2FA/OTP gates that warrant auto-pause rather than hard refusal."""
+    blocked, _ = detect_sensitive_context(window_title, url, elements)
+    if blocked:
+        # Password fields, Credential Manager, UAC, and banking screens stay strictly hard-blocked.
+        return False, ""
+
+    chunks = [str(window_title or "").strip(), str(url or "").strip()]
+    for el in (elements or []):
+        if isinstance(el, dict) and el.get("name"):
+            chunks.append(str(el.get("name") or "").strip())
+    haystack = " ".join(c for c in chunks if c)
+    if not haystack:
+        return False, ""
+
+    if _CAPTCHA_CHECKPOINT_RE.search(haystack):
+        return True, "CAPTCHA / human verification detected."
+    if _OTP_2FA_CHECKPOINT_RE.search(haystack):
+        return True, "2FA / verification code prompt detected."
+    return False, ""
+
+
 def get_echo_window_rects(exclude_pids: Optional[set] = None) -> List[Tuple[int, int, int, int]]:
     """Return bounding rects of Echo's own visible windows so Pilot avoids scrolling/clicking over them."""
     if os.name != "nt":

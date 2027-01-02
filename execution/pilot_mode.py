@@ -82,6 +82,7 @@ _UI_CALLBACKS: Dict[str, Optional[Callable]] = {
     "on_hide": None,
     "on_finished": None,
     "on_abort": None,
+    "on_checkpoint": None,
 }
 
 
@@ -98,6 +99,7 @@ def set_pilot_ui_callbacks(
     on_hide: Optional[Callable[[], None]] = None,
     on_finished: Optional[Callable[[str], None]] = None,
     on_abort: Optional[Callable[[], None]] = None,
+    on_checkpoint: Optional[Callable[[str], None]] = None,
 ) -> None:
     """Register Qt GUI-thread-safe overlay callbacks controlled by EchoUIController."""
     with _UI_CALLBACKS_LOCK:
@@ -106,6 +108,7 @@ def set_pilot_ui_callbacks(
         _UI_CALLBACKS["on_hide"] = on_hide
         _UI_CALLBACKS["on_finished"] = on_finished
         _UI_CALLBACKS["on_abort"] = on_abort
+        _UI_CALLBACKS["on_checkpoint"] = on_checkpoint
 
 
 def get_active_pilot_controller() -> Optional["PilotController"]:
@@ -574,9 +577,9 @@ class PilotController:
         total_timeout_s: float = 30.0,
         monitor: Optional[PilotSafetyMonitor] = None,
     ):
-        self.max_steps = max(1, min(int(max_steps or 8), 8))
+        self.max_steps = max(1, min(int(max_steps or 8), 20))
         self.step_timeout = max(0.5, min(float(step_timeout or 12.0), 20.0))
-        self.total_timeout_s = max(1.0, min(float(total_timeout_s or 30.0), 60.0))
+        self.total_timeout_s = max(1.0, min(float(total_timeout_s or 30.0), 120.0))
         self.monitor = monitor or PilotSafetyMonitor()
         self._preferred_target_title: Optional[str] = None
         self._last_plan_timed_out = False
@@ -590,6 +593,7 @@ class PilotController:
         self._pause_wake_event.set()
         self._run_hide_cb: Optional[Callable[[], None]] = None
         self._run_status_cb: Optional[Callable[[str], None]] = None
+        self._run_checkpoint_cb: Optional[Callable[[str], None]] = None
         self.monitor.set_on_abort(self._on_monitor_abort)
 
     def _on_monitor_abort(self) -> None:
@@ -636,6 +640,35 @@ class PilotController:
             suffix = base_label.split("•", 1)[-1].strip() if "•" in base_label else "Waiting"
             try:
                 status_cb(f"Paused • {suffix}")
+            except Exception:
+                pass
+        return True
+
+    def pause_for_checkpoint(
+        self,
+        reason: str = "Complete verification, then Resume.",
+        *,
+        checkpoint_cb: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """Auto-pause on a human-in-the-loop CAPTCHA/2FA gate, keeping Esc armed and extending deadline on Resume."""
+        if self.monitor.abort_event.is_set():
+            return False
+        with self._pause_lock:
+            if not self._paused:
+                self._paused = True
+                self._paused_at = time.monotonic()
+                self._pause_wake_event.clear()
+        self.monitor.set_paused(True)
+        status_cb = self._run_status_cb or _UI_CALLBACKS.get("on_status")
+        if callable(status_cb):
+            try:
+                status_cb("Checkpoint • Complete verification, then Resume")
+            except Exception:
+                pass
+        cb = checkpoint_cb or self._run_checkpoint_cb or _UI_CALLBACKS.get("on_checkpoint")
+        if callable(cb):
+            try:
+                cb(str(reason or "Verification required."))
             except Exception:
                 pass
         return True
@@ -867,11 +900,13 @@ class PilotController:
         on_status=None,
         on_cursor=None,
         on_hide=None,
+        on_checkpoint=None,
         start_monitor: bool = True,
     ) -> Dict[str, Any]:
         global _ACTIVE_PILOT_CONTROLLER
         from execution.pilot_screen import (
             compute_safe_content_point,
+            detect_human_checkpoint,
             detect_sensitive_context,
             focus_target_window,
             get_echo_window_rects,
@@ -902,13 +937,16 @@ class PilotController:
             ui_cursor = on_cursor or _UI_CALLBACKS.get("on_cursor")
             ui_hide = on_hide or _UI_CALLBACKS.get("on_hide")
             ui_finished = _UI_CALLBACKS.get("on_finished")
+            ui_checkpoint = on_checkpoint or _UI_CALLBACKS.get("on_checkpoint")
 
         self._run_hide_cb = ui_hide
         self._run_status_cb = ui_status
+        self._run_checkpoint_cb = ui_checkpoint
 
         def _emit_status(msg: str) -> None:
             with self._pause_lock:
-                if not str(msg).lower().startswith("paused"):
+                low_msg = str(msg).lower()
+                if not low_msg.startswith(("paused", "checkpoint")):
                     self._last_status_label = str(msg)
             if callable(ui_status):
                 try:
@@ -1242,6 +1280,49 @@ class PilotController:
                         "summary": f"Pilot blocked for your security: {block_reason}",
                     }
 
+                ckpt_hit, ckpt_reason = detect_human_checkpoint(win_title, url, elements)
+                checkpoint_recorded = False
+                while ckpt_hit:
+                    if not checkpoint_recorded:
+                        history.append(f"Paused at checkpoint: {ckpt_reason}")
+                        checkpoint_recorded = True
+                    self.pause_for_checkpoint(ckpt_reason, checkpoint_cb=ui_checkpoint)
+                    if not self._wait_if_paused():
+                        reason = self.monitor.abort_reason or "Stopped by user."
+                        return {
+                            "success": False,
+                            "aborted": True,
+                            "operation": "run_pilot_task",
+                            "summary": f"Pilot aborted: {reason}",
+                        }
+                    _emit_status("Pilot • Re-inspecting window...")
+                    screen = inspect(exclude_pids={os.getpid()}, target_title=self._preferred_target_title)
+                    if not screen or not screen.get("success", True) or not screen.get("elements"):
+                        return {
+                            "success": False,
+                            "operation": "run_pilot_task",
+                            "summary": "Couldn't see any clickable controls on that window after resume.",
+                        }
+                    if time.monotonic() >= self.deadline_at:
+                        return {
+                            "success": False,
+                            "timed_out": True,
+                            "operation": "run_pilot_task",
+                            "summary": "Pilot timed out cleanly and stopped.",
+                        }
+                    win_title = str(screen.get("window_title") or "")
+                    url = str(screen.get("url") or "")
+                    elements = list(screen.get("elements") or [])
+                    blocked, block_reason = detect_sensitive_context(win_title, url, elements)
+                    if blocked:
+                        return {
+                            "success": False,
+                            "blocked": True,
+                            "operation": "run_pilot_task",
+                            "summary": f"Pilot blocked for your security: {block_reason}",
+                        }
+                    ckpt_hit, ckpt_reason = detect_human_checkpoint(win_title, url, elements)
+
                 plan = self._plan_next_step(
                     instruction=instruction,
                     step=step,
@@ -1568,8 +1649,26 @@ def execute_confirmed_pilot_step(pending_step: Dict[str, Any], *, click_fn=None,
     return f"Unsupported confirmed Pilot step: {action}"
 
 
-def run_pilot_task(instruction: str, max_steps: int = 8) -> str:
-    """Tool entrypoint to run a safe bounded Windows GUI Pilot task locally via UIA+OCR."""
-    ctrl = PilotController(max_steps=max_steps)
+_COPILOT_LONG_TASK_RE = re.compile(
+    r"\b(?:co-?pilot|workflow|multi-?step|step\s+by\s+step|sign\s*up|register|fill\s+out|form|checkout\s+flow)\b",
+    re.IGNORECASE,
+)
+
+
+def is_copilot_long_task(instruction: str) -> bool:
+    """Return True when instruction requests long multi-step Co-Pilot mode (20 steps / 90s)."""
+    return bool(_COPILOT_LONG_TASK_RE.search(str(instruction or "")))
+
+
+def run_pilot_task(
+    instruction: str,
+    max_steps: Optional[int] = None,
+    total_timeout_s: Optional[float] = None,
+) -> str:
+    """Tool entrypoint to run a safe bounded Windows GUI Pilot/Co-Pilot task locally via UIA+OCR."""
+    long_mode = is_copilot_long_task(instruction)
+    chosen_steps = int(max_steps) if max_steps is not None else (20 if long_mode else 8)
+    chosen_timeout = float(total_timeout_s) if total_timeout_s is not None else (90.0 if long_mode else 30.0)
+    ctrl = PilotController(max_steps=chosen_steps, total_timeout_s=chosen_timeout)
     result = ctrl.run(instruction)
     return json.dumps(result, ensure_ascii=False)
