@@ -788,6 +788,11 @@ class PilotController:
             url=str(screen.get("url") or ""),
             elements_text=self._format_elements_for_planner(screen.get("elements") or []),
         )
+        try:
+            from brain.ai.privacy_scrubber import scrub_text_for_cloud
+            prompt = scrub_text_for_cloud(prompt)
+        except Exception:
+            pass
         # Bound router LLM call cleanly so a stalled provider never freezes Pilot past step_timeout
         self._last_plan_timed_out = False
         result_box: Dict[str, Any] = {}
@@ -1374,6 +1379,7 @@ class PilotController:
                         "success": True,
                         "operation": "run_pilot_task",
                         "steps_executed": step - 1,
+                        "remaining_steps": max(0, self.max_steps - (step - 1)),
                         "history": history,
                         "summary": summary,
                     }

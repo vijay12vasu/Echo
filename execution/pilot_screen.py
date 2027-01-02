@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import socket
 import time
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
@@ -289,6 +290,160 @@ def detect_human_checkpoint(
     return False, ""
 
 
+def _is_local_cdp_listening(cdp_url: str = "http://127.0.0.1:9222", timeout_s: float = 0.15) -> bool:
+    """Fast non-blocking probe to ensure Playwright CDP attach is only attempted when a debug port is open."""
+    try:
+        m = re.match(r"^https?://([^:/]+):(\d+)", str(cdp_url or "").strip(), re.IGNORECASE)
+        host = m.group(1) if m else "127.0.0.1"
+        port = int(m.group(2)) if m else 9222
+        if host not in {"127.0.0.1", "localhost"}:
+            return False
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def extract_browser_dom_elements(
+    *,
+    window_title: str = "",
+    url: str = "",
+    win_rect: Optional[Tuple[int, int, int, int]] = None,
+    start_id: int = 1,
+    max_elements: int = 35,
+    cdp_url: Optional[str] = None,
+    timeout_s: float = 2.0,
+) -> Tuple[List[Dict[str, Any]], str]:
+    """Safely read non-password visible DOM landmarks from an already-open local CDP browser."""
+    if detect_sensitive_context(window_title, url, [])[0] or detect_human_checkpoint(window_title, url, [])[0]:
+        return [], url
+
+    target_cdp = str(cdp_url or os.environ.get("ECHO_BROWSER_CDP_URL") or "http://127.0.0.1:9222").strip()
+    if not _is_local_cdp_listening(target_cdp):
+        return [], url
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        return [], url
+
+    timeout_ms = max(400, min(int(float(timeout_s) * 1000), 2500))
+    win_l = int(win_rect[0]) if win_rect and len(win_rect) == 4 else 0
+    win_t = int(win_rect[1]) if win_rect and len(win_rect) == 4 else 0
+    chrome_top_offset = 76 if win_rect and len(win_rect) == 4 else 0
+
+    dom_script = """() => {
+        const out = [];
+        const sel = 'a, button, input:not([type="password"]), textarea, select, [role="button"], [role="link"], [role="textbox"], [role="searchbox"], h1, h2';
+        const nodes = document.querySelectorAll(sel);
+        for (const el of nodes) {
+            if (out.length >= 45) break;
+            const style = window.getComputedStyle(el);
+            if (!style || style.visibility === 'hidden' || style.display === 'none') continue;
+            const r = el.getBoundingClientRect();
+            if (!r || r.width < 6 || r.height < 6) continue;
+            if (r.bottom < 0 || r.top > window.innerHeight) continue;
+            const tAttr = (el.getAttribute('type') || '').toLowerCase();
+            if (tAttr === 'password' || tAttr === 'hidden') continue;
+            const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+            if (ac.includes('password') || ac.includes('cc-')) continue;
+            const tag = (el.tagName || '').toLowerCase();
+            const role = (el.getAttribute('role') || '').toLowerCase();
+            const label = (
+                el.innerText ||
+                el.getAttribute('aria-label') ||
+                el.getAttribute('placeholder') ||
+                el.getAttribute('title') ||
+                el.getAttribute('value') ||
+                ''
+            ).replace(/\\s+/g, ' ').trim();
+            if (!label && tag !== 'input' && tag !== 'textarea' && tag !== 'select') continue;
+            let ctype = 'Button';
+            if (tag === 'a' || role === 'link') ctype = 'Link';
+            else if (tag === 'input' || tag === 'textarea' || role === 'textbox' || role === 'searchbox') ctype = 'Edit';
+            else if (tag === 'select') ctype = 'ComboBox';
+            else if (tag === 'h1' || tag === 'h2') ctype = 'Text';
+            out.push({
+                name: label.slice(0, 120) || ctype,
+                control_type: ctype,
+                bbox: [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)],
+            });
+        }
+        return out;
+    }"""
+
+    results: List[Dict[str, Any]] = []
+    resolved_url = url
+    pw = None
+    try:
+        pw = sync_playwright().start()
+        browser = pw.chromium.connect_over_cdp(target_cdp, timeout=timeout_ms)
+        pages = []
+        for ctx in getattr(browser, "contexts", []) or []:
+            pages.extend(getattr(ctx, "pages", []) or [])
+        if not pages:
+            return [], resolved_url
+
+        chosen_page = None
+        url_low = str(url or "").lower().strip()
+        title_low = str(window_title or "").lower().strip()
+        for p in pages:
+            try:
+                p_url = str(getattr(p, "url", "") or "")
+                p_title = str(p.title() or "")
+                if url_low and url_low in p_url.lower():
+                    chosen_page = p
+                    break
+                if title_low and p_title and p_title.lower() in title_low:
+                    chosen_page = p
+            except Exception:
+                continue
+        if chosen_page is None:
+            chosen_page = pages[0]
+
+        page_title = str(chosen_page.title() or window_title or "")
+        page_url = str(getattr(chosen_page, "url", "") or url or "")
+        if detect_sensitive_context(page_title, page_url, [])[0] or detect_human_checkpoint(page_title, page_url, [])[0]:
+            return [], page_url
+
+        resolved_url = page_url
+        raw_items = chosen_page.evaluate(dom_script) or []
+        next_id = int(start_id)
+        for item in raw_items:
+            if len(results) >= max_elements or not isinstance(item, dict):
+                break
+            name = str(item.get("name") or "").strip()
+            box = item.get("bbox") or []
+            if len(box) != 4 or _PASSWORD_NAME_RE.search(name):
+                continue
+            abs_box = [
+                win_l + int(box[0]),
+                win_t + chrome_top_offset + int(box[1]),
+                win_l + int(box[2]),
+                win_t + chrome_top_offset + int(box[3]),
+            ]
+            results.append({
+                "id": next_id,
+                "name": name[:140],
+                "control_type": str(item.get("control_type") or "Control"),
+                "bbox": abs_box,
+                "enabled": True,
+                "is_password": False,
+                "source": "dom",
+            })
+            next_id += 1
+    except Exception:
+        return [], resolved_url
+    finally:
+        if pw is not None:
+            try:
+                pw.stop()
+            except Exception:
+                pass
+
+    return results, resolved_url
+
+
 def get_echo_window_rects(exclude_pids: Optional[set] = None) -> List[Tuple[int, int, int, int]]:
     """Return bounding rects of Echo's own visible windows so Pilot avoids scrolling/clicking over them."""
     if os.name != "nt":
@@ -495,8 +650,28 @@ def inspect_active_window_elements(
     worker.start()
     worker.join(timeout=max(0.5, float(timeout_s)))
 
+    # Hard privacy & checkpoint gates run BEFORE any browser DOM assist or OCR fallback
+    blocked, _ = detect_sensitive_context(win_title, detected_url, elements)
+    ckpt_hit, _ = (False, "") if blocked else detect_human_checkpoint(win_title, detected_url, elements)
+
+    used_dom = False
     used_ocr = False
-    if len(elements) < 4 and hwnd:
+    if not blocked and not ckpt_hit and is_browser_app_name(app_name) and len(elements) < 6:
+        dom_items, dom_url = extract_browser_dom_elements(
+            window_title=win_title,
+            url=detected_url,
+            win_rect=win_rect,
+            start_id=len(elements) + 1,
+            max_elements=max(0, max_elements - len(elements)),
+            timeout_s=min(2.5, float(timeout_s)),
+        )
+        if dom_url and not detected_url:
+            detected_url = dom_url
+        if dom_items:
+            used_dom = True
+            elements.extend(dom_items[: max(0, max_elements - len(elements))])
+
+    if not blocked and not ckpt_hit and ((not used_dom and len(elements) < 4) or len(elements) == 0) and hwnd:
         ocr_items = extract_window_ocr_elements(
             hwnd,
             rect=win_rect,
@@ -517,4 +692,5 @@ def inspect_active_window_elements(
         "url": detected_url,
         "elements": elements[:max_elements],
         "used_ocr": used_ocr,
+        "used_dom": used_dom,
     }

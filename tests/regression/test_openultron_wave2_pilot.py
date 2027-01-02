@@ -1167,3 +1167,197 @@ def test_copilot_checkpoint_still_hard_blocks_password_uac_and_banking():
 
     assert clicks == []
     assert checkpoints == []
+
+
+def test_pilot_sparse_browser_dom_assist_enriches_and_falls_back_cleanly(monkeypatch):
+    # 1. Sparse Chrome UIA triggers local DOM assist when CDP port is open, returning non-password DOM items
+    monkeypatch.setattr(
+        pilot_screen_mod,
+        "_find_window_by_title_or_topmost",
+        lambda **_kw: {"hwnd": 77, "pid": 1234, "title": "Docs — Google Chrome", "app": "chrome", "rect": (100, 50, 1100, 850)},
+    )
+
+    class _FakeScope:
+        def __enter__(self):
+            return None
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(pilot_screen_mod, "_uia_com_scope", lambda: _FakeScope())
+    monkeypatch.setattr(pilot_screen_mod, "_is_local_cdp_listening", lambda *_a, **_kw: True)
+
+    class _FakePage:
+        url = "https://docs.example.com"
+        def title(self):
+            return "Docs — Google Chrome"
+        def evaluate(self, _script):
+            return [
+                {"name": "Get Started", "control_type": "Button", "bbox": [40, 120, 180, 160]},
+                {"name": "Search docs", "control_type": "Edit", "bbox": [220, 20, 520, 54]},
+                {"name": "User password secret", "control_type": "Edit", "bbox": [10, 10, 90, 40]},
+            ]
+
+    class _FakeCtx:
+        pages = [_FakePage()]
+
+    class _FakeBrowser:
+        contexts = [_FakeCtx()]
+
+    class _FakePW:
+        class chromium:
+            @staticmethod
+            def connect_over_cdp(_url, timeout=2000):
+                return _FakeBrowser()
+        def stop(self):
+            pass
+
+    import playwright.sync_api as pw_sync
+    monkeypatch.setattr(pw_sync, "sync_playwright", lambda: MagicMock(start=lambda: _FakePW()))
+    ocr_called = []
+    monkeypatch.setattr(pilot_screen_mod, "extract_window_ocr_elements", lambda *_a, **_kw: ocr_called.append(True) or [])
+
+    res = pilot_screen_mod.inspect_active_window_elements()
+    assert res["success"] is True
+    assert res["used_dom"] is True
+    assert res["used_ocr"] is False
+    assert res["url"] == "https://docs.example.com"
+    names = [e["name"] for e in res["elements"]]
+    assert "Get Started" in names and "Search docs" in names
+    assert "User password secret" not in names
+    assert res["elements"][0]["bbox"] == [140, 246, 280, 286]
+    assert ocr_called == []
+
+    # 2. Without open CDP port, sparse browser falls back cleanly to local WinRT OCR (no timeout/hang)
+    monkeypatch.setattr(pilot_screen_mod, "_is_local_cdp_listening", lambda *_a, **_kw: False)
+    monkeypatch.setattr(
+        pilot_screen_mod,
+        "extract_window_ocr_elements",
+        lambda *_a, **_kw: [{"id": 1, "name": "Read Docs", "control_type": "OCRText", "bbox": [150, 150, 260, 180], "is_password": False, "source": "ocr"}],
+    )
+    res_ocr = pilot_screen_mod.inspect_active_window_elements()
+    assert res_ocr["used_dom"] is False
+    assert res_ocr["used_ocr"] is True
+    assert res_ocr["elements"][0]["name"] == "Read Docs"
+
+
+def test_pilot_browser_dom_assist_skips_sensitive_and_scrubs_planner_text(monkeypatch):
+    cdp_probes = []
+    monkeypatch.setattr(pilot_screen_mod, "_is_local_cdp_listening", lambda *_a, **_kw: cdp_probes.append(True) or False)
+
+    # Sensitive banking / password manager window MUST skip DOM assist completely
+    monkeypatch.setattr(
+        pilot_screen_mod,
+        "_find_window_by_title_or_topmost",
+        lambda **_kw: {"hwnd": 88, "pid": 4321, "title": "Online Banking Checkout — Google Chrome", "app": "chrome", "rect": (0, 0, 1000, 700)},
+    )
+    class _FakeScope:
+        def __enter__(self):
+            return None
+        def __exit__(self, *_a):
+            return False
+    monkeypatch.setattr(pilot_screen_mod, "_uia_com_scope", lambda: _FakeScope())
+    monkeypatch.setattr(pilot_screen_mod, "extract_window_ocr_elements", lambda *_a, **_kw: [])
+
+    res = pilot_screen_mod.inspect_active_window_elements()
+    assert res["used_dom"] is False
+    assert cdp_probes == []
+
+    # Planner must scrub secrets before passing text to router.generate()
+    seen_prompts = []
+    fake_router = MagicMock()
+    fake_router.generate.side_effect = lambda _m, prompt: seen_prompts.append(prompt) or '{"action":"done","summary":"ok"}'
+    ctrl = pilot_mod.PilotController()
+    ctrl._plan_next_step(
+        instruction="click Submit",
+        step=1,
+        screen={
+            "window_title": "App sk-live-secret123456789012",
+            "app": "chrome",
+            "url": "https://example.com",
+            "elements": [{"id": 1, "name": "Key sk-live-secret123456789012", "control_type": "Button", "bbox": [10, 10, 50, 30]}],
+        },
+        history=[],
+        ai_router=fake_router,
+    )
+    assert len(seen_prompts) == 1
+    assert "sk-live-secret123456789012" not in seen_prompts[0]
+
+
+def test_copilot_multistep_checkpoint_resume_preserves_remaining_step_budget():
+    import threading
+    import time
+
+    planner_steps_seen = []
+    clicks = []
+    ckpt_gate = threading.Event()
+    res_box = {}
+    ctrl = pilot_mod.PilotController(max_steps=20, total_timeout_s=90.0)
+
+    inspect_calls = 0
+
+    def _inspector(**_kw):
+        nonlocal inspect_calls
+        inspect_calls += 1
+        if inspect_calls == 1:
+            return {
+                "success": True,
+                "window_title": "Step 1 — Chrome",
+                "app": "chrome",
+                "url": "https://example.com/step1",
+                "rect": (0, 0, 1200, 800),
+                "elements": [{"id": 1, "name": "Next", "control_type": "Button", "bbox": [100, 100, 180, 140], "is_password": False}],
+            }
+        if inspect_calls == 2:
+            # Step 2 hits CAPTCHA checkpoint before planning
+            return {
+                "success": True,
+                "window_title": "Verify Human — Chrome",
+                "app": "chrome",
+                "url": "https://challenges.cloudflare.com/cdn-cgi/challenge",
+                "rect": (0, 0, 1200, 800),
+                "elements": [{"id": 1, "name": "Verify you are human", "control_type": "CheckBox", "bbox": [100, 100, 140, 140], "is_password": False}],
+            }
+        return {
+            "success": True,
+            "window_title": "Step 2 — Chrome",
+            "app": "chrome",
+            "url": "https://example.com/step2",
+            "rect": (0, 0, 1200, 800),
+            "elements": [{"id": 2, "name": "Confirm Step 2", "control_type": "Button", "bbox": [200, 200, 300, 240], "is_password": False}],
+        }
+
+    def _planner(*, step, max_steps, **_kw):
+        planner_steps_seen.append((step, max_steps))
+        if len(planner_steps_seen) == 1:
+            return {"action": "click_element", "id": 1}
+        if len(planner_steps_seen) == 2:
+            return {"action": "click_element", "id": 2}
+        return {"action": "done", "summary": "Completed multi-step task with full budget."}
+
+    t = threading.Thread(
+        target=lambda: res_box.update(
+            ctrl.run(
+                "copilot: finish multi-step flow",
+                inspector_fn=_inspector,
+                planner_fn=_planner,
+                click_fn=lambda *a, **kw: clicks.append(a) or "Clicked",
+                move_fn=lambda *_a: None,
+                on_checkpoint=lambda _r: ckpt_gate.set(),
+                start_monitor=False,
+            )
+        ),
+        daemon=True,
+    )
+    t.start()
+    assert ckpt_gate.wait(timeout=3.0)
+    time.sleep(0.05)
+    assert ctrl.is_paused is True
+    ctrl.resume()
+    t.join(timeout=3.0)
+
+    assert res_box.get("success") is True
+    # Checkpoint on step 2 did NOT consume a step: planner resumed on step 2 (19 remaining of 20)
+    assert planner_steps_seen == [(1, 20), (2, 20), (3, 20)]
+    assert res_box.get("steps_executed") == 2
+    assert res_box.get("remaining_steps") == 18
+    assert len(clicks) == 2
