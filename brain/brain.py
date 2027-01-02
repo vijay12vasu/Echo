@@ -1474,6 +1474,8 @@ class Brain:
 
         is_filter_followup = _is_existing_result_filter_followup(user_message)
         unified_names = [
+            "look_at_screen",
+            "list_taskbar_apps",
             "scan_user_files_by_category",
             "search_files_anywhere",
             "browse_folder",

@@ -2062,6 +2062,45 @@ def describe_screen_locally(question: str = "Describe what is on this screen con
         return _error("describe_screen_locally", "vision_failed", exc)
 
 
+def look_at_screen() -> str:
+    """Read the active non-Echo window and local WinRT OCR text safely with secret scrubbing."""
+    try:
+        from execution.screen_vision import _get_topmost_non_echo_window, capture_active_screen_context_local
+        from execution.pilot_screen import detect_sensitive_context
+
+        win = _get_topmost_non_echo_window() or {}
+        if isinstance(win, dict) and win:
+            blocked, reason = detect_sensitive_context(str(win.get("title") or ""), "", [])
+            if blocked:
+                return json.dumps({
+                    "success": False,
+                    "blocked": True,
+                    "operation": "look_at_screen",
+                    "summary": reason or "Blocked: sensitive password, UAC, or banking screen cannot be inspected.",
+                }, ensure_ascii=False)
+
+        ctx = capture_active_screen_context_local()
+        if not ctx:
+            return _result(
+                "look_at_screen",
+                screen_context="",
+                summary="I checked the desktop, and there is no readable active window text right now.",
+            )
+        return _result("look_at_screen", screen_context=ctx, summary=ctx)
+    except Exception as exc:
+        return _error("look_at_screen", "vision_failed", exc)
+
+
+def list_taskbar_apps() -> str:
+    """Inspect Windows taskbar buttons left-to-right locally (UIA with visible window fallback)."""
+    try:
+        from execution.screen_vision import list_taskbar_apps_local
+        data = list_taskbar_apps_local()
+        return json.dumps({"operation": "list_taskbar_apps", **data}, ensure_ascii=False)
+    except Exception as exc:
+        return _error("list_taskbar_apps", "taskbar_failed", exc)
+
+
 def run_pilot_task(instruction: str, max_steps: int = 8) -> str:
     """Execute a bounded UIA+OCR Safe Pilot GUI task locally with kill-switch & safety gates."""
     try:

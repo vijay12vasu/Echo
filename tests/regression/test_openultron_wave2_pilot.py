@@ -1653,3 +1653,108 @@ def test_direct_universal_hotkeys_question_guard_and_security_block(monkeypatch)
     blocked_out = b.think("press ctrl+alt+del")
     assert "blocked" in blocked_out.lower()
     assert dispatched == []
+
+
+def test_autonomous_look_tools_taskbar_list_and_win_slot_launch(monkeypatch, tmp_path):
+    from brain.cognition.intent_classifier import Intent, IntentAssessment
+    import execution.screen_vision as sv_mod
+
+    # 1. Mock UIA Shell_TrayWnd taskbar buttons (system widgets like Start/Search excluded, sorted left-to-right by x)
+    monkeypatch.setattr(
+        sv_mod,
+        "_inspect_uia_taskbar_buttons",
+        lambda **_kw: [
+            {"name": "Google Chrome", "x": 120},
+            {"name": "Visual Studio Code", "x": 170},
+            {"name": "File Explorer", "x": 220},
+            {"name": "Spotify", "x": 270},
+        ],
+    )
+
+    tb = sv_mod.list_taskbar_apps_local()
+    assert tb["success"] is True
+    assert tb["source"] == "uia_taskbar"
+    assert [a["name"] for a in tb["apps"]] == ["Google Chrome", "Visual Studio Code", "File Explorer", "Spotify"]
+    assert "4. Spotify" in tb["summary"]
+
+    b = _make_brain()
+    dispatched = []
+    monkeypatch.setattr(
+        "execution.keyboard._win32_keybd_combo",
+        lambda keys: dispatched.append(list(keys)) or True,
+    )
+
+    orig_exec = b.tool_executor.execute
+
+    def _exec_proxy(tool_name, args=None):
+        if tool_name == "run_pilot_task":
+            res = pilot_mod.PilotController().run(
+                (args or {}).get("instruction", ""),
+                inspector_fn=lambda **_kw: {"window_title": "Desktop", "url": "", "elements": []},
+                start_monitor=False,
+            )
+            return json.dumps(res, ensure_ascii=False)
+        if tool_name == "open_folder":
+            raise AssertionError("Taskbar command must NEVER fall through to open_folder!")
+        return orig_exec(tool_name, args)
+
+    b.tool_executor.execute = _exec_proxy
+
+    # 2. Deterministic "now list those apps in taskbar" returns numbered list without hitting LLM
+    listed_out = b.think("now list those apps in taskbar")
+    assert "1. Google Chrome" in listed_out
+    assert "4. Spotify" in listed_out
+
+    # 3. "open 4th app in taskbar" dispatches Win+4 quietly and never hits folder opener
+    dispatched.clear()
+    slot_out = b.think("open 4th app in taskbar")
+    assert slot_out == "Opened taskbar app 4."
+    assert dispatched == [["win", "4"]]
+
+    # 4. "open Spotify from taskbar" resolves slot 4 via list_taskbar_apps_local() and dispatches Win+4
+    dispatched.clear()
+    named_out = b.think("open Spotify from taskbar")
+    assert named_out == "Opened Spotify."
+    assert dispatched == [["win", "4"]]
+
+    # 5. Autonomous look_at_screen & list_taskbar_apps exposure for unified LLM + local privacy scrubbing
+    assess = IntentAssessment(Intent.CASUAL_CONVERSATION, 0.9)
+    tool_objs = b._select_unified_tools("go and look urself dummt", assess)
+    tool_names = {t.__name__ for t in tool_objs}
+    assert {"look_at_screen", "list_taskbar_apps"}.issubset(tool_names)
+
+    # Restore original ToolExecutor to test read-only look_at_screen + list_taskbar_apps execution directly
+    b.tool_executor.execute = orig_exec
+    fake_shot = tmp_path / "look_screen.png"
+    fake_shot.write_bytes(b"img")
+    monkeypatch.setattr(
+        sv_mod,
+        "_get_topmost_non_echo_window",
+        lambda **_kw: {"hwnd": 7, "app": "chrome", "title": "Docs — Chrome", "rect": (0, 0, 1200, 800)},
+    )
+    monkeypatch.setattr(sv_mod, "capture_screen_local", lambda **_kw: str(fake_shot))
+    monkeypatch.setattr(
+        sv_mod,
+        "extract_ocr_text_local",
+        lambda *_a, **_kw: "Visible desktop docs Token: sk-secret-1234567890abcdef",
+    )
+
+    look_raw = b.tool_executor.execute("look_at_screen", {})
+    look_data = json.loads(look_raw)
+    assert look_data["success"] is True
+    assert "Visible desktop docs" in look_data["summary"]
+    assert "sk-secret-1234567890abcdef" not in look_data["summary"]
+
+    tb_raw = b.tool_executor.execute("list_taskbar_apps", {})
+    tb_data = json.loads(tb_raw)
+    assert tb_data["success"] is True
+    assert tb_data["apps"][0]["name"] == "Google Chrome"
+
+    # Sensitive screen must hard-block look_at_screen without calling OCR
+    monkeypatch.setattr(
+        sv_mod,
+        "_get_topmost_non_echo_window",
+        lambda **_kw: {"hwnd": 9, "app": "1Password", "title": "1Password Vault", "rect": (0, 0, 800, 600)},
+    )
+    blocked_look = json.loads(b.tool_executor.execute("look_at_screen", {}))
+    assert blocked_look["success"] is False and blocked_look["blocked"] is True

@@ -178,8 +178,8 @@ _DEICTIC_SCREEN_PREDICATE_RE = re.compile(
 _READONLY_LOOKUP_RE = re.compile(
     r"^(?:"
     r"how\s+(?:many|much)\b"
-    r"|what(?:'s|s|\s+is|\s+are)\s+(?:on\s+(?:my|the)\s+screen|in\s+(?:my\s+)?clipboard|my\s+(?:battery|brightness|volume|ram|cpu|storage|specs?|ip|hostname|path|wifi|bluetooth))"
-    r"|(?:list|show|what|which)\s+(?:all\s+|currently\s+open\s+)?(?:chrome\s+|edge\s+|brave\s+|firefox\s+|browser\s+)?tabs\b"
+    r"|what(?:'s|s|\s+is|\s+are)\s+(?:on\s+(?:my|the)\s+(?:screen|taskbar)|in\s+(?:my\s+)?(?:clipboard|taskbar)|my\s+(?:battery|brightness|volume|ram|cpu|storage|specs?|ip|hostname|path|wifi|bluetooth))"
+    r"|(?:list|show|what|which)\s+(?:all\s+|currently\s+open\s+)?(?:(?:chrome|edge|brave|firefox|browser)\s+tabs|apps?\s+(?:on|in)\s+(?:my\s+|the\s+)?taskbar|windows?\s+(?:are\s+)?open)\b"
     r"|is\s+(?:my\s+)?(?:wi-?fi|bluetooth|battery\s+saver|night\s+light|dark\s+mode|it)\s+(?:on|off|muted|charging|connected)"
     r"|which\s+(?:of\s+)?(?:those|these|them)\b"
     r")",
@@ -3173,6 +3173,113 @@ class AIRouter:
                     )
         return None
 
+    def _try_taskbar_route(self, prompt: str, p_clean: str):
+        """List taskbar apps locally or launch Nth/named taskbar app cleanly via Win+1..9."""
+        raw = " ".join(str(prompt or "").strip().split())
+        norm = " ".join(str(p_clean or "").lower().split())
+        if not raw or not norm:
+            return None
+
+        # 1. List taskbar apps ("now list those apps in taskbar", "what's on my taskbar?")
+        if re.fullmatch(
+            r"(?:(?:now|ok|okay|please|hey\s+echo)\s+)*"
+            r"(?:(?:list|show|check|see|get|what(?:'s|s|\s+is|\s+are)(?:\s+all)?(?:\s+the)?)\s+)?"
+            r"(?:(?:those|these|the|all|my)\s+)?apps?\s+(?:on|in|from)\s+(?:my\s+|the\s+)?taskbar|"
+            r"(?:(?:now|ok|okay|please|hey\s+echo)\s+)*"
+            r"(?:list|show|check|what(?:'s|s|\s+is|\s+are))\s+(?:(?:on|in)\s+)?(?:my\s+|the\s+)?taskbar(?:\s+apps?)?",
+            norm,
+        ):
+            return self._run_windows_tool("list_taskbar_apps", {}), ["list_taskbar_apps"]
+
+        if is_pure_question_not_action(prompt):
+            return None
+
+        ordinal_map = {
+            "1": 1, "1st": 1, "first": 1, "one": 1,
+            "2": 2, "2nd": 2, "second": 2, "two": 2,
+            "3": 3, "3rd": 3, "third": 3, "three": 3,
+            "4": 4, "4th": 4, "fourth": 4, "four": 4,
+            "5": 5, "5th": 5, "fifth": 5, "five": 5,
+            "6": 6, "6th": 6, "sixth": 6, "six": 6,
+            "7": 7, "7th": 7, "seventh": 7, "seven": 7,
+            "8": 8, "8th": 8, "eighth": 8, "eight": 8,
+            "9": 9, "9th": 9, "ninth": 9, "nine": 9,
+        }
+        ord_alts = "|".join(ordinal_map.keys())
+
+        # 2. Open Nth taskbar app ("open 4th app in taskbar", "open taskbar app 5", "switch to 3rd app in taskbar")
+        m_ord = re.fullmatch(
+            rf"(?:please\s+)?(?:open|launch|start|switch\s+to|focus|click)\s+(?:the\s+)?({ord_alts})\s+(?:app|icon|item|program|window)?\s*(?:on|in|from)\s+(?:my\s+|the\s+)?taskbar|"
+            rf"(?:please\s+)?(?:open|launch|start|switch\s+to|focus|click)\s+(?:the\s+)?({ord_alts})\s+taskbar\s+(?:app|icon|item|program|window)|"
+            rf"(?:please\s+)?(?:open|launch|start|switch\s+to|focus|click)\s+(?:the\s+)?taskbar\s+(?:app|icon|item|program|window)?\s*#?(\d+)|"
+            rf"(?:please\s+)?(?:open|launch|start|switch\s+to|focus|click)\s+(?:the\s+)?app\s*#?(\d+)\s+(?:on|in|from)\s+(?:my\s+|the\s+)?taskbar",
+            norm,
+        )
+        if m_ord:
+            tok = next((g for g in m_ord.groups() if g), "")
+            slot = ordinal_map.get(tok.lower())
+            if slot is None and tok.isdigit():
+                slot = int(tok)
+            if slot is None or slot < 1 or slot > 9:
+                return (
+                    f"Windows Win+number shortcuts support taskbar slots 1–9 cleanly (slot {tok or '?'} is out of range).",
+                    ["run_pilot_task"],
+                )
+            res = self.tool_executor.execute("run_pilot_task", {"instruction": f"press win+{slot}"})
+            try:
+                parsed = json.loads(res) if isinstance(res, str) and res.strip().startswith("{") else None
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict) and not parsed.get("success"):
+                return parsed.get("summary") or f"Could not open taskbar app {slot}.", ["run_pilot_task"]
+            return f"Opened taskbar app {slot}.", ["run_pilot_task"]
+
+        # 3. Open named taskbar app ("open <name> from taskbar")
+        m_named = re.fullmatch(
+            r"(?:please\s+)?(?:open|launch|start|switch\s+to|focus)\s+(?:the\s+)?(.+?)\s+(?:app\s+)?(?:from|on|in)\s+(?:my\s+|the\s+)?taskbar",
+            norm,
+        )
+        if m_named:
+            target = m_named.group(1).strip()
+            if target and target not in {"the", "app", "that"}:
+                try:
+                    raw_tb = self.tool_executor.execute("list_taskbar_apps", {})
+                    tb_data = json.loads(raw_tb) if isinstance(raw_tb, str) else {}
+                except Exception:
+                    tb_data = {}
+                apps = tb_data.get("apps") if isinstance(tb_data, dict) else []
+                matched = None
+                for app in apps or []:
+                    aname = str(app.get("name") or "").strip()
+                    alow = aname.lower()
+                    if target == alow or re.search(rf"\b{re.escape(target)}\b", alow):
+                        matched = app
+                        break
+                if matched is None:
+                    for app in apps or []:
+                        aname = str(app.get("name") or "").strip()
+                        if target in aname.lower():
+                            matched = app
+                            break
+                if matched is None:
+                    summary = tb_data.get("summary") if isinstance(tb_data, dict) else ""
+                    if summary:
+                        return f"I couldn't find '{target}' on the taskbar.\n{summary}", ["list_taskbar_apps"]
+                    return f"I couldn't find '{target}' on the taskbar.", ["list_taskbar_apps"]
+                slot = int(matched.get("slot") or 0)
+                if slot < 1 or slot > 9:
+                    return f"Found '{matched.get('name')}' at taskbar slot {slot}, which is outside Win+1..9.", ["list_taskbar_apps"]
+                res = self.tool_executor.execute("run_pilot_task", {"instruction": f"press win+{slot}"})
+                try:
+                    parsed = json.loads(res) if isinstance(res, str) and res.strip().startswith("{") else None
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict) and not parsed.get("success"):
+                    return parsed.get("summary") or f"Could not open {matched.get('name')}.", ["list_taskbar_apps", "run_pilot_task"]
+                return f"Opened {matched.get('name')}.", ["list_taskbar_apps", "run_pilot_task"]
+
+        return None
+
     def _try_pilot_route(self, prompt: str, p: str, p_clean: str):
         """Route natural or explicit Safe Pilot GUI commands cleanly without hijacking boxes, tabs, or chat."""
         if is_pure_question_not_action(prompt):
@@ -3336,6 +3443,10 @@ class AIRouter:
         playbook_result = self._try_playbook_route(prompt)
         if playbook_result is not None:
             return playbook_result
+
+        taskbar_result = self._try_taskbar_route(prompt, p_clean)
+        if taskbar_result is not None:
+            return taskbar_result
 
         chrome_cmd = parse_chrome_intent(prompt)
         if chrome_cmd is not None:

@@ -18,13 +18,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from config.constants import DATABASE_DIR, PLAYBOOK_FILE
 
 _STOPWORDS = {
-    "a", "an", "and", "about", "after", "all", "always", "am", "are", "as", "ask",
-    "at", "be", "before", "by", "check", "do", "does", "don", "dont", "echo",
-    "first", "for", "from", "how", "i", "if", "in", "instead", "into", "is", "it",
-    "make", "me", "my", "never", "next", "no", "not", "now", "of", "on", "or",
-    "please", "remember", "rule", "rules", "say", "show", "sure", "tell", "that",
-    "the", "then", "there", "these", "this", "time", "tip", "to", "up", "use",
-    "when", "whenever", "with", "you", "your",
+    "a", "an", "and", "about", "after", "all", "alright", "always", "am", "any", "are", "as", "ask",
+    "at", "be", "before", "bro", "by", "can", "check", "could", "do", "does", "don", "dont", "echo",
+    "first", "for", "from", "got", "how", "i", "if", "in", "instead", "into", "is", "it",
+    "just", "like", "make", "me", "my", "need", "never", "next", "no", "not", "now", "of", "ok",
+    "okay", "oki", "on", "open", "or", "please", "pls", "really", "remember", "right", "rule", "rules",
+    "ryt", "say", "see", "should", "show", "so", "sure", "tell", "that", "the", "then", "there",
+    "these", "this", "time", "tip", "to", "u", "up", "use", "using", "want", "well", "when",
+    "whenever", "will", "with", "would", "ya", "yeah", "you", "your",
 }
 
 _ACTIVE_PLAYBOOK_STORE: Optional["PlaybookStore"] = None
@@ -94,6 +95,9 @@ def _extract_topic(raw_instruction: str, explicit_topic: Optional[str] = None) -
             return " ".join(norm.split()[:4])
 
     low = str(raw_instruction or "").strip()
+    if re.search(r"\btaskbar\b", low, re.IGNORECASE) and re.search(r"\bapps?\b", low, re.IGNORECASE):
+        return "taskbar apps"
+
     m_when_ask = re.search(
         r"\bwhen\s+i\s+(?:ask|talk|search|check|look)\s+(?:about|for|at)?\s*([^,.;:!?]+)",
         low,
