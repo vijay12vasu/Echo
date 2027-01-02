@@ -52,7 +52,7 @@ from execution.windows_master import (
     open_windows_settings,
     get_power_and_battery_settings, get_display_settings, get_startup_apps, get_connected_bluetooth_devices,
     set_power_mode, set_battery_saver, set_night_light, set_taskbar_autohide, set_screen_timeout,
-    read_clipboard_text, describe_screen_locally, run_pilot_task, stop_pilot_task, pause_pilot_task, resume_pilot_task,
+    read_clipboard_text, describe_screen_locally, look_at_screen, list_taskbar_apps, run_pilot_task, stop_pilot_task, pause_pilot_task, resume_pilot_task,
 )
 from execution.open_items import open_file, open_folder, open_path_in_explorer, open_in_explorer
 from execution.applications import open_folder_in_app
@@ -194,6 +194,8 @@ AVAILABLE_TOOLS = [
     set_screen_timeout,
     read_clipboard_text,
     describe_screen_locally,
+    look_at_screen,
+    list_taskbar_apps,
     run_pilot_task,
     stop_pilot_task,
     pause_pilot_task,
@@ -1784,6 +1786,8 @@ CANONICAL_TOOL_SCHEMAS = [
     {"type": "function", "function": {"name": "set_screen_timeout", "description": "Sets AC and DC Windows display screen timeout in minutes (0 = Never).", "parameters": {"type": "object", "properties": {"minutes": {"type": "integer", "minimum": 0, "maximum": 480}}, "required": ["minutes"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "read_clipboard_text", "description": "Reads local Windows clipboard text safely without contacting any cloud service.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "describe_screen_locally", "description": "Captures the local desktop screen and analyzes it using local Ollama vision or local OCR fallback.", "parameters": {"type": "object", "properties": {"question": {"type": "string", "description": "Question about what is currently visible on the screen."}}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "look_at_screen", "description": "Read-only local inspection of the active non-Echo window title and local WinRT OCR text (automatically hides Echo chatbox and scrubs secrets; skips sensitive password/UAC/banking screens).", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "list_taskbar_apps", "description": "Read-only local inspection of Windows 11 taskbar apps sorted left-to-right (slots 1..N) via UIA or visible window fallback.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "run_pilot_task", "description": "Runs Safe Windows Pilot GUI automation step-by-step using local UIA + WinRT OCR with password/banking blocks, CAPTCHA/2FA auto-pause checkpoints, risky click confirmation gates, and Esc kill switch.", "parameters": {"type": "object", "properties": {"instruction": {"type": "string"}, "max_steps": {"type": "integer", "minimum": 1, "maximum": 20}}, "required": ["instruction"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "stop_pilot_task", "description": "Immediately aborts any active Windows Pilot GUI task.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "pause_pilot_task", "description": "Pauses the currently running Windows Pilot GUI task.", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},

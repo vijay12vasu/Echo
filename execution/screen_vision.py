@@ -682,3 +682,182 @@ def describe_screen_locally(
             "message": f"Local screen inspection failed: {exc}",
             "summary": f"I could not capture or inspect the screen locally: {exc}",
         }, ensure_ascii=False)
+
+
+_TASKBAR_WIDGET_IGNORE_RE = re.compile(
+    r"^(?:start|search|type\s+here\s+to\s+search|task\s*view|widgets|chat|"
+    r"show\s+hidden\s+icons|system\s+tray(?:\s+overflow)?|notification\s*center|"
+    r"quick\s*settings|action\s*center|copilot|clock|date\s+and\s+time|"
+    r"battery|network|internet|speakers?|volume|microphone|input\s+indicator|"
+    r"touch\s+keyboard|taskbar|desktop)$",
+    re.IGNORECASE,
+)
+
+
+def _clean_taskbar_app_label(raw_label: str) -> str:
+    """Normalize verbose Windows 11 taskbar button titles into concise app names."""
+    txt = " ".join(str(raw_label or "").strip().split())
+    if not txt:
+        return ""
+    txt = re.sub(
+        r"\s*(?:-\s*\d+\s+running\s+windows?|,\s*\d+\s+running\s+windows?|-\s*running\s+window|-\s*pinned)\s*$",
+        "",
+        txt,
+        flags=re.IGNORECASE,
+    ).strip()
+    return txt
+
+
+def _inspect_uia_taskbar_buttons(max_nodes: int = 160) -> List[Dict[str, Any]]:
+    """Inspect Windows Shell_TrayWnd buttons via UIA sorted left-to-right."""
+    if os.name != "nt":
+        return []
+    try:
+        import win32gui
+        import uiautomation as auto
+        from execution.browser_uia import _uia_com_scope
+    except Exception:
+        return []
+
+    tray_hwnd = win32gui.FindWindow("Shell_TrayWnd", None)
+    if not tray_hwnd:
+        return []
+
+    buttons: List[Dict[str, Any]] = []
+    with _uia_com_scope():
+        try:
+            root = auto.ControlFromHandle(int(tray_hwnd))
+            if root is None:
+                return []
+            queue = [root]
+            seen_ids = set()
+            visited = 0
+            while queue and visited < max_nodes:
+                node = queue.pop(0)
+                visited += 1
+                try:
+                    children = node.GetChildren() or []
+                except Exception:
+                    children = []
+                for ch in children:
+                    queue.append(ch)
+                    try:
+                        ctype = str(getattr(ch, "ControlTypeName", "") or "")
+                        if ctype not in {"ButtonControl", "Button"}:
+                            continue
+                        name = _clean_taskbar_app_label(getattr(ch, "Name", "") or "")
+                        if not name or _TASKBAR_WIDGET_IGNORE_RE.match(name):
+                            continue
+                        rect = getattr(ch, "BoundingRectangle", None)
+                        left = int(getattr(rect, "left", 0) or 0) if rect is not None else 0
+                        right = int(getattr(rect, "right", 0) or 0) if rect is not None else 0
+                        if rect is not None and right <= left:
+                            continue
+                        aid = str(getattr(ch, "AutomationId", "") or "").lower()
+                        if aid in {"startbutton", "searchbutton", "taskviewbutton", "widgetsbutton"}:
+                            continue
+                        key = name.lower()
+                        if key in seen_ids:
+                            continue
+                        seen_ids.add(key)
+                        buttons.append({"name": name, "x": left})
+                    except Exception:
+                        continue
+        except Exception:
+            return []
+
+    buttons.sort(key=lambda item: int(item.get("x", 0)))
+    return buttons
+
+
+def _enum_visible_window_apps(exclude_pids: Optional[set] = None) -> List[Dict[str, Any]]:
+    """Fallback visible top-level non-Echo app list when taskbar UIA yields no buttons."""
+    if os.name != "nt":
+        return []
+    try:
+        import psutil
+        import win32gui
+        import win32process
+    except Exception:
+        return []
+
+    blocked_pids = {os.getpid()}
+    if exclude_pids:
+        blocked_pids.update(int(p) for p in exclude_pids if p)
+
+    results: List[Dict[str, Any]] = []
+    seen_names = set()
+
+    def _cb(hwnd, _extra):
+        try:
+            if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+                return True
+            cls_name = (win32gui.GetClassName(hwnd) or "").strip()
+            if cls_name.lower().startswith("qt") or cls_name in {"Shell_TrayWnd", "Progman", "WorkerW"}:
+                return True
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+            if not title or title.lower() in _IGNORED_SHELL_TITLES or _is_dwm_cloaked(hwnd):
+                return True
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if not pid or int(pid) in blocked_pids:
+                return True
+            try:
+                exe = psutil.Process(int(pid)).name()
+            except Exception:
+                exe = ""
+            stem = exe[:-4] if exe.lower().endswith(".exe") else exe
+            if stem.lower() in {"python", "pythonw"} and "echo" in title.lower():
+                return True
+            label = f"{stem} ({title[:48]})" if stem else title[:60]
+            key = (stem or title).lower()
+            if key in seen_names:
+                return True
+            seen_names.add(key)
+            results.append({"name": label, "title": title, "app": stem or label})
+        except Exception:
+            return True
+        return True
+
+    try:
+        win32gui.EnumWindows(_cb, None)
+    except Exception:
+        return []
+    return results
+
+
+def list_taskbar_apps_local() -> Dict[str, Any]:
+    """Read Windows 11 taskbar pinned/open apps left-to-right locally via UIA or visible window fallback."""
+    raw_items = _inspect_uia_taskbar_buttons()
+    source = "uia_taskbar"
+    if not raw_items:
+        raw_items = _enum_visible_window_apps()
+        source = "visible_windows"
+
+    try:
+        from brain.ai.privacy_scrubber import scrub_text_for_cloud
+    except Exception:
+        scrub_text_for_cloud = lambda s: str(s or "")  # noqa: E731
+
+    apps: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_items, 1):
+        name = _clean_taskbar_app_label(item.get("name") or "")
+        if not name or _TASKBAR_WIDGET_IGNORE_RE.match(name):
+            continue
+        safe_name = scrub_text_for_cloud(name)
+        apps.append({"slot": idx, "name": safe_name, "x": int(item.get("x", 0))})
+
+    if not apps:
+        return {
+            "success": True,
+            "source": source,
+            "apps": [],
+            "summary": "No taskbar apps detected.",
+        }
+
+    lines = [f"{a['slot']}. {a['name']}" for a in apps]
+    return {
+        "success": True,
+        "source": source,
+        "apps": apps,
+        "summary": "Taskbar apps:\n" + "\n".join(lines),
+    }

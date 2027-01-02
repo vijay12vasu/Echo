@@ -254,12 +254,13 @@ def test_casual_strategy_tip_saved_locally_without_cloud():
     b = _make_stub_brain()
 
     ack = b.think(
-        "u can see taskbar ryt... so i say any apps from taskbar.. u can use window key shortcuts to open oki"
+        "u can see taskbar ryt... so i say any apps from taskbar.. u can use window key shortcuts to open that app oki"
     )
-    assert ack.startswith("Noted —")
+    assert ack == "Noted — I'll remember that for taskbar apps."
 
     rules = b.memory.playbook.list_entries(kind="rule")
     assert len(rules) == 1
+    assert rules[0]["topic"] == "taskbar apps"
     assert "window key shortcuts" in rules[0]["instruction"].lower()
 
     builder = UnifiedMemoryContextBuilder(b.memory)
