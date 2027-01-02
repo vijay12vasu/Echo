@@ -1,6 +1,9 @@
 .env
 database/*.json
 database/*.db
+database/*.db-journal
+database/*.db-wal
+database/*.db-shm
 database/*.ready
 database/*.ui_ready
 database/*.log
