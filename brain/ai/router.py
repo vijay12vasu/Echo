@@ -193,10 +193,11 @@ def needs_active_screen_context(text: str) -> bool:
     if not raw or "=== ATTACHMENTS ===" in raw or raw.startswith("[Replying to "):
         return False
     low = raw.lower()
+    low_cmd = re.sub(r"^(?:(?:co-?)?pilot\s*[:,-]\s*)", "", low).strip()
     if re.match(
         r"^(?:scroll|go\s+(?:down|up|back|forward)|move\s+(?:down|up)|page\s+(?:down|up)|"
         r"refresh|reload|click|type|open|delete|remove|close|save|remember|reply\s+to)\b",
-        low,
+        low_cmd,
     ):
         return False
     if _DEICTIC_SCREEN_OBJECT_RE.search(low) or _DEICTIC_SCREEN_PREDICATE_RE.search(low):
@@ -2999,9 +3000,11 @@ class AIRouter:
 
     def _try_pilot_route(self, prompt: str, p: str, p_clean: str):
         """Route natural or explicit Safe Pilot GUI commands cleanly without hijacking boxes, tabs, or chat."""
-        if is_pure_question_not_action(prompt) or needs_active_screen_context(prompt):
+        if is_pure_question_not_action(prompt):
             return None
         raw = " ".join(str(prompt or "").strip().split())
+        if needs_active_screen_context(prompt) and not re.match(r"^(?:co-?)?pilot\s*[:,-]\s*", raw, re.I):
+            return None
         norm = " ".join(str(p_clean or "").lower().split())
         if not raw or not norm:
             return None
@@ -3038,6 +3041,7 @@ class AIRouter:
             from execution.pilot_mode import (
                 _parse_direct_browser_action,
                 _parse_simple_scroll_command,
+                detect_sensitive_instruction,
                 get_active_pilot_controller,
                 set_pilot_ai_router,
             )
@@ -3047,6 +3051,12 @@ class AIRouter:
             set_pilot_ai_router = None
             _parse_simple_scroll_command = None
             _parse_direct_browser_action = None
+            detect_sensitive_instruction = None
+
+        if callable(detect_sensitive_instruction):
+            blocked_inst, blocked_msg = detect_sensitive_instruction(raw)
+            if blocked_inst:
+                return blocked_msg, ["pilot_security_block"]
 
         if active_pilot is not None:
             if norm in {"pause", "pause it", "hold on", "wait"}:
@@ -3086,7 +3096,15 @@ class AIRouter:
 
         is_fast_scroll = callable(_parse_simple_scroll_command) and _parse_simple_scroll_command(raw) is not None
         is_fast_browser = callable(_parse_direct_browser_action) and _parse_direct_browser_action(raw) is not None
-        is_gui_cmd = is_fast_scroll or is_fast_browser or bool(
+        is_multistep_copilot = bool(
+            re.match(
+                r"^(?:scroll|go\s+(?:down|up|to\s+(?:the\s+)?(?:bottom|top))|move\s+(?:down|up)|"
+                r"click|tap|double\s+click|right\s+click|type|open\s+(?:a\s+)?new\s+tab|fill\s+(?:out|in)|navigate)\b"
+                r".*\b(?:and|then)\b.+\b(?:tell\s+me|read|summarize|extract|find|list|scroll|click|type|search|select|submit|press|headings?|links?|results?|page|tab|form)\b",
+                polite_norm,
+            )
+        )
+        is_gui_cmd = is_fast_scroll or is_fast_browser or is_multistep_copilot or bool(
             re.match(r"^(?:double\s+|right\s+)?click\b.+\band\s+type\b.+$", polite_norm)
             or re.match(r"^(?:double\s+|right\s+)?click\s+(?:on\s+)?(?:the\s+)?.+\s+(?:in|on)\s+.+$", polite_norm)
             or re.match(r"^type\s+.+\s+(?:in|into)\s+.+$", polite_norm)
@@ -3097,7 +3115,10 @@ class AIRouter:
                     set_pilot_ai_router(self)
                 except Exception:
                     pass
-            return self._run_windows_tool("run_pilot_task", {"instruction": raw}), ["run_pilot_task"]
+            tool_args = {"instruction": raw}
+            if is_multistep_copilot:
+                tool_args["max_steps"] = 20
+            return self._run_windows_tool("run_pilot_task", tool_args), ["run_pilot_task"]
 
         return None
 

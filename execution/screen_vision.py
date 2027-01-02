@@ -10,6 +10,7 @@ Adapted cleanly from OpenUltron's local screen/OCR/Ollama patterns (Apache Licen
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import ctypes
 import io
 import json
@@ -17,10 +18,11 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import config.constants as constants
 
@@ -169,12 +171,57 @@ def _get_topmost_non_echo_window(exclude_pids: Optional[set] = None) -> Dict[str
     return chosen
 
 
+_SCREEN_VIS_LOCK = threading.Lock()
+_SCREEN_VIS_HOOKS: Dict[str, Optional[Callable[[], Any]]] = {
+    "hide": None,
+    "restore": None,
+}
+
+
+def set_screen_capture_visibility_hooks(
+    *,
+    on_hide: Optional[Callable[[], Any]] = None,
+    on_restore: Optional[Callable[[], Any]] = None,
+) -> None:
+    """Register Qt GUI-thread-safe hooks to hide Echo windows briefly during local screenshot capture."""
+    with _SCREEN_VIS_LOCK:
+        _SCREEN_VIS_HOOKS["hide"] = on_hide
+        _SCREEN_VIS_HOOKS["restore"] = on_restore
+
+
+@contextmanager
+def _temporarily_hide_echo_window(enabled: bool = True):
+    """Briefly hide Echo UI before screen grab and guarantee restore even on capture/OCR failure."""
+    did_hide = False
+    if enabled:
+        with _SCREEN_VIS_LOCK:
+            hide_fn = _SCREEN_VIS_HOOKS.get("hide")
+        if callable(hide_fn):
+            try:
+                res = hide_fn()
+                did_hide = True if res is None else bool(res)
+                if did_hide:
+                    time.sleep(0.15)
+            except Exception:
+                did_hide = False
+    try:
+        yield did_hide
+    finally:
+        if did_hide:
+            with _SCREEN_VIS_LOCK:
+                restore_fn = _SCREEN_VIS_HOOKS.get("restore")
+            if callable(restore_fn):
+                try:
+                    restore_fn()
+                except Exception:
+                    pass
+
+
 def capture_screen_local(
     hide_echo_window: bool = True,
     bbox: Optional[Tuple[int, int, int, int]] = None,
 ) -> str:
     """Capture the target window or primary desktop screen to data/screenshots/ locally and return its path."""
-    del hide_echo_window  # Never mutate Qt widget visibility from worker threads.
     out_dir = _screenshots_dir()
     _prune_old_screenshots(out_dir, keep=20)
     filename = f"echo_screen_{int(time.time() * 1000)}.png"
@@ -186,38 +233,39 @@ def capture_screen_local(
         if (r - l) >= 120 and (b - t) >= 80:
             grab_box = (l, t, r, b)
 
-    try:
-        from PIL import ImageGrab
-        if grab_box is not None:
-            img = ImageGrab.grab(bbox=grab_box, all_screens=True)
-        else:
-            img = ImageGrab.grab(all_screens=False)
-        img.save(out_path, format="PNG")
-        if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
-            return out_path
-    except Exception:
-        pass
+    with _temporarily_hide_echo_window(bool(hide_echo_window)):
+        try:
+            from PIL import ImageGrab
+            if grab_box is not None:
+                img = ImageGrab.grab(bbox=grab_box, all_screens=True)
+            else:
+                img = ImageGrab.grab(all_screens=False)
+            img.save(out_path, format="PNG")
+            if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                return out_path
+        except Exception:
+            pass
 
-    # Windows .NET fallback when ImageGrab is restricted
-    ps_script = (
-        "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; "
-        "$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; "
-        "$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height); "
-        "$g = [System.Drawing.Graphics]::FromImage($bmp); "
-        "$g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size); "
-        f"$bmp.Save('{out_path.replace(chr(92), '/')}', [System.Drawing.Imaging.ImageFormat]::Png); "
-        "$g.Dispose(); $bmp.Dispose()"
-    )
-    proc = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    if proc.returncode != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
-        raise RuntimeError(f"Local screenshot capture failed: {proc.stderr.strip() or 'no image created'}")
-    return out_path
+        # Windows .NET fallback when ImageGrab is restricted
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; "
+            "$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; "
+            "$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height); "
+            "$g = [System.Drawing.Graphics]::FromImage($bmp); "
+            "$g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size); "
+            f"$bmp.Save('{out_path.replace(chr(92), '/')}', [System.Drawing.Imaging.ImageFormat]::Png); "
+            "$g.Dispose(); $bmp.Dispose()"
+        )
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+            raise RuntimeError(f"Local screenshot capture failed: {proc.stderr.strip() or 'no image created'}")
+        return out_path
 
 
 def _is_vision_model_entry(entry: Dict[str, Any]) -> bool:

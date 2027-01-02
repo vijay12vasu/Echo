@@ -93,6 +93,8 @@ class BrainBridge(QObject):
     pilot_hide_signal = Signal()
     pilot_finished_signal = Signal(str)
     pilot_checkpoint_signal = Signal(str)
+    capture_hide_signal = Signal(object)
+    capture_restore_signal = Signal(object)
 
     def __init__(self, chat):
         super().__init__()
@@ -120,6 +122,8 @@ class BrainBridge(QObject):
         self.pilot_hide_signal.connect(self._on_pilot_hide, Qt.QueuedConnection)
         self.pilot_finished_signal.connect(self._on_pilot_finished, Qt.QueuedConnection)
         self.pilot_checkpoint_signal.connect(self._on_pilot_checkpoint, Qt.QueuedConnection)
+        self.capture_hide_signal.connect(self._on_capture_hide, Qt.QueuedConnection)
+        self.capture_restore_signal.connect(self._on_capture_restore, Qt.QueuedConnection)
         # Explicit QueuedConnection: emitters are background threads
         self.response_signal.connect(self.chat.receive_response, Qt.QueuedConnection)
         if callable(getattr(self.chat, "receive_chunk", None)):
@@ -377,6 +381,29 @@ class BrainBridge(QObject):
         if handler:
             handler(reason)
 
+    @Slot(object)
+    def _on_capture_hide(self, payload):
+        handler = getattr(self, "capture_hide_handler", None)
+        evt = payload.get("event") if isinstance(payload, dict) else payload
+        try:
+            if handler:
+                hidden = bool(handler())
+                if isinstance(payload, dict):
+                    payload["hidden"] = hidden
+        finally:
+            if isinstance(evt, threading.Event):
+                evt.set()
+
+    @Slot(object)
+    def _on_capture_restore(self, payload):
+        handler = getattr(self, "capture_restore_handler", None)
+        try:
+            if handler:
+                handler()
+        finally:
+            if isinstance(payload, threading.Event):
+                payload.set()
+
 
 def _queue_chat_status_clear_if_current(bridge, chat, generation: int):
     """Clear the current request status through Qt instead of calling a QWidget from a worker."""
@@ -532,6 +559,17 @@ class EchoUIController(QObject):
         self.bridge.pilot_hide_handler = self._hide_pilot_overlays
         self.bridge.pilot_finished_handler = self._on_pilot_finished_notice
         self.bridge.pilot_checkpoint_handler = self._on_pilot_checkpoint_notice
+        self._capture_hidden_windows = []
+        self.bridge.capture_hide_handler = self._hide_echo_for_capture_gui
+        self.bridge.capture_restore_handler = self._restore_echo_after_capture_gui
+        try:
+            from execution.screen_vision import set_screen_capture_visibility_hooks
+            set_screen_capture_visibility_hooks(
+                on_hide=self._request_capture_hide_from_worker,
+                on_restore=self._request_capture_restore_from_worker,
+            )
+        except Exception as exc:
+            print(f"[EchoUI] Screen capture visibility hooks unavailable: {type(exc).__name__}")
         try:
             from execution.pilot_mode import set_pilot_ai_router, set_pilot_ui_callbacks
             set_pilot_ai_router(self.brain.ai)
@@ -738,12 +776,56 @@ class EchoUIController(QObject):
         except Exception:
             pass
 
+    def _request_capture_hide_from_worker(self) -> bool:
+        if threading.current_thread() is threading.main_thread():
+            return self._hide_echo_for_capture_gui()
+        evt = threading.Event()
+        box = {"event": evt, "hidden": False}
+        self.bridge.capture_hide_signal.emit(box)
+        evt.wait(timeout=0.5)
+        return bool(box["hidden"])
+
+    def _request_capture_restore_from_worker(self) -> None:
+        if threading.current_thread() is threading.main_thread():
+            self._restore_echo_after_capture_gui()
+            return
+        evt = threading.Event()
+        self.bridge.capture_restore_signal.emit(evt)
+        evt.wait(timeout=0.5)
+
+    def _hide_echo_for_capture_gui(self) -> bool:
+        hidden = []
+        candidates = [getattr(self, "chat", None)] + list(getattr(self, "temp_windows", []) or []) + [getattr(self, "pilot_pill", None)]
+        for win in candidates:
+            if win is not None and win.isVisible():
+                win.setWindowOpacity(0.0)
+                win.hide()
+                hidden.append(win)
+        self._capture_hidden_windows = hidden
+        if hidden:
+            QApplication.processEvents()
+        return bool(hidden)
+
+    def _restore_echo_after_capture_gui(self) -> None:
+        for win in list(getattr(self, "_capture_hidden_windows", []) or []):
+            try:
+                win.setWindowOpacity(1.0)
+                win.show()
+            except Exception:
+                pass
+        self._capture_hidden_windows = []
+        QApplication.processEvents()
+
     def _show_pilot_status_overlay(self, text: str):
         if not text:
             self._hide_pilot_overlays()
             return
         self._ensure_pilot_overlays()
         self.pilot_pill.show_status(text)
+        if str(text).lower().startswith(("checkpoint", "paused")):
+            chat = getattr(self, "chat", None)
+            if chat is not None:
+                chat.set_status("")
 
     def _show_pilot_cursor_overlay(self, x: int, y: int):
         self._ensure_pilot_overlays()
@@ -760,12 +842,16 @@ class EchoUIController(QObject):
         if not clean_msg:
             return
         chat = getattr(self, "chat", None)
+        if chat is not None:
+            chat.set_status("")
         if chat is None or not chat.isVisible():
             self.notify_proactive("Echo", clean_msg, notification_type="pilot_completed")
 
     def _on_pilot_checkpoint_notice(self, reason: str):
         clean_reason = str(reason or "Verification needed.").strip()
         chat = getattr(self, "chat", None)
+        if chat is not None:
+            chat.set_status("")
         if chat is None or not chat.isVisible():
             self.notify_proactive(
                 "Echo Co-Pilot Checkpoint",
