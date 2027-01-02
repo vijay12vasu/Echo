@@ -658,13 +658,166 @@ def _parse_direct_browser_action(instruction: str) -> Optional[Dict[str, Any]]:
 
 
 def _default_key_press(keys_str: str) -> str:
-    from execution.keyboard import hotkey, press_key
-    parts = [p.strip().lower() for p in str(keys_str or "").split("+") if p.strip()]
+    from execution.keyboard import hotkey, normalize_key_name, press_key
+    parts = [normalize_key_name(p) for p in str(keys_str or "").split("+") if p.strip()]
     if not parts:
         return "No keys provided."
     if len(parts) == 1:
         return press_key(parts[0])
     return hotkey(parts)
+
+
+_HOTKEY_MODIFIER_ALIASES = {
+    "win": "win",
+    "windows": "win",
+    "window": "win",
+    "super": "win",
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "alt": "alt",
+    "shift": "shift",
+}
+
+_HOTKEY_KEY_ALIASES = {
+    "tab": "tab",
+    "enter": "enter",
+    "return": "enter",
+    "esc": "esc",
+    "escape": "esc",
+    "space": "space",
+    "spacebar": "space",
+    "backspace": "backspace",
+    "delete": "delete",
+    "del": "delete",
+    "up": "up",
+    "down": "down",
+    "left": "left",
+    "right": "right",
+    "home": "home",
+    "end": "end",
+    "pageup": "pageup",
+    "pgup": "pageup",
+    "pagedown": "pagedown",
+    "pgdn": "pagedown",
+    "printscreen": "printscreen",
+    "prtsc": "printscreen",
+}
+
+_HOTKEY_SINGLE_UNAMBIGUOUS = {f"f{i}" for i in range(1, 13)} | {
+    "win", "printscreen", "pageup", "pagedown", "escape", "esc", "enter", "return", "tab", "backspace",
+}
+
+_HOTKEY_DISPLAY_NAMES = {
+    "win": "Win",
+    "ctrl": "Ctrl",
+    "alt": "Alt",
+    "shift": "Shift",
+    "tab": "Tab",
+    "enter": "Enter",
+    "esc": "Esc",
+    "space": "Space",
+    "backspace": "Backspace",
+    "delete": "Delete",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "home": "Home",
+    "end": "End",
+    "pageup": "PageUp",
+    "pagedown": "PageDown",
+    "printscreen": "PrintScreen",
+}
+
+
+def _canonical_hotkey_token(tok: str) -> Optional[str]:
+    low = str(tok or "").strip().lower()
+    if not low:
+        return None
+    if low in _HOTKEY_MODIFIER_ALIASES:
+        return _HOTKEY_MODIFIER_ALIASES[low]
+    if low in _HOTKEY_KEY_ALIASES:
+        return _HOTKEY_KEY_ALIASES[low]
+    if re.fullmatch(r"(?:[0-9]|[a-z]|f(?:[1-9]|1[0-2]))", low):
+        return low
+    return None
+
+
+def _parse_direct_hotkey_command(instruction: str) -> Optional[Dict[str, Any]]:
+    """Parse natural keyboard/hotkey phrases ('click window +5', 'press win+d', 'hit alt tab', 'press f5')."""
+    raw = " ".join(str(instruction or "").strip().split())
+    if not raw:
+        return None
+    try:
+        from brain.ai.router import is_pure_question_not_action
+        if is_pure_question_not_action(raw):
+            return None
+    except Exception:
+        pass
+
+    cleaned = _strip_polite_prefix(raw.rstrip(".!?"))
+    low = cleaned.lower()
+    if not low:
+        return None
+    if re.match(r"^(?:what|why|how|who|where|when|does|do|did|is|are)\b", low):
+        return None
+    if re.search(r"\b(?:box|boxes|boox|chatbox|echochat|echochats)\b", low):
+        return None
+
+    m = re.match(r"^(press|hit|click|tap|send|use)\s+(?:the\s+)?(.+?)(?:\s+(?:keys?|shortcut|combo))?$", low)
+    if not m:
+        return None
+    verb = m.group(1).lower()
+    body = m.group(2).strip()
+    if not body:
+        return None
+
+    # Normalize compound named keys before splitting tokens
+    body_norm = re.sub(r"\bpage\s+up\b", "pageup", body)
+    body_norm = re.sub(r"\bpage\s+down\b", "pagedown", body_norm)
+    body_norm = re.sub(r"\bprint\s+screen\b", "printscreen", body_norm)
+    body_norm = re.sub(r"\b(up|down|left|right)\s+arrow\b", r"\1", body_norm)
+    body_norm = re.sub(r"\bkeys?\b", " ", body_norm)
+    # Split on '+', 'and', '-', ',', or whitespace
+    raw_tokens = [t for t in re.split(r"\s*(?:\+|,|\band\b|-)\s*|\s+", body_norm) if t]
+    if not raw_tokens or len(raw_tokens) > 5:
+        return None
+
+    keys_list: List[str] = []
+    for tok in raw_tokens:
+        canon = _canonical_hotkey_token(tok)
+        if canon is None:
+            return None
+        if canon in _HOTKEY_MODIFIER_ALIASES.values() and canon in keys_list:
+            continue
+        keys_list.append(canon)
+
+    if not keys_list or len(keys_list) > 5:
+        return None
+
+    modifiers = {"win", "ctrl", "alt", "shift"}
+    has_modifier = any(k in modifiers for k in keys_list)
+
+    if len(keys_list) == 1:
+        k0 = keys_list[0]
+        if verb in {"click", "tap", "send", "use"}:
+            # Avoid stealing 'click home', 'click delete', or 'click a' as keys
+            if k0 not in ({f"f{i}" for i in range(1, 13)} | {"printscreen", "win"}):
+                return None
+        else:
+            if k0 not in (_HOTKEY_SINGLE_UNAMBIGUOUS | {"space", "delete", "up", "down", "left", "right", "home", "end"}):
+                return None
+    else:
+        # Multi-key combos must begin with/include a modifier unless all keys are valid shortcut sequence
+        if not has_modifier:
+            return None
+
+    display_parts = [_HOTKEY_DISPLAY_NAMES.get(k, k.upper() if len(k) == 1 or k.startswith("f") else k.title()) for k in keys_list]
+    return {
+        "keys_list": keys_list,
+        "keys_str": "+".join(keys_list),
+        "display": " + ".join(display_parts),
+    }
 
 
 class PilotController:
@@ -1122,6 +1275,46 @@ class PilotController:
                     "blocked": True,
                     "operation": "run_pilot_task",
                     "summary": block_inst_msg,
+                }
+
+            # Fast native keyboard/hotkey path ("click window + 5", "press win+d", "hit alt tab", "press ctrl+shift+t")
+            hotkey_cmd = _parse_direct_hotkey_command(instruction) if planner_fn is None else None
+            if hotkey_cmd is not None:
+                if hotkey_cmd["keys_str"] == "ctrl+alt+delete":
+                    return {
+                        "success": False,
+                        "blocked": True,
+                        "operation": "run_pilot_task",
+                        "summary": "Blocked: Ctrl + Alt + Delete cannot be triggered by Echo for Windows security.",
+                    }
+                screen_meta: Dict[str, Any] = {}
+                if inspector_fn is not None:
+                    screen_meta = inspect(exclude_pids={os.getpid()}) or {}
+                win_title = str(screen_meta.get("window_title") or "")
+                url = str(screen_meta.get("url") or "")
+                elements = list(screen_meta.get("elements") or [])
+                blocked, block_reason = detect_sensitive_context(win_title, url, elements)
+                if blocked:
+                    return {
+                        "success": False,
+                        "blocked": True,
+                        "operation": "run_pilot_task",
+                        "summary": block_reason,
+                    }
+                _emit_status(f"Pilot • Pressing {hotkey_cmd['display']}...")
+                key_res = str(do_keys(hotkey_cmd["keys_str"]) or "")
+                if key_res.lower().startswith("error:"):
+                    return {
+                        "success": False,
+                        "operation": "run_pilot_task",
+                        "summary": key_res,
+                        "keys": list(hotkey_cmd["keys_list"]),
+                    }
+                return {
+                    "success": True,
+                    "operation": "run_pilot_task",
+                    "summary": f"Pressed {hotkey_cmd['display']}.",
+                    "keys": list(hotkey_cmd["keys_list"]),
                 }
 
             # Fast native browser shortcut path (Ctrl+T, Ctrl+L, Alt+Left/Right, Ctrl+R) — instant <1s, zero UIA bloat

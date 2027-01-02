@@ -1605,3 +1605,51 @@ def test_pilot_status_pill_clamps_within_narrow_screen_bounds(monkeypatch):
     if pill.width() + 32 <= narrow_geom.width():
         assert right_edge <= narrow_geom.x() + narrow_geom.width() - 16
     pill.close()
+
+
+def test_direct_universal_hotkeys_question_guard_and_security_block(monkeypatch):
+    dispatched = []
+    monkeypatch.setattr(
+        "execution.keyboard._win32_keybd_combo",
+        lambda keys: dispatched.append(list(keys)) or True,
+    )
+
+    b = _make_brain()
+    b.ai.generate_with_tools = MagicMock(return_value=("Win + 5 launches the 5th pinned taskbar app.", []))
+
+    def _safe_exec(tool_name, args=None):
+        if tool_name == "run_pilot_task":
+            res = pilot_mod.PilotController().run(
+                (args or {}).get("instruction", ""),
+                inspector_fn=lambda **_kw: {"window_title": "Desktop", "url": "", "elements": []},
+                start_monitor=False,
+            )
+            return json.dumps(res, ensure_ascii=False)
+        return json.dumps({"success": False, "summary": f"unexpected {tool_name}"})
+
+    b.tool_executor.execute = _safe_exec
+
+    cases = [
+        ("click window and 4", ["win", "4"], "Pressed Win + 4."),
+        ("press win+d", ["win", "d"], "Pressed Win + D."),
+        ("hit alt tab", ["alt", "tab"], "Pressed Alt + Tab."),
+        ("press ctrl+shift+t", ["ctrl", "shift", "t"], "Pressed Ctrl + Shift + T."),
+        ("press f5", ["f5"], "Pressed F5."),
+    ]
+    for phrase, expected_keys, expected_text in cases:
+        dispatched.clear()
+        out = b.think(phrase)
+        assert expected_text in out, (phrase, out)
+        assert dispatched == [expected_keys], (phrase, dispatched)
+
+    # Pure question MUST stay answer-only and never press keys
+    dispatched.clear()
+    q_out = b.think("what does win+5 do?")
+    assert "5th pinned taskbar app" in q_out
+    assert dispatched == []
+
+    # Dangerous Ctrl+Alt+Del shortcut MUST be hard-blocked before touching keyboard
+    dispatched.clear()
+    blocked_out = b.think("press ctrl+alt+del")
+    assert "blocked" in blocked_out.lower()
+    assert dispatched == []

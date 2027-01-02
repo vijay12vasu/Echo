@@ -175,3 +175,59 @@ def test_playbook_prompt_block_respects_max_six_items_and_recency(tmp_path):
     assert len(lines) == 6
     assert any("topic_2" in line for line in lines)
     assert any("topic_8" in line for line in lines)
+
+
+def test_casual_playbook_teaching_saves_locally_and_overrides_builtin_chrome_routes(monkeypatch):
+    b = _make_stub_brain()
+
+    # Spy on low-level hotkey dispatch + Chrome/app openers so zero real keys/browsers run
+    dispatched_hotkeys = []
+    monkeypatch.setattr(
+        "execution.keyboard._win32_keybd_combo",
+        lambda keys: dispatched_hotkeys.append(list(keys)) or True,
+    )
+
+    orig_execute = b.tool_executor.execute
+    chrome_or_app_calls = []
+
+    def _spy_exec(tool_name, args=None):
+        if tool_name in {"open_url_in_chrome", "open_application", "chrome_open_tab"}:
+            chrome_or_app_calls.append((tool_name, dict(args or {})))
+            raise AssertionError(f"Built-in opener {tool_name} must NOT override taught Playbook workflow!")
+        if tool_name == "run_pilot_task":
+            # Run PilotController safely with mocked screen inspection + patched keyboard hotkey
+            res = PilotController().run(
+                (args or {}).get("instruction", ""),
+                inspector_fn=lambda **_kw: {"window_title": "Desktop", "url": "", "elements": []},
+                start_monitor=False,
+            )
+            return json.dumps(res, ensure_ascii=False)
+        return orig_execute(tool_name, args)
+
+    b.tool_executor.execute = _spy_exec
+
+    # 1. Exact casual teaching sentence saves locally to PLAYBOOK_FILE without hitting LLM
+    taught = b.think("remember if i say youtube u need to click window +5...tthen it will open youtube shortcut oki")
+    assert "Saved Playbook workflow 'youtube'" in taught
+    assert "click window + 5" in taught
+
+    saved_wfs = b.memory.playbook.list_entries(kind="workflow")
+    assert len(saved_wfs) == 1
+    assert saved_wfs[0]["trigger"] == "youtube"
+    assert saved_wfs[0]["steps"] == ["click window + 5"]
+
+    # 2. Saying "open youtube", "youtube", or "open yt" triggers the taught workflow (Win + 5), NEVER Chrome
+    for invoke_phrase in ("open youtube", "youtube", "open yt"):
+        dispatched_hotkeys.clear()
+        out = b.think(invoke_phrase)
+        assert 'Ran workflow "youtube"' in out
+        assert "Pressed Win + 5." in out
+        assert dispatched_hotkeys == [["win", "5"]], (invoke_phrase, dispatched_hotkeys)
+    assert chrome_or_app_calls == []
+
+    # 3. Question guard: "what is youtube?" stays answer-only and never runs Win + 5
+    dispatched_hotkeys.clear()
+    b.ai.generate_with_tools = MagicMock(return_value=("YouTube is a video platform.", []))
+    q_ans = b.think("what is youtube?")
+    assert "video platform" in q_ans
+    assert dispatched_hotkeys == []

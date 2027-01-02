@@ -110,13 +110,47 @@ def _extract_topic(raw_instruction: str, explicit_topic: Optional[str] = None) -
     return "general"
 
 
+def _strip_teaching_filler(raw_steps: str) -> str:
+    """Strip trailing explanation/acknowledgement chatter from casual teaching steps."""
+    text = str(raw_steps or "").strip()
+    if not text:
+        return ""
+    # Strip trailing outcome explanations ("...then it will open youtube shortcut oki", ", so it opens yt")
+    text = re.sub(
+        r"(?:\s*\.{2,}|\s*,\s*|\s+-\s+|\s+)"
+        r"(?:t+hen|so|which|that)\s+(?:it(?:\s+will|\s*'ll|\s*ll)?|that\s+will|this\s+will)\b.*$",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    # Strip parenthetical explanations at the end
+    text = re.sub(r"\s*\([^)]*(?:will\s+open|shortcut)[^)]*\)\s*$", "", text, flags=re.IGNORECASE).strip()
+    # Strip trailing conversational filler words
+    text = re.sub(
+        r"(?:\.{2,}|[,!?.]|\s)+\b(?:oki|okay|ok|bro|pls|please|thanks|thank\s+you|alright|got\s+it|ya|yeah)\b[.!?]*$",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    text = text.rstrip(" .,").strip()
+    # Normalize "window +5" / "win+5" spacing cleanly while leaving URLs untouched
+    if "://" not in text.lower():
+        text = re.sub(
+            r"\b(win(?:dows?)?|ctrl|control|alt|shift)\s*\+\s*([a-z0-9]+)\b",
+            r"\1 + \2",
+            text,
+            flags=re.IGNORECASE,
+        )
+    return text
+
+
 def _split_workflow_steps(raw_steps: str) -> List[str]:
     """Split a natural-language multi-step procedure into ordered step strings."""
-    cleaned = str(raw_steps or "").strip().strip(".!")
+    cleaned = _strip_teaching_filler(raw_steps).strip(".!")
     if not cleaned:
         return []
     parts = re.split(
-        r"\s*(?:;\s*|\s*,\s*then\s+|\s*,\s*and\s+then\s+|\s*,\s*and\s+|\s*,\s*|\s+and\s+then\s+|\s+then\s+|\s+and\s+)\s*",
+        r"\s*(?:;\s*|\s*,\s*then\s+|\s*,\s*and\s+then\s+|\s*,\s*and\s+|\s*,\s*|\s+and\s+then\s+|\s+then\s+|\s+and\s+(?=(?:press|hit|click|tap|send|open|close|mute|unmute|set|scroll|run|start|go|type|search)\b))\s*",
         cleaned,
         flags=re.IGNORECASE,
     )
@@ -126,6 +160,22 @@ def _split_workflow_steps(raw_steps: str) -> List[str]:
         if step:
             steps.append(step)
     return steps
+
+
+_TRIGGER_ALIAS_GROUPS = (
+    {"youtube", "yt", "you tube"},
+    {"vscode", "vs code", "visual studio code"},
+    {"chrome", "google chrome"},
+)
+
+
+def _expand_trigger_variants(phrase: str) -> set[str]:
+    norm = _normalize_phrase(phrase)
+    variants = {norm} if norm else set()
+    for group in _TRIGGER_ALIAS_GROUPS:
+        if norm in group:
+            variants.update(group)
+    return variants
 
 
 def _is_pure_question_phrase(text: str) -> bool:
@@ -291,7 +341,7 @@ class PlaybookStore:
         return {**updated_entry, "action": action}
 
     def find_matching_workflow(self, user_text: str) -> Optional[Dict[str, Any]]:
-        """Match an explicit workflow invocation against saved workflows."""
+        """Match an explicit or natural imperative workflow invocation against saved workflows."""
         raw = str(user_text or "").strip()
         if not raw or _is_pure_question_phrase(raw):
             return None
@@ -300,16 +350,24 @@ class PlaybookStore:
             return None
 
         # Strip optional execution wrappers while never treating teach/forget/question phrases as runs
-        if re.search(r"\b(?:when(?:ever)?\s+i\s+say|forget|delete|remove|what\s+have|show\s+my\s+playbook)\b", norm):
+        if re.search(
+            r"\b(?:when(?:ever)?\s+i\s+say|(?:remember\s+)?if\s+i\s+say|forget|delete|remove|what\s+have|show\s+my\s+playbook)\b",
+            norm,
+        ):
             return None
-        stripped = re.sub(r"^(?:please\s+)?(?:run|start|do|execute)\s+", "", norm).strip()
-        stripped = re.sub(r"\s+(?:workflow|playbook)$", "", stripped).strip()
+        stripped = re.sub(
+            r"^(?:(?:hey|hi|hello)\s+)?(?:echo\s+)?(?:please\s+)?(?:open|launch|start|run|do|execute|go\s+to|trigger)\s+",
+            "",
+            norm,
+        ).strip()
+        stripped = re.sub(r"\s+(?:workflow|playbook|shortcut)$", "", stripped).strip()
 
+        candidate_variants = _expand_trigger_variants(norm) | _expand_trigger_variants(stripped)
         for entry in self.list_entries(kind="workflow"):
             trig = _normalize_phrase(entry.get("trigger") or "")
             if not trig:
                 continue
-            if norm == trig or stripped == trig:
+            if _expand_trigger_variants(trig) & candidate_variants:
                 return entry
         return None
 
@@ -442,10 +500,13 @@ def parse_playbook_command(text: str) -> Optional[Dict[str, Any]]:
         if q and q.lower() not in {"me", "everything", "that"}:
             return {"action": "forget", "query": q}
 
-    # 3. Teach workflow ("whenever I say 'study mode', mute volume and set brightness to 45")
+    # 3. Teach workflow (supports casual phrasing like "remember if i say youtube u need to click window +5...oki")
     wf_patterns = (
-        r"^whenever\s+i\s+say\s+[\"']?(.+?)[\"']?\s*(?:,|:\s*|\bdo\b)\s*(.+)$",
-        r"^when\s+i\s+say\s+[\"']?(.+?)[\"']?\s*(?:\bdo\b|:\s*)\s*(.+)$",
+        r"^(?:(?:hey|hi)\s+)?(?:echo\s+)?(?:remember|note|know)?\s*(?:that\s+)?if\s+i\s+say\s+[\"']?(.+?)[\"']?\s*(?:,\s*(?:(?:then\s+)?(?:u|you)\s+(?:need\s+to|should|have\s+to|must|gotta|can)\s+)?|:\s*|\b(?:u|you)\s+(?:need\s+to|should|have\s+to|must|gotta|can)\s+|\bdo\s+)\s*(.+)$",
+        r"^whenever\s+i\s+say\s+[\"']?(.+?)[\"']?\s*(?:,|:\s*|\b(?:u|you)\s+(?:need\s+to|should|have\s+to|must)\s+|\bdo\b)\s*(.+)$",
+        r"^whenever\s+i\s+say\s+[\"'](.+?)[\"']\s+(.+)$",
+        r"^whenever\s+i\s+say\s+(\S+)\s+((?:press|hit|click|tap|send|open|mute|unmute|set|scroll|close|run|go|start)\b.+)$",
+        r"^when\s+i\s+say\s+[\"']?(.+?)[\"']?\s*(?:\bdo\b|:\s*|\b(?:u|you)\s+(?:need\s+to|should|have\s+to|must)\s+)\s*(.+)$",
         r"^when\s+i\s+say\s+[\"']?(.+?)[\"']?\s*,\s*(.+)$",
         r"^(?:teach\s+you|how\s+to\s+do)\s+[\"']?(.+?)[\"']?\s*:\s*(.+)$",
     )
@@ -459,7 +520,7 @@ def parse_playbook_command(text: str) -> Optional[Dict[str, Any]]:
         if not trigger or not steps:
             continue
         # Respect existing RoutineManager for plain "when i say <name>, <routine steps>"
-        if idx == 2:
+        if idx == 5:
             try:
                 from execution.routines import RoutineManager
                 if RoutineManager().parse_command(raw) is not None:
