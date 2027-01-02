@@ -822,10 +822,9 @@ class EchoUIController(QObject):
             return
         self._ensure_pilot_overlays()
         self.pilot_pill.show_status(text)
-        if str(text).lower().startswith(("checkpoint", "paused")):
-            chat = getattr(self, "chat", None)
-            if chat is not None:
-                chat.set_status("")
+        chat = getattr(self, "chat", None)
+        if chat is not None:
+            chat.set_status("")
 
     def _show_pilot_cursor_overlay(self, x: int, y: int):
         self._ensure_pilot_overlays()
