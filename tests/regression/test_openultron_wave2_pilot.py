@@ -1877,3 +1877,87 @@ def test_win11_xaml_taskbar_enumeration_pinned_and_running_left_to_right(monkeyp
     ]
     assert [a["slot"] for a in tb["apps"]] == [1, 2, 3, 4]
     assert "4. WhatsApp" in tb["summary"]
+
+
+def test_direct_open_taskbar_app_and_open_it_pronoun_resolution(monkeypatch):
+    import execution.screen_vision as sv_mod
+
+    monkeypatch.setattr(
+        sv_mod,
+        "_inspect_uia_taskbar_buttons",
+        lambda **_kw: [
+            {"name": "Google Chrome", "x": 120, "appid": "Appid:Chrome"},
+            {"name": "Brave", "x": 170, "appid": "Appid:Brave"},
+            {"name": "Eclipse", "x": 220, "appid": "Appid:Eclipse"},
+            {"name": "WhatsApp pinned", "x": 270, "appid": "Appid:WhatsApp"},
+        ],
+    )
+
+    dispatched = []
+    monkeypatch.setattr(
+        "execution.keyboard._win32_keybd_combo",
+        lambda keys: dispatched.append(list(keys)) or True,
+    )
+
+    b = _make_brain()
+    orig_exec = b.tool_executor.execute
+
+    def _exec_proxy(tool_name, args=None):
+        if tool_name == "run_pilot_task":
+            res = pilot_mod.PilotController().run(
+                (args or {}).get("instruction", ""),
+                inspector_fn=lambda **_kw: {"window_title": "Desktop", "url": "", "elements": []},
+                start_monitor=False,
+            )
+            return json.dumps(res, ensure_ascii=False)
+        return orig_exec(tool_name, args)
+
+    b.tool_executor.execute = _exec_proxy
+
+    # 1. "now open whatsapp" matches slot 4 ("WhatsApp pinned") locally -> Win + 4 (never Groq)
+    out_wa = b.think("now open whatsapp")
+    assert out_wa == "Opened WhatsApp."
+    assert dispatched == [["win", "4"]]
+
+    # 2. Save a WhatsApp exchange, then "open it" MUST NOT reply "Which file would you like me to open?"
+    b.memory.conversation.save("whatsapp is in my taskbar", "Got it.")
+    dispatched.clear()
+    out_it = b.think("open it")
+    assert "Which file would you like me to open?" not in out_it
+    assert out_it == "Opened WhatsApp."
+    assert dispatched == [["win", "4"]]
+
+    # 3. Even when no app name appears in recent history, "open it" routes through unified turn (never hardcoded file prompt)
+    with open(b.memory.conversation.file, "w", encoding="utf-8") as fh:
+        fh.write("[]")
+    b.memory.conversation.save("nothing specific earlier", "Okay.")
+    captured_tools = []
+    b.ai.generate_with_tools = lambda prompt, **kw: (
+        captured_tools.extend([t.__name__ for t in (kw.get("tools") or [])]) or ("Need a name or slot to open.", [])
+    )
+    out_cold_it = b.think("open it")
+    assert "Which file would you like me to open?" not in out_cold_it
+    assert "open_taskbar_app" in captured_tools
+
+    # 4. Direct ToolExecutor calls to open_taskbar_app work cleanly for both app name and slot
+    monkeypatch.setattr("execution.windows_master.run_pilot_task", None, raising=False)
+    monkeypatch.setattr(
+        pilot_mod,
+        "run_pilot_task",
+        lambda instr, **_kw: json.dumps(
+            pilot_mod.PilotController().run(
+                instr,
+                inspector_fn=lambda **_k: {"window_title": "Desktop", "url": "", "elements": []},
+                start_monitor=False,
+            )
+        ),
+    )
+    dispatched.clear()
+    tool_by_name = json.loads(orig_exec("open_taskbar_app", {"app_or_slot": "WhatsApp"}))
+    assert tool_by_name["success"] is True and tool_by_name["slot"] == 4
+    assert dispatched == [["win", "4"]]
+
+    dispatched.clear()
+    tool_by_slot = json.loads(orig_exec("open_taskbar_app", {"app_or_slot": "4"}))
+    assert tool_by_slot["success"] is True and tool_by_slot["slot"] == 4
+    assert dispatched == [["win", "4"]]

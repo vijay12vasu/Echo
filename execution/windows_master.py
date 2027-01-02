@@ -2101,6 +2101,107 @@ def list_taskbar_apps() -> str:
         return _error("list_taskbar_apps", "taskbar_failed", exc)
 
 
+def open_taskbar_app(app_or_slot: str) -> str:
+    """Open or focus a pinned/running Windows 11 taskbar app by slot number (1-9) or app name via Win+1..9."""
+    raw = " ".join(str(app_or_slot or "").strip().split())
+    if not raw:
+        return _error("open_taskbar_app", "missing_target", "Specify a taskbar app name or slot (1-9).")
+
+    try:
+        from execution.pilot_mode import run_pilot_task
+        from execution.screen_vision import _clean_taskbar_app_label, list_taskbar_apps_local
+
+        ordinal_map = {
+            "1": 1, "1st": 1, "first": 1, "one": 1,
+            "2": 2, "2nd": 2, "second": 2, "two": 2,
+            "3": 3, "3rd": 3, "third": 3, "three": 3,
+            "4": 4, "4th": 4, "fourth": 4, "four": 4,
+            "5": 5, "5th": 5, "fifth": 5, "five": 5,
+            "6": 6, "6th": 6, "sixth": 6, "six": 6,
+            "7": 7, "7th": 7, "seventh": 7, "seven": 7,
+            "8": 8, "8th": 8, "eighth": 8, "eight": 8,
+            "9": 9, "9th": 9, "ninth": 9, "nine": 9,
+        }
+        cleaned_query = re.sub(r"\s+(?:from|on|in)\s+(?:the\s+)?taskbar$", "", raw, flags=re.IGNORECASE).strip()
+        cleaned_query = re.sub(r"^(?:slot|app|number|#)\s*", "", cleaned_query, flags=re.IGNORECASE).strip()
+        low_q = _clean_taskbar_app_label(cleaned_query).lower()
+
+        slot: int = ordinal_map.get(low_q, 0)
+        if not slot and low_q.isdigit():
+            slot = int(low_q)
+
+        if slot:
+            if slot < 1 or slot > 9:
+                return _error("open_taskbar_app", "slot_out_of_range", f"Win+1..9 only supports slots 1-9 (got {slot}).")
+            pilot_res = json.loads(run_pilot_task(f"press win+{slot}"))
+            if not pilot_res.get("success"):
+                return json.dumps({
+                    "success": False,
+                    "operation": "open_taskbar_app",
+                    "slot": slot,
+                    "summary": pilot_res.get("summary") or f"Could not open taskbar slot {slot}.",
+                }, ensure_ascii=False)
+            return json.dumps({
+                "success": True,
+                "operation": "open_taskbar_app",
+                "slot": slot,
+                "summary": f"Opened taskbar app {slot}.",
+            }, ensure_ascii=False)
+
+        tb_data = list_taskbar_apps_local() or {}
+        apps = tb_data.get("apps") or []
+        matched = None
+        for app in apps:
+            aname = _clean_taskbar_app_label(app.get("name") or "")
+            alow = aname.lower()
+            if low_q == alow or (low_q and re.search(rf"\b{re.escape(low_q)}\b", alow)):
+                matched = {**app, "clean_name": aname}
+                break
+        if matched is None and len(low_q) >= 3:
+            for app in apps:
+                aname = _clean_taskbar_app_label(app.get("name") or "")
+                if low_q in aname.lower():
+                    matched = {**app, "clean_name": aname}
+                    break
+        if matched is None:
+            tb_summary = tb_data.get("summary") or "No taskbar apps detected."
+            return json.dumps({
+                "success": False,
+                "operation": "open_taskbar_app",
+                "summary": f"Could not find '{raw}' on the taskbar.\n{tb_summary}",
+            }, ensure_ascii=False)
+
+        found_slot = int(matched.get("slot") or 0)
+        clean_name = matched.get("clean_name") or str(matched.get("name") or raw)
+        if found_slot < 1 or found_slot > 9:
+            return json.dumps({
+                "success": False,
+                "operation": "open_taskbar_app",
+                "app": clean_name,
+                "slot": found_slot,
+                "summary": f"Found '{clean_name}' at taskbar slot {found_slot}, outside Win+1..9.",
+            }, ensure_ascii=False)
+
+        pilot_res = json.loads(run_pilot_task(f"press win+{found_slot}"))
+        if not pilot_res.get("success"):
+            return json.dumps({
+                "success": False,
+                "operation": "open_taskbar_app",
+                "app": clean_name,
+                "slot": found_slot,
+                "summary": pilot_res.get("summary") or f"Could not open {clean_name}.",
+            }, ensure_ascii=False)
+        return json.dumps({
+            "success": True,
+            "operation": "open_taskbar_app",
+            "app": clean_name,
+            "slot": found_slot,
+            "summary": f"Opened {clean_name}.",
+        }, ensure_ascii=False)
+    except Exception as exc:
+        return _error("open_taskbar_app", "taskbar_launch_failed", exc)
+
+
 def run_pilot_task(instruction: str, max_steps: int = 8) -> str:
     """Execute a bounded UIA+OCR Safe Pilot GUI task locally with kill-switch & safety gates."""
     try:
